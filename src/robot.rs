@@ -2,50 +2,64 @@
 //! accessibility tree (AT-SPI2 over D-Bus), the way a person or a screen
 //! reader would.
 //!
-//! The second path next to `rexon-main-window --tour`: the tour walks the
-//! window from inside (it calls the pages itself); the robot only sees what
-//! the toolkit publishes to assistive technology — roles, names, states,
-//! actions — and acts through it: switches section tabs, types into search
-//! fields, presses search buttons, walks the keyboard focus with Tab. What it
-//! cannot find by name and role, a blind user cannot find either, so the same
-//! run is an accessibility audit.
+//! Two jobs:
+//!   * the AUDIT (no `--scenario`): walks the section tabs, types into the
+//!     search fields, walks the keyboard focus with Tab and writes down what
+//!     a screen reader cannot find (controls without a name, without focus);
+//!   * a SCENARIO (`--scenario FILE`, `tools/robot-scenarios/*.toml`): the
+//!     steps of a live check — open a section, press, choose in a window,
+//!     wait, assert, screenshot — with a journal and a screenshot of every
+//!     step. The format and every decision live in
+//!     `rexon_core::a11y_scenario` (tests there).
 //!
-//! Isolation (nothing on the live desktop is touched):
-//!   * its own X server (`Xvfb`, an unused display number), so the window is
-//!     invisible and key presses go nowhere else;
-//!   * its own session bus (`dbus-daemon --session`), on which the AT-SPI bus
-//!     launcher and registry are activated, so nothing talks to the live
-//!     Plasma/tray/notification daemons;
-//!   * its own HOME / XDG_* / XDG_RUNTIME_DIR in a temporary folder: the
-//!     window's settings, lock and log live there and are removed afterwards;
-//!   * the first-run wizard and the tutorial are switched off for that
-//!     profile (`REXON_FIRST_RUN=never`, `onboarding_enabled=false`).
+//! Where it runs:
+//!   * the STAND (default): its own `Xvfb`, its own session and accessibility
+//!     buses, its own HOME / XDG_* in a temporary folder; the window runs
+//!     under bubblewrap with the live HOME read-only, `pkexec`/`sudo`/AUR
+//!     helpers replaced by stubs that refuse (a step that would ask for a
+//!     password stops there) and no system bus. Nothing on the live desktop
+//!     is touched;
+//!   * LIVE (`--live --i-understand-this-changes-the-desktop`, only with a
+//!     scenario): the accessibility bus of the current session; the robot
+//!     attaches to the running Rexon window (or starts `--window`) and acts
+//!     only on Rexon's own windows. A password prompt is never touched: the
+//!     run stops and says so.
 //!
-//! Safety: every action goes through [`action_allowed`] — section tabs,
-//! search fields and search buttons only; anything whose name looks like
-//! install/remove/apply/... is refused even if it also says "search".
+//! Safety: every action goes through `a11y_scenario::action_allowed` —
+//! without a scenario section tabs, search fields and search buttons only;
+//! with one also ordinary buttons, and a "dangerous" control (install /
+//! remove / apply / ...) only when the scenario lists it in `allow`. A key
+//! that activates something (Return, Space) is checked the same way against
+//! the focused element and the default buttons (`a11y_scenario::key_allowed`).
 //!
 //! Usage:
 //! ```text
-//! rust/target/release/rexon-a11y-robot [--out DIR] [--window PATH]
-//!     [--sections a,b] [--query WORD] [--settle SECONDS] [--tabs N]
+//! rexon-a11y-robot [--out DIR] [--window PATH] [--sections a,b] [--query WORD]
+//!     [--settle SECONDS] [--tabs N] [--language LANG]
+//! rexon-a11y-robot --scenario FILE [--out DIR] [--window PATH] [--language LANG]
+//!     [--live --i-understand-this-changes-the-desktop]
 //! ```
-//! Exit codes: 0 — the run finished (findings are in the report, they do not
-//! fail the run); 1 — the stand could not be set up or the window never
-//! appeared on the accessibility bus; 2 — bad arguments.
+//! Exit codes: 0 — the run finished (audit) / every step passed (scenario);
+//! 1 — the stand could not be set up or the window never appeared on the
+//! accessibility bus; 2 — bad arguments; 3 — a scenario step failed; 4 — the
+//! scenario reached a password prompt and stopped.
 //!
 //! Requirements (looked up in PATH, nothing is installed): `Xvfb`,
-//! `dbus-daemon`, at-spi2-core (`at-spi-bus-launcher`, `at-spi2-registryd`,
-//! D-Bus activated).
+//! `dbus-daemon`, at-spi2-core (`at-spi2-registryd`); `bwrap` for the
+//! read-only HOME and `[stand] share`; `import` (ImageMagick) for
+//! screenshots, `xdotool` for live ones.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use rexon_core::a11y_scenario::{
+    self as sc, action_allowed, Action, Intent, NodeView, Only, Policy, Scenario, Step, Target, WindowSel,
+};
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
@@ -54,29 +68,64 @@ type ObjRef = (String, OwnedObjectPath);
 
 const IFACE_ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const IFACE_ACTION: &str = "org.a11y.atspi.Action";
+const IFACE_COMPONENT: &str = "org.a11y.atspi.Component";
 const IFACE_EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 const IFACE_TEXT: &str = "org.a11y.atspi.Text";
+const IFACE_VALUE: &str = "org.a11y.atspi.Value";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 
 // AtspiStateType bit numbers (at-spi2-core `atspi-constants.h`).
+const STATE_ACTIVE: u32 = 1;
 const STATE_CHECKED: u32 = 4;
+const STATE_ENABLED: u32 = 8;
+const STATE_EXPANDED: u32 = 10;
 const STATE_FOCUSABLE: u32 = 11;
 const STATE_FOCUSED: u32 = 12;
+const STATE_PRESSED: u32 = 20;
 const STATE_SELECTED: u32 = 23;
 const STATE_SENSITIVE: u32 = 24;
 const STATE_SHOWING: u32 = 25;
 const STATE_VISIBLE: u32 = 30;
+const STATE_IS_DEFAULT: u32 = 39;
 
 // AtspiKeySynthType::ATSPI_KEY_SYM and the X keysyms we send.
 const KEY_SYM: u32 = 3;
 const KEYSYM_TAB: i32 = 0xff09;
 const KEYSYM_RETURN: i32 = 0xff0d;
 const KEYSYM_SPACE: i32 = 0x20;
+/// How a key refused by the door starts its error: the step fails then, while
+/// a key that was sent but got no reply does not fail a `type` step.
+const KEY_REFUSED: &str = "refused: ";
 
 /// Limits of one tree walk: a runaway model must not hang the run.
-const MAX_NODES: usize = 6000;
+const MAX_NODES: usize = 20000;
 const MAX_DEPTH: usize = 80;
+
+/// For checking the scroll ladder on the stand: start from the way given
+/// (0 action, 1 value, 2 wheel) instead of the bar's own action.
+/// For checking the place-based path on the stand: act as if the toolkit
+/// never reported SHOWING — `REXON_A11Y_IGNORE_SHOWING=1` for every target,
+/// `=in` only for an element of a card (`in = …`), as a live session was seen
+/// to do for the button of a scrolled grid card.
+fn ignore_showing(t: &Target) -> bool {
+    match std::env::var("REXON_A11Y_IGNORE_SHOWING").as_deref() {
+        Ok("1") => true,
+        Ok("in") => !t.inside.is_empty(),
+        _ => false,
+    }
+}
+
+fn first_scroll_mode() -> u8 {
+    std::env::var("REXON_A11Y_SCROLL_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0u8).min(2)
+}
+
+/// The stand's screen; the window is resized to it (no window manager there).
+const STAND_W: u32 = 1920;
+const STAND_H: u32 = 1200;
+
+/// The window binary the robot looks for.
+const WINDOW_EXE: &str = "rexon-main-window";
 
 /// Roles a person interacts with. An element of such a role must have a
 /// name (a screen reader announces it) and must be focusable.
@@ -99,48 +148,17 @@ const INTERACTIVE_ROLES: &[&str] = &[
     "button",
 ];
 
-/// Words that mark a search control (English and Russian UI).
-const SEARCH_WORDS: &[&str] = &["search", "find", "поиск", "найти", "искать"];
+/// Roles a `choose` step looks in when the scenario names no role.
+const CHOICE_ROLES: &[&str] =
+    &["radio button", "list item", "check box", "menu item", "radio menu item", "push button", "toggle button", "page tab"];
 
-/// Words that mark a control that changes the system or the profile. A
-/// match refuses the action even when a search word is present too.
-const DENY_WORDS: &[&str] = &[
-    "install", "remove", "uninstall", "delete", "apply", "reset", "restore", "update",
-    "upgrade", "enable", "disable", "download", "save", "import", "export", "reboot",
-    "log out", "logout", "clear", "set as", "switch to", "установ", "удал", "примен",
-    "сброс", "восстанов", "обнов", "включ", "выключ", "скача", "загруз", "сохран",
-    "импорт", "экспорт", "перезагр", "выйти", "выход", "очист", "сделать",
-];
+/// Roles an `open` step's subsection may have (sidebar rows, sub-tabs).
+const SUB_ROLES: &[&str] = &["list item", "push button", "check box", "page tab", "radio button", "toggle button", "menu item"];
 
-/// What the robot wants to do with an element.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Intent {
-    /// An AT-SPI action by name ("Press", "SetFocus", ...).
-    Action,
-    /// Replace the text of an editable element.
-    SetText,
-}
-
-/// The single safety door: may this action be performed on this element?
-/// `Err` carries the reason for the report.
-fn action_allowed(role: &str, name: &str, intent: Intent, action: &str) -> Result<(), String> {
-    let lower = name.to_lowercase();
-    if let Some(w) = DENY_WORDS.iter().find(|w| lower.contains(*w)) {
-        // Section tabs only switch pages; their labels may contain any word.
-        if !(role == "page tab" && intent == Intent::Action && matches!(action, "Press" | "SetFocus" | "Set Focus")) {
-            return Err(format!("запрещённое слово «{w}» в имени"));
-        }
-    }
-    let searchy = SEARCH_WORDS.iter().any(|w| lower.contains(w));
-    match intent {
-        Intent::Action if action == "SetFocus" || action == "Set Focus" => Ok(()),
-        Intent::Action if role == "page tab" && action == "Press" => Ok(()),
-        Intent::Action if matches!(role, "push button" | "button") && action == "Press" && searchy => Ok(()),
-        Intent::SetText if matches!(role, "text" | "entry") && searchy => Ok(()),
-        Intent::SetText => Err("ввод текста только в поле поиска".to_string()),
-        Intent::Action => Err(format!("действие «{action}» для роли «{role}» не в белом списке")),
-    }
-}
+/// Commands the stand window may not run: each is replaced by a stub that
+/// writes the call down and fails (the polkit agent of the live session
+/// would otherwise show a password window on the live screen).
+const BLOCKED_COMMANDS: &[&str] = &["pkexec", "sudo", "su", "run0", "doas", "paru", "yay", "pikaur", "trizen", "pamac"];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AT-SPI access
@@ -166,21 +184,29 @@ struct Node {
     /// The last named element before this one in reading order: where a
     /// person finds the element (containers in QML seldom have names).
     near: String,
+    /// On screen as a person sees it: SHOWING, or VISIBLE inside an element
+    /// that is on screen. Qt Quick marks the items inside a grid delegate
+    /// "offscreen" (VISIBLE without SHOWING) while the delegate itself is
+    /// SHOWING; an item of a hidden page is not even VISIBLE.
+    shown: bool,
 }
 
 impl Node {
     fn has(&self, bit: u32) -> bool {
         self.states & (1u64 << bit) != 0
     }
+    fn on_screen(&self) -> bool {
+        self.shown || self.has(STATE_SHOWING)
+    }
     fn interactive(&self) -> bool {
         INTERACTIVE_ROLES.contains(&self.role.as_str())
     }
     fn where_(&self) -> String {
-        let inside = self.path.last().cloned().unwrap_or_else(|| "(корень окна)".to_string());
+        let inside = self.path.last().cloned().unwrap_or_else(|| "(window root)".to_string());
         if self.near.is_empty() {
             inside
         } else {
-            format!("{inside}, после «{}»", self.near)
+            format!("{inside}, after \"{}\"", self.near)
         }
     }
     /// Name and description together: what the safety door and the search
@@ -192,9 +218,46 @@ impl Node {
             format!("{} {}", self.name, self.description)
         }
     }
+    fn view(&self) -> NodeView {
+        NodeView {
+            depth: self.depth,
+            role: self.role.clone(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+            text: String::new(),
+            showing: self.on_screen(),
+            pos: None,
+        }
+    }
+    fn short(&self) -> String {
+        format!("[{}] \"{}\"", self.role, short(&self.name, 60))
+    }
+}
+
+fn state_bit(name: &str) -> Option<u32> {
+    Some(match name {
+        "checked" => STATE_CHECKED,
+        "selected" => STATE_SELECTED,
+        "sensitive" => STATE_SENSITIVE,
+        "enabled" => STATE_ENABLED,
+        "focused" => STATE_FOCUSED,
+        "focusable" => STATE_FOCUSABLE,
+        "showing" => STATE_SHOWING,
+        "visible" => STATE_VISIBLE,
+        "pressed" => STATE_PRESSED,
+        "expanded" => STATE_EXPANDED,
+        _ => return None,
+    })
 }
 
 impl Atspi {
+    fn connect(addr: &str) -> Result<Atspi, String> {
+        let bus = zbus::blocking::connection::Builder::address(addr)
+            .and_then(|b| b.method_timeout(Duration::from_secs(5)).build())
+            .map_err(|e| format!("accessibility bus: {e}"))?;
+        Ok(Atspi { bus })
+    }
+
     fn call<B, R>(&self, obj: &ObjRef, iface: &str, method: &str, body: &B) -> zbus::Result<R>
     where
         B: serde::Serialize + zbus::zvariant::DynamicType,
@@ -218,12 +281,15 @@ impl Atspi {
         self.call::<_, Vec<ObjRef>>(obj, IFACE_ACCESSIBLE, "GetChildren", &()).unwrap_or_default()
     }
 
+    fn states(&self, obj: &ObjRef) -> u64 {
+        self.call::<_, Vec<u32>>(obj, IFACE_ACCESSIBLE, "GetState", &())
+            .map(|v| v.first().copied().unwrap_or(0) as u64 | (v.get(1).copied().unwrap_or(0) as u64) << 32)
+            .unwrap_or(0)
+    }
+
     fn read(&self, obj: &ObjRef, depth: usize, path: &[String]) -> Node {
         let role = self.call::<_, String>(obj, IFACE_ACCESSIBLE, "GetRoleName", &()).unwrap_or_default();
-        let states = self
-            .call::<_, Vec<u32>>(obj, IFACE_ACCESSIBLE, "GetState", &())
-            .map(|v| v.first().copied().unwrap_or(0) as u64 | (v.get(1).copied().unwrap_or(0) as u64) << 32)
-            .unwrap_or(0);
+        let states = self.states(obj);
         let ifaces = self.call::<_, Vec<String>>(obj, IFACE_ACCESSIBLE, "GetInterfaces", &()).unwrap_or_default();
         let actions = if ifaces.iter().any(|i| i == IFACE_ACTION) {
             self.call::<_, Vec<(String, String, String)>>(obj, IFACE_ACTION, "GetActions", &())
@@ -243,26 +309,30 @@ impl Atspi {
             actions,
             editable: ifaces.iter().any(|i| i == IFACE_EDITABLE_TEXT),
             path: path.to_vec(),
+            shown: false,
         }
     }
 
     /// Depth-first walk under `root`. With `showing_only`, subtrees that are
-    /// not on screen are not entered (cheap walk for the focus check).
+    /// not on screen are not entered (pages of other sections stay in the
+    /// tree hidden; a scenario looks only at what is on screen).
     fn walk(&self, root: &ObjRef, showing_only: bool) -> Vec<Node> {
         let mut out = Vec::new();
-        let mut stack: Vec<(ObjRef, usize, Vec<String>)> = vec![(root.clone(), 0, Vec::new())];
-        while let Some((obj, depth, path)) = stack.pop() {
+        let mut stack: Vec<(ObjRef, usize, Vec<String>, bool)> = vec![(root.clone(), 0, Vec::new(), true)];
+        while let Some((obj, depth, path, parent_shown)) = stack.pop() {
             if out.len() >= MAX_NODES {
                 break;
             }
             let mut node = self.read(&obj, depth, &path);
+            node.shown = node.has(STATE_SHOWING) || (parent_shown && depth > 0 && node.has(STATE_VISIBLE));
             node.near = out
                 .iter()
                 .rev()
                 .find(|n: &&Node| !n.name.trim().is_empty())
                 .map(|n| short(&n.name, 40))
                 .unwrap_or_default();
-            let descend = depth < MAX_DEPTH && (!showing_only || depth == 0 || node.has(STATE_SHOWING));
+            let descend = depth < MAX_DEPTH && (!showing_only || depth == 0 || node.shown);
+            let shown = node.shown || depth == 0;
             let mut child_path = path;
             if !node.name.trim().is_empty() {
                 child_path.push(short(&node.name, 40));
@@ -270,56 +340,70 @@ impl Atspi {
             out.push(node);
             if descend {
                 for c in self.children(&obj).into_iter().rev() {
-                    stack.push((c, depth + 1, child_path.clone()));
+                    stack.push((c, depth + 1, child_path.clone(), shown));
                 }
             }
         }
         out
     }
 
-    fn do_action(&self, node: &Node, action: &str) -> Result<(), String> {
-        action_allowed(&node.role, &node.label(), Intent::Action, action)?;
-        let obj = node.obj.as_ref().ok_or("нет ссылки")?;
+    /// `Ok(true)` — done; `Ok(false)` — sent, but no reply in time: the
+    /// action opened a modal window, and Qt answers only when it closes (the
+    /// shim's windows run their own event loop inside the click handler).
+    fn do_action_raw(&self, node: &Node, action: &str) -> Result<bool, String> {
+        let obj = node.obj.as_ref().ok_or("no reference")?;
         let idx = node
             .actions
             .iter()
             .position(|a| a == action)
-            .ok_or_else(|| format!("у элемента нет действия «{action}»"))?;
+            .ok_or_else(|| format!("the element has no action \"{action}\""))?;
         match self.call::<_, bool>(obj, IFACE_ACTION, "DoAction", &(idx as i32)) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err("DoAction вернул false".to_string()),
+            Ok(true) => Ok(true),
+            Ok(false) => Err("DoAction returned false".to_string()),
+            Err(e) if e.to_string().contains("timed out") => Ok(false),
             Err(e) => Err(format!("DoAction: {e}")),
         }
     }
 
-    fn focus(&self, node: &Node) -> Result<(), String> {
-        let a = if node.actions.iter().any(|a| a == "SetFocus") { "SetFocus" } else { "Set Focus" };
-        self.do_action(node, a)
+    fn text_of(&self, obj: &ObjRef) -> String {
+        let n = self.prop(obj, IFACE_TEXT, "CharacterCount").and_then(|v| i32::try_from(v).ok()).unwrap_or(-1);
+        self.call::<_, String>(obj, IFACE_TEXT, "GetText", &(0i32, n)).unwrap_or_default()
     }
 
-    fn set_text(&self, node: &Node, text: &str) -> Result<String, String> {
-        action_allowed(&node.role, &node.label(), Intent::SetText, "")?;
-        let obj = node.obj.as_ref().ok_or("нет ссылки")?;
-        self.call::<_, bool>(obj, IFACE_EDITABLE_TEXT, "SetTextContents", &(text,))
-            .map_err(|e| format!("SetTextContents: {e}"))?;
-        // Read back: what a screen reader would hear in the field now.
-        let n = self
-            .prop(obj, IFACE_TEXT, "CharacterCount")
-            .and_then(|v| i32::try_from(v).ok())
-            .unwrap_or(-1);
-        Ok(self.call::<_, String>(obj, IFACE_TEXT, "GetText", &(0i32, n)).unwrap_or_default())
+    /// Screen rectangle of an element (x, y, width, height).
+    fn extents(&self, node: &Node) -> Option<(i32, i32, i32, i32)> {
+        let obj = node.obj.as_ref()?;
+        self.call::<_, (i32, i32, i32, i32)>(obj, IFACE_COMPONENT, "GetExtents", &(0u32,)).ok().filter(|r| r.2 > 0 && r.3 > 0)
     }
 
-    /// A key press through the registry (XTest on the robot's own X server).
+    fn dec(&self) -> ObjRef {
+        (REGISTRY.to_string(), OwnedObjectPath::try_from("/org/a11y/atspi/registry/deviceeventcontroller").unwrap())
+    }
+
+    /// A key press through the registry (XTest on the X server of the session).
     fn key(&self, keysym: i32) -> Result<(), String> {
-        let dec = (REGISTRY.to_string(), OwnedObjectPath::try_from("/org/a11y/atspi/registry/deviceeventcontroller").unwrap());
-        self.call::<_, ()>(&dec, "org.a11y.atspi.DeviceEventController", "GenerateKeyboardEvent", &(keysym, "", KEY_SYM))
+        self.call::<_, ()>(&self.dec(), "org.a11y.atspi.DeviceEventController", "GenerateKeyboardEvent", &(keysym, "", KEY_SYM))
             .map_err(|e| format!("GenerateKeyboardEvent: {e}"))
+    }
+
+    /// A left click at a screen point through the registry (XTest).
+    fn click(&self, x: i32, y: i32) -> Result<(), String> {
+        self.call::<_, ()>(&self.dec(), "org.a11y.atspi.DeviceEventController", "GenerateMouseEvent", &(x, y, "b1c"))
+            .map_err(|e| format!("GenerateMouseEvent: {e}"))
+    }
+
+    fn value(&self, obj: &ObjRef) -> Option<f64> {
+        self.prop(obj, IFACE_VALUE, "CurrentValue").and_then(|v| f64::try_from(v).ok())
     }
 
     fn pid_of(&self, bus_name: &str) -> Option<u32> {
         let dbus = ("org.freedesktop.DBus".to_string(), OwnedObjectPath::try_from("/org/freedesktop/DBus").unwrap());
         self.call::<_, u32>(&dbus, "org.freedesktop.DBus", "GetConnectionUnixProcessID", &(bus_name,)).ok()
+    }
+
+    fn apps(&self) -> Vec<ObjRef> {
+        let root: ObjRef = (REGISTRY.into(), OwnedObjectPath::try_from(ROOT_PATH).unwrap());
+        self.children(&root)
     }
 }
 
@@ -330,6 +414,56 @@ fn short(s: &str, max: usize) -> String {
     } else {
         format!("{}…", s.chars().take(max).collect::<String>())
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Processes
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // "pid (comm) state ppid ..." — comm may hold spaces and parentheses.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Is `pid` the process `ancestor` or one of its descendants?
+fn is_descendant(pid: u32, ancestor: u32) -> bool {
+    let mut p = pid;
+    for _ in 0..64 {
+        if p == ancestor {
+            return true;
+        }
+        match parent_pid(p) {
+            Some(pp) if pp > 1 => p = pp,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The process of the active X window (`_NET_ACTIVE_WINDOW`), when the
+/// session is X11 and `xdotool` is there.
+fn x11_active_pid() -> Option<u32> {
+    if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("x11") {
+        return None;
+    }
+    let xdotool = which("xdotool")?;
+    let o = Command::new(xdotool).args(["getactivewindow", "getwindowpid"]).stderr(Stdio::null()).output().ok()?;
+    String::from_utf8_lossy(&o.stdout).trim().parse().ok()
+}
+
+fn exe_of(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+fn exe_name(pid: u32) -> String {
+    exe_of(pid).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default()
+}
+
+fn which(cmd: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(cmd)).find(|p| p.is_file())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -360,10 +494,10 @@ fn audit(nodes: &[Node]) -> Audit {
     let shown: Vec<&Node> = nodes.iter().filter(|n| n.has(STATE_SHOWING)).collect();
     let mut a = Audit { total: shown.len(), ..Default::default() };
     for n in shown {
-        let label = || format!("[{}] в {}", n.role, n.where_());
+        let label = || format!("[{}] in {}", n.role, n.where_());
         let acts = !n.actions.is_empty() && !n.actions.iter().all(|x| x == "SetFocus" || x == "Set Focus");
         if acts && matches!(n.role.as_str(), "unknown" | "filler" | "invalid" | "redundant object" | "") {
-            a.roleless.push(format!("{} {{{}}} «{}»", label(), n.actions.join(","), short(&n.name, 40)));
+            a.roleless.push(format!("{} {{{}}} \"{}\"", label(), n.actions.join(","), short(&n.name, 40)));
         }
         if !n.interactive() {
             continue;
@@ -373,13 +507,13 @@ fn audit(nodes: &[Node]) -> Audit {
             if n.description.trim().is_empty() {
                 a.unnamed.push(label());
             } else {
-                a.described_only.push(format!("{} (описание: «{}»)", label(), short(&n.description, 50)));
+                a.described_only.push(format!("{} (description: \"{}\")", label(), short(&n.description, 50)));
             }
         } else if !n.name.chars().any(char::is_alphanumeric) {
-            a.symbol_only.push(format!("{} «{}»", label(), n.name.trim()));
+            a.symbol_only.push(format!("{} \"{}\"", label(), n.name.trim()));
         }
         if n.has(STATE_SENSITIVE) && !n.has(STATE_FOCUSABLE) && n.role != "page tab" {
-            a.not_focusable.push(format!("{} «{}»", label(), short(&n.name, 40)));
+            a.not_focusable.push(format!("{} \"{}\"", label(), short(&n.name, 40)));
         }
     }
     a
@@ -391,6 +525,7 @@ fn dump_tree(nodes: &[Node]) -> String {
         let mut st = String::new();
         for (bit, ch) in [
             (STATE_SHOWING, 'S'),
+            (STATE_VISIBLE, 'v'),
             (STATE_SENSITIVE, 's'),
             (STATE_FOCUSABLE, 'F'),
             (STATE_FOCUSED, '*'),
@@ -417,44 +552,52 @@ fn dump_tree(nodes: &[Node]) -> String {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Stand: Xvfb + private session bus + temporary profile
+// Stand: Xvfb + private buses + temporary profile + bubblewrap
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct Stand {
+    display: String,
     xvfb: Child,
     dbus: Child,
+    a11y: Option<Child>,
+    /// A window manager on the stand (`REXON_A11Y_STAND_WM`), as on a desktop.
+    wm: Option<Child>,
     window: Option<Child>,
     profile: PathBuf,
     runtime: PathBuf,
     env: Vec<(String, String)>,
+    /// Where the stubs of [`BLOCKED_COMMANDS`] write the refused calls.
+    blocked_log: PathBuf,
+    /// The bubblewrap command line before the window (empty without bwrap).
+    wrap: Vec<String>,
+    notes: Vec<String>,
 }
 
 impl Stand {
-    fn start(out: &Path) -> Result<Stand, String> {
+    fn start(out: &Path, config: &sc::StandConfig, language: Option<&str>) -> Result<Stand, String> {
         let display = (140..240)
             .find(|n| !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() && !Path::new(&format!("/tmp/.X{n}-lock")).exists())
-            .ok_or("нет свободного номера дисплея")?;
+            .ok_or("no free display number")?;
         let xvfb = Command::new("Xvfb")
-            .args([format!(":{display}"), "-screen".into(), "0".into(), "1600x1000x24".into(), "-nolisten".into(), "tcp".into()])
+            .args([format!(":{display}"), "-screen".into(), "0".into(), format!("{STAND_W}x{STAND_H}x24"), "-nolisten".into(), "tcp".into()])
             .stdout(Stdio::null())
             .stderr(log_file(out, "xvfb.log")?)
             .process_group(0)
             .spawn()
-            .map_err(|e| format!("Xvfb не запустился: {e}"))?;
+            .map_err(|e| format!("Xvfb did not start: {e}"))?;
         let sock = PathBuf::from(format!("/tmp/.X11-unix/X{display}"));
         let t = Instant::now();
         while !sock.exists() {
             if t.elapsed() > Duration::from_secs(10) {
-                return Err("Xvfb не поднял сокет за 10 с".into());
+                return Err("Xvfb did not create its socket in 10 s".into());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
 
         // A temporary profile. Short path in the temp dir: XDG_RUNTIME_DIR holds sockets.
         let profile = std::env::temp_dir().join(format!("rexon-a11y-{}", std::process::id()));
-        let dirs = ["home", "config", "data", "cache", "state", "runtime"];
-        for d in dirs {
-            std::fs::create_dir_all(profile.join(d)).map_err(|e| format!("профиль: {e}"))?;
+        for d in ["home", "config", "data", "cache", "state", "runtime", "bin"] {
+            std::fs::create_dir_all(profile.join(d)).map_err(|e| format!("profile: {e}"))?;
         }
         // XDG_RUNTIME_DIR holds sockets (108-byte limit, GTK helpers on the bus
         // fail with "Socket name too long" under a deep TMPDIR): a short path
@@ -462,16 +605,44 @@ impl Stand {
         let short_runtime = PathBuf::from(format!("/tmp/rxa11y-{}", std::process::id()));
         let runtime = if std::fs::create_dir(&short_runtime).is_ok() { short_runtime } else { profile.join("runtime") };
         std::fs::set_permissions(&runtime, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .map_err(|e| format!("профиль: {e}"))?;
+            .map_err(|e| format!("profile: {e}"))?;
         let rexon_cfg = profile.join("config").join("rexon");
-        std::fs::create_dir_all(&rexon_cfg).map_err(|e| format!("профиль: {e}"))?;
+        std::fs::create_dir_all(&rexon_cfg).map_err(|e| format!("profile: {e}"))?;
         let mut settings = serde_json::Map::new();
         settings.insert(rexon_core::onboarding::KEY_ENABLED.to_string(), serde_json::Value::Bool(false));
         let settings = serde_json::Value::Object(settings);
-        std::fs::write(rexon_cfg.join("settings.json"), settings.to_string()).map_err(|e| format!("профиль: {e}"))?;
+        std::fs::write(rexon_cfg.join("settings.json"), settings.to_string()).map_err(|e| format!("profile: {e}"))?;
+
+        // Stubs: a call that would ask for a password (or build from the AUR)
+        // is written down and refused.
+        let blocked_log = runtime.join("blocked.log");
+        let stub = profile.join("bin").join("rexon-robot-blocked");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> '{}'\necho \"rexon-a11y-robot: $0 is blocked on the stand\" >&2\nexit 126\n",
+                blocked_log.display()
+            ),
+        )
+        .map_err(|e| format!("stub: {e}"))?;
+        std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| format!("stub: {e}"))?;
+        for c in BLOCKED_COMMANDS {
+            let _ = std::os::unix::fs::symlink(&stub, profile.join("bin").join(c));
+        }
 
         let p = |d: &str| profile.join(d).to_string_lossy().into_owned();
-        let mut env: Vec<(String, String)> = vec![
+        let path = format!("{}:{}", p("bin"), std::env::var("PATH").unwrap_or_default());
+        let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| inherit_var(k)).collect();
+        if let Some(lang) = language {
+            set_language(&mut env, lang);
+        }
+        for (k, v) in &config.env {
+            env.retain(|(ek, _)| ek != k);
+            env.push((k.clone(), v.clone()));
+        }
+        env.retain(|(k, _)| k != "PATH");
+        env.extend([
+            ("PATH".to_string(), path),
             ("DISPLAY".into(), format!(":{display}")),
             ("HOME".into(), p("home")),
             ("XDG_CONFIG_HOME".into(), p("config")),
@@ -479,19 +650,30 @@ impl Stand {
             ("XDG_CACHE_HOME".into(), p("cache")),
             ("XDG_STATE_HOME".into(), p("state")),
             ("XDG_RUNTIME_DIR".into(), runtime.to_string_lossy().into_owned()),
-            ("XDG_SESSION_TYPE".into(), "x11".into()),
+            // No system bus: nothing reaches polkit or system services.
+            ("DBUS_SYSTEM_BUS_ADDRESS".into(), format!("unix:path={}/no-system-bus", runtime.display())),
             ("QT_QPA_PLATFORM".into(), "xcb".into()),
             ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON".into(), "1".into()),
             ("QT_ACCESSIBILITY".into(), "1".into()),
             ("LIBGL_ALWAYS_SOFTWARE".into(), "1".into()),
             (rexon_core::installer::FIRST_RUN_ENV.into(), rexon_core::installer::FIRST_RUN_NEVER.into()),
-        ];
-        // Everything else from the live environment stays out: SESSION_MANAGER
-        // (Qt would register with the live session manager), the live buses,
-        // WAYLAND_DISPLAY, the SSH/GPG agents. Kept: locale, PATH, the system
-        // XDG dirs and the desktop NAME (detection only, it connects nowhere).
-        let inherited: Vec<(String, String)> = std::env::vars().filter(|(k, _)| inherit_var(k)).collect();
-        env.splice(0..0, inherited);
+        ]);
+        if !env.iter().any(|(k, _)| k == "XDG_SESSION_TYPE") {
+            env.push(("XDG_SESSION_TYPE".into(), "x11".into()));
+        }
+
+        let mut notes = Vec::new();
+        let wrap = match which("bwrap") {
+            Some(bwrap) => bwrap_args(&bwrap, &profile, &runtime, &stub, &config.share, &mut notes)?,
+            None => {
+                if !config.share.is_empty() {
+                    return Err("[stand] share needs bubblewrap (bwrap), it is not installed".into());
+                }
+                notes.push("bwrap not found: the live HOME is NOT read-only for the stand window; pkexec/sudo are blocked only through PATH".into());
+                Vec::new()
+            }
+        };
+
         let mut cmd = Command::new("dbus-daemon");
         cmd.args(["--session", "--nofork", "--print-address=1"])
             .env_clear()
@@ -499,52 +681,107 @@ impl Stand {
             .stdout(Stdio::piped())
             .stderr(log_file(out, "dbus.log")?)
             .process_group(0);
-        let mut dbus = cmd.spawn().map_err(|e| format!("dbus-daemon не запустился: {e}"))?;
+        let mut dbus = cmd.spawn().map_err(|e| format!("dbus-daemon did not start: {e}"))?;
         let mut line = String::new();
-        BufReader::new(dbus.stdout.take().ok_or("нет вывода dbus-daemon")?)
+        BufReader::new(dbus.stdout.take().ok_or("no output from dbus-daemon")?)
             .read_line(&mut line)
-            .map_err(|e| format!("адрес шины: {e}"))?;
+            .map_err(|e| format!("bus address: {e}"))?;
         let addr = line.trim().to_string();
         if addr.is_empty() {
-            return Err("dbus-daemon не напечатал адрес".into());
+            return Err("dbus-daemon printed no address".into());
         }
         env.push(("DBUS_SESSION_BUS_ADDRESS".into(), addr));
-        Ok(Stand { xvfb, dbus, window: None, profile, runtime, env })
+        Ok(Stand { display: format!(":{display}"), xvfb, dbus, a11y: None, wm: None, window: None, profile, runtime, env, blocked_log, wrap, notes })
     }
 
-    fn session_address(&self) -> &str {
-        &self.env.iter().find(|(k, _)| k == "DBUS_SESSION_BUS_ADDRESS").unwrap().1
-    }
-
-    /// Activates the AT-SPI bus on the private session bus, switches
-    /// accessibility on and returns a connection to the AT-SPI bus.
-    fn atspi(&mut self) -> Result<Atspi, String> {
-        let session = zbus::blocking::connection::Builder::address(self.session_address())
-            .and_then(|b| b.method_timeout(Duration::from_secs(15)).build())
-            .map_err(|e| format!("сессионная шина: {e}"))?;
-        let bus_obj = ("org.a11y.Bus", "/org/a11y/bus");
-        let _ = session.call_method(
-            Some(bus_obj.0),
-            bus_obj.1,
-            Some("org.freedesktop.DBus.Properties"),
-            "Set",
-            &("org.a11y.Status", "IsEnabled", Value::from(true)),
-        );
-        let reply = session
-            .call_method(Some(bus_obj.0), bus_obj.1, Some("org.a11y.Bus"), "GetAddress", &())
-            .map_err(|e| format!("org.a11y.Bus.GetAddress (at-spi2-core установлен?): {e}"))?;
-        let addr: String = reply.body().deserialize().map_err(|e| format!("адрес a11y: {e}"))?;
-        // Exported to the window as well: Qt may otherwise race the launcher
-        // (the KDE runner does the same).
+    /// Starts the stand's own accessibility bus and returns a connection to it.
+    fn atspi(&mut self, out: &Path) -> Result<Atspi, String> {
+        // The accessibility bus is the stand's own `dbus-daemon` with the
+        // at-spi2 configuration: the registry is exec-activated from its
+        // service directory. The bus launcher (`org.a11y.Bus`) is not used —
+        // built with dbus-broker it activates the registry through the
+        // systemd user manager, which the private session bus does not have
+        // ("unit failed"). A fixed address, known before the bus starts: the
+        // registry inherits the bus's environment and must find the same bus
+        // (otherwise it asks `org.a11y.Bus` and lands on another one).
+        let conf = ["/usr/share/defaults/at-spi2/accessibility.conf", "/etc/at-spi2/accessibility.conf"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .ok_or("no accessibility.conf (is at-spi2-core installed?)")?;
+        let fixed = format!("unix:path={}", self.runtime.join("a11y-bus").display());
+        let mut a11y = Command::new("dbus-daemon")
+            .args([format!("--config-file={conf}").as_str(), format!("--address={fixed}").as_str(), "--nofork", "--print-address=1"])
+            .env_clear()
+            .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .env("AT_SPI_BUS_ADDRESS", &fixed)
+            .stdout(Stdio::piped())
+            .stderr(log_file(out, "dbus.log")?)
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("the accessibility bus did not start: {e}"))?;
+        let mut line = String::new();
+        BufReader::new(a11y.stdout.take().ok_or("no output from the accessibility bus")?)
+            .read_line(&mut line)
+            .map_err(|e| format!("accessibility bus address: {e}"))?;
+        self.a11y = Some(a11y);
+        let addr = line.trim().to_string();
+        if addr.is_empty() {
+            return Err("the accessibility bus printed no address".into());
+        }
+        // Exported to the window: Qt connects to it directly.
         self.env.push(("AT_SPI_BUS_ADDRESS".into(), addr.clone()));
-        let bus = zbus::blocking::connection::Builder::address(addr.as_str())
-            .and_then(|b| b.method_timeout(Duration::from_secs(5)).build())
-            .map_err(|e| format!("шина a11y: {e}"))?;
-        Ok(Atspi { bus })
+        Atspi::connect(&addr)
+    }
+
+    /// There is no window manager on the stand: the window keeps its minimum
+    /// size and a grid shows two rows. Spread the windows of the process
+    /// over the stand's screen (only the stand's own X server).
+    fn maximize(&self, pid: u32) -> String {
+        let Some(xdotool) = which("xdotool") else {
+            return "no xdotool: the window keeps its own size".into();
+        };
+        let ids = Command::new(&xdotool)
+            .args(["search", "--onlyvisible", "--pid", &pid.to_string()])
+            .env("DISPLAY", &self.display)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect::<Vec<_>>())
+            .unwrap_or_default();
+        for id in &ids {
+            let _ = Command::new(&xdotool).args(["windowmove", id, "0", "0"]).env("DISPLAY", &self.display).status();
+            let _ = Command::new(&xdotool)
+                .args(["windowsize", id, &STAND_W.to_string(), &STAND_H.to_string()])
+                .env("DISPLAY", &self.display)
+                .status();
+        }
+        format!("window resized to {STAND_W}×{STAND_H} ({} X window(s))", ids.len())
     }
 
     fn launch(&mut self, window: &Path, out: &Path) -> Result<u32, String> {
-        let child = Command::new(window)
+        // `REXON_A11Y_STAND_WM=marco` (or another window manager) on the
+        // stand's own display: frames, reparenting and focus as on a desktop.
+        if let Ok(wm) = std::env::var("REXON_A11Y_STAND_WM") {
+            if !wm.is_empty() && self.wm.is_none() {
+                let child = Command::new(&wm)
+                    .env_clear()
+                    .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                    .stdout(log_file(out, "wm.log")?)
+                    .stderr(log_file(out, "wm.log")?)
+                    .process_group(0)
+                    .spawn()
+                    .map_err(|e| format!("{wm}: {e}"))?;
+                self.wm = Some(child);
+                self.notes.push(format!("window manager on the stand: {wm}"));
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+        let mut cmd = if self.wrap.is_empty() {
+            Command::new(window)
+        } else {
+            let mut c = Command::new(&self.wrap[0]);
+            c.args(&self.wrap[1..]).arg("--").arg(window);
+            c
+        };
+        let child = cmd
             .env_clear()
             .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdout(log_file(out, "window.log")?)
@@ -558,6 +795,46 @@ impl Stand {
     }
 }
 
+/// The bubblewrap command line: the whole file system as it is, the live
+/// HOME read-only (the stand profile and its runtime folder stay writable),
+/// `[stand] share` bound read-only into the stand HOME, and the
+/// [`BLOCKED_COMMANDS`] that exist replaced by the stub — even when called
+/// by absolute path.
+fn bwrap_args(bwrap: &Path, profile: &Path, runtime: &Path, stub: &Path, share: &[String], notes: &mut Vec<String>) -> Result<Vec<String>, String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let mut a = vec![s(bwrap), "--dev-bind".into(), "/".into(), "/".into()];
+    let home = PathBuf::from(std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?);
+    if home.is_dir() {
+        a.extend(["--ro-bind".into(), s(&home), s(&home)]);
+    }
+    for dir in [profile, runtime] {
+        a.extend(["--bind".into(), s(dir), s(dir)]);
+    }
+    for sh in share {
+        let rel = sh.trim_start_matches("~/");
+        let src = home.join(rel);
+        if !src.exists() {
+            notes.push(format!("share {sh}: {} does not exist, skipped", src.display()));
+            continue;
+        }
+        a.extend(["--ro-bind".into(), s(&src), s(&profile.join("home").join(rel))]);
+        notes.push(format!("share {sh}: read-only in the stand HOME"));
+    }
+    for c in BLOCKED_COMMANDS {
+        for dir in ["/usr/bin", "/usr/local/bin"] {
+            let p = Path::new(dir).join(c);
+            // A symlink (run0 → systemd-run) cannot be a mount point, and its
+            // target serves other names: the PATH stub covers it.
+            if p.is_file() && !p.is_symlink() {
+                a.extend(["--ro-bind".into(), s(stub), s(&p)]);
+            }
+        }
+    }
+    a.push("--die-with-parent".into());
+    notes.push("bubblewrap: the live HOME is read-only for the window, pkexec/sudo/AUR helpers are stubs, no system bus".into());
+    Ok(a)
+}
+
 impl Drop for Stand {
     fn drop(&mut self) {
         // Process groups by pid of our own children only — never by name.
@@ -565,33 +842,47 @@ impl Drop for Stand {
         if let Some(w) = self.window.as_mut() {
             kids.push(w);
         }
+        if let Some(a) = self.a11y.as_mut() {
+            kids.push(a);
+        }
+        if let Some(w) = self.wm.as_mut() {
+            kids.push(w);
+        }
         kids.push(&mut self.dbus);
         kids.push(&mut self.xvfb);
         for c in kids {
-            let pid = c.id() as i32;
-            unsafe {
-                libc::kill(-pid, libc::SIGTERM);
-            }
-            let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(5) {
-                if matches!(c.try_wait(), Ok(Some(_))) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if !matches!(c.try_wait(), Ok(Some(_))) {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-                let _ = c.wait();
-            }
+            stop_group(c);
         }
         let _ = std::fs::remove_dir_all(&self.profile);
         let _ = std::fs::remove_dir_all(&self.runtime);
     }
 }
 
+fn stop_group(c: &mut Child) {
+    let pid = c.id() as i32;
+    unsafe {
+        libc::kill(-pid, libc::SIGTERM);
+    }
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(5) {
+        if matches!(c.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !matches!(c.try_wait(), Ok(Some(_))) {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        let _ = c.wait();
+    }
+}
+
 /// Live environment variables the stand passes on (see [`Stand::start`]).
+/// Everything else stays out: SESSION_MANAGER (Qt would register with the
+/// live session manager), the live buses, WAYLAND_DISPLAY, the SSH/GPG
+/// agents. Kept: locale, PATH, the system XDG dirs and the desktop NAME
+/// (detection only, it connects nowhere).
 fn inherit_var(name: &str) -> bool {
     const KEEP: &[&str] = &[
         "PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "XDG_DATA_DIRS",
@@ -599,6 +890,19 @@ fn inherit_var(name: &str) -> bool {
         "KDE_FULL_SESSION", "KDE_SESSION_VERSION", "QT_QPA_PLATFORMTHEME",
     ];
     KEEP.contains(&name) || name.starts_with("LC_")
+}
+
+/// The interface language of the window: `LANGUAGE` first, `LANG` to a
+/// UTF-8 locale of it, no `LC_ALL`/`LC_MESSAGES` that would override.
+fn set_language(env: &mut Vec<(String, String)>, lang: &str) {
+    env.retain(|(k, _)| !matches!(k.as_str(), "LANGUAGE" | "LANG" | "LC_ALL" | "LC_MESSAGES"));
+    let locale = match lang {
+        "en" => "en_US.UTF-8".to_string(),
+        l if l.contains('_') => format!("{l}.UTF-8"),
+        l => format!("{l}_{}.UTF-8", l.to_uppercase()),
+    };
+    env.push(("LANGUAGE".into(), lang.to_string()));
+    env.push(("LANG".into(), locale));
 }
 
 fn log_file(out: &Path, name: &str) -> Result<std::fs::File, String> {
@@ -610,56 +914,123 @@ fn log_file(out: &Path, name: &str) -> Result<std::fs::File, String> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Run
+// Live session
 // ─────────────────────────────────────────────────────────────────────────────
 
-struct Args {
-    out: PathBuf,
-    window: PathBuf,
-    sections: Vec<String>,
-    query: String,
-    settle: Duration,
-    tabs: usize,
+/// While it lives, accessibility of the live session is on; the previous
+/// value of `org.a11y.Status.IsEnabled` is put back on drop. The guard that
+/// puts it back exists from the moment the switch is turned on
+/// (`sc::switch_on_for_run`), so a failed `GetAddress` or bus connection
+/// after that turns it off again too.
+struct LiveA11y {
+    restore: sc::SwitchGuard<Box<dyn FnMut(bool)>>,
 }
 
-fn parse_args(args: &[String]) -> Result<Args, String> {
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let mut a = Args {
-        out: PathBuf::from(home).join(".cache/rexon/a11y"),
-        window: exe_dir.join("rexon-main-window"),
-        sections: Vec::new(),
-        query: "girl".into(),
-        settle: Duration::from_millis(2500),
-        tabs: 30,
-    };
-    let mut it = args.iter();
-    while let Some(k) = it.next() {
-        let (key, inline) = match k.split_once('=') {
-            Some((k, v)) => (k, Some(v.to_string())),
-            None => (k.as_str(), None),
-        };
-        let mut val = || inline.clone().or_else(|| it.next().cloned()).ok_or(format!("{key}: нужно значение"));
-        match key {
-            "--out" => a.out = PathBuf::from(val()?),
-            "--window" => a.window = PathBuf::from(val()?),
-            "--sections" => a.sections = val()?.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect(),
-            "--query" => a.query = val()?,
-            "--settle" => a.settle = Duration::from_secs_f64(val()?.parse().map_err(|_| "--settle: число секунд")?),
-            "--tabs" => a.tabs = val()?.parse().map_err(|_| "--tabs: число")?,
-            "-h" | "--help" => return Err(String::new()),
-            other => return Err(format!("неизвестный ключ {other}")),
-        }
+impl LiveA11y {
+    fn set_enabled(session: &Connection, on: bool) -> zbus::Result<()> {
+        session
+            .call_method(
+                Some("org.a11y.Bus"),
+                "/org/a11y/bus",
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &("org.a11y.Status", "IsEnabled", Value::from(on)),
+            )
+            .map(|_| ())
     }
-    Ok(a)
+
+    /// Accessibility was off before the run and the run turned it on.
+    fn switched_on(&self) -> bool {
+        self.restore.switched_on()
+    }
+
+    fn connect() -> Result<(LiveA11y, Atspi), String> {
+        let session = Connection::session().map_err(|e| format!("session bus: {e}"))?;
+        let was_enabled = session
+            .call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.freedesktop.DBus.Properties"), "Get", &("org.a11y.Status", "IsEnabled"))
+            .ok()
+            .and_then(|r| r.body().deserialize::<OwnedValue>().ok())
+            .and_then(|v| bool::try_from(v).ok())
+            .unwrap_or(false);
+        let back = session.clone();
+        let set: Box<dyn FnMut(bool)> = Box::new(move |on| {
+            let _ = LiveA11y::set_enabled(&back, on);
+        });
+        let (restore, at) = sc::switch_on_for_run(
+            was_enabled,
+            || LiveA11y::set_enabled(&session, true).map_err(|e| format!("org.a11y.Status.IsEnabled: {e}")),
+            set,
+            || {
+                let reply = session
+                    .call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.a11y.Bus"), "GetAddress", &())
+                    .map_err(|e| format!("org.a11y.Bus.GetAddress (is at-spi2-core installed?): {e}"))?;
+                let addr: String = reply.body().deserialize().map_err(|e| format!("accessibility address: {e}"))?;
+                Atspi::connect(&addr)
+            },
+        )?;
+        Ok((LiveA11y { restore }, at))
+    }
 }
 
-fn find_window(at: &Atspi, pid: u32, timeout: Duration) -> Option<ObjRef> {
-    let root: ObjRef = (REGISTRY.into(), OwnedObjectPath::try_from(ROOT_PATH).unwrap());
+// ─────────────────────────────────────────────────────────────────────────────
+// The Rexon application on the bus
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A top-level window of Rexon or of a process it started.
+#[derive(Clone, Debug)]
+struct Win {
+    obj: ObjRef,
+    title: String,
+    main: bool,
+    /// Of a process Rexon started (the full-screen show).
+    child: bool,
+    active: bool,
+}
+
+/// An element's place on screen (see [`Session::placed`]).
+#[derive(Clone)]
+struct Placement {
+    rect: (i32, i32, i32, i32),
+    window: (i32, i32, i32, i32),
+    /// The visible vertical span of the scrolled area, when there is a bar.
+    port: Option<(i32, i32)>,
+    visible: bool,
+    /// The scroll bar of the area that holds the element.
+    bar: Option<String>,
+    bar_node: Option<Node>,
+}
+
+impl Placement {
+    /// For the report: the rectangle, the window, the visible span of the area.
+    fn brief(&self) -> String {
+        format!("rect {:?}, window {:?}, area {:?}, bar {}, {}", self.rect, self.window, self.port, self.bar.as_deref().unwrap_or("none"), if self.visible { "in view" } else { "out of view" })
+    }
+}
+
+/// Where the robot acts: the accessibility bus and the Rexon process on it.
+struct Session {
+    at: Atspi,
+    /// The bus name of Rexon's accessibility application.
+    app_bus: String,
+    rexon_pid: u32,
+    main: ObjRef,
+}
+
+/// Finds the Rexon window: the application that runs the window binary and
+/// whose process is `owner` or its descendant (the stand: bubblewrap is the
+/// child of the robot); live — the process of `exe`, or any window binary.
+fn find_rexon(at: &Atspi, owner: Option<u32>, exe: Option<&Path>, timeout: Duration) -> Option<(String, u32, ObjRef)> {
     let t = Instant::now();
-    while t.elapsed() < timeout {
-        for app in at.children(&root) {
-            if at.pid_of(&app.0) != Some(pid) {
+    let want = exe.and_then(|p| std::fs::canonicalize(p).ok());
+    loop {
+        for app in at.apps() {
+            let Some(pid) = at.pid_of(&app.0) else { continue };
+            let ok = match (owner, &want) {
+                (Some(o), _) => is_descendant(pid, o) && exe_name(pid) == WINDOW_EXE,
+                (None, Some(w)) => exe_of(pid).as_ref() == Some(w),
+                (None, None) => exe_name(pid) == WINDOW_EXE,
+            };
+            if !ok {
                 continue;
             }
             // The process may publish several top-level windows (hidden helper
@@ -675,31 +1046,537 @@ fn find_window(at: &Atspi, pid: u32, timeout: Duration) -> Option<ObjRef> {
                 .map(|(w, name, _)| (w, name))
                 .collect();
             if let Some((w, _)) = shown.iter().find(|(_, n)| n.contains("Rexon")).or(shown.first()) {
-                return Some(w.clone());
+                return Some((app.0.clone(), pid, w.clone()));
             }
+        }
+        if t.elapsed() >= timeout {
+            return None;
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    None
 }
 
-/// Switches to a section tab: the AT-SPI "Press" action when the tab offers
-/// one, otherwise as a keyboard user does it — focus, then Space.
-fn activate_tab(at: &Atspi, tab: &Node) -> Result<String, String> {
-    at.focus(tab)?;
-    if tab.actions.iter().any(|a| a == "Press") {
-        at.do_action(tab, "Press")?;
-        return Ok("действием Press".into());
+impl Session {
+    /// The showing top-level windows of Rexon and of the processes it started.
+    fn windows(&self) -> Vec<Win> {
+        let mut out = Vec::new();
+        for app in self.at.apps() {
+            let own = app.0 == self.app_bus;
+            let child = !own && self.at.pid_of(&app.0).is_some_and(|p| p != self.rexon_pid && is_descendant(p, self.rexon_pid));
+            if !own && !child {
+                continue;
+            }
+            for w in self.at.children(&app) {
+                let st = self.at.states(&w);
+                if st & (1u64 << STATE_SHOWING | 1u64 << STATE_VISIBLE) == 0 {
+                    continue;
+                }
+                let title = self.at.prop_string(&w, IFACE_ACCESSIBLE, "Name");
+                out.push(Win { main: own && w == self.main, child, active: st & (1u64 << STATE_ACTIVE) != 0, title, obj: w });
+            }
+        }
+        // Dialogs first: a modal window is where a person looks.
+        out.sort_by_key(|w| (w.main, w.child));
+        out
     }
-    std::thread::sleep(Duration::from_millis(200));
-    at.key(KEYSYM_SPACE)?;
-    Ok("клавишей Пробел (у вкладки нет действия Press)".into())
+
+    /// Is a window of Rexon — the main one, a dialog or a window of a process
+    /// Rexon started (the full-screen show) — the active one? On X11 the
+    /// window manager's answer (`_NET_ACTIVE_WINDOW` and its process) is
+    /// taken first: a toolkit does not always report "active" over AT-SPI.
+    fn rexon_active(&self) -> bool {
+        if let Some(pid) = x11_active_pid() {
+            return is_descendant(pid, self.rexon_pid);
+        }
+        self.windows().iter().any(|w| w.active)
+    }
+
+    /// The pids of Rexon and of the processes it started.
+    fn family(&self) -> Vec<u32> {
+        let mut pids = vec![self.rexon_pid];
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                if let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() {
+                    if p != self.rexon_pid && is_descendant(p, self.rexon_pid) {
+                        pids.push(p);
+                    }
+                }
+            }
+        }
+        pids
+    }
+
+    /// Live, X11: make a Rexon window the active one before a click or a key
+    /// — the window of a child process first (the show the last action
+    /// opened), then a dialog, then the main window. Only windows of Rexon's
+    /// own processes are touched.
+    fn activate(&self) -> Result<String, String> {
+        let xdotool = which("xdotool").ok_or("no xdotool: the Rexon window cannot be activated")?;
+        let wins = self.windows();
+        let want = wins.iter().find(|w| w.child).or_else(|| wins.iter().find(|w| !w.main)).or_else(|| wins.iter().find(|w| w.main));
+        let title = want.map(|w| w.title.clone()).unwrap_or_default();
+        let mut fallback = None;
+        for pid in self.family() {
+            let ids = Command::new(&xdotool)
+                .args(["search", "--onlyvisible", "--pid", &pid.to_string()])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect::<Vec<_>>())
+                .unwrap_or_default();
+            for id in ids {
+                let name = Command::new(&xdotool)
+                    .args(["getwindowname", &id])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                if fallback.is_none() && pid == self.rexon_pid {
+                    fallback = Some((id.clone(), name.clone()));
+                }
+                if !title.is_empty() && name == title {
+                    let st = Command::new(&xdotool).args(["windowactivate", "--sync", &id]).status().map_err(|e| e.to_string())?;
+                    std::thread::sleep(Duration::from_millis(300));
+                    return if st.success() { Ok(format!("activated \"{name}\"")) } else { Err(format!("windowactivate \"{name}\" failed")) };
+                }
+            }
+        }
+        let (id, name) = fallback.ok_or("no X window of Rexon found")?;
+        let st = Command::new(&xdotool).args(["windowactivate", "--sync", &id]).status().map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(300));
+        if st.success() {
+            Ok(format!("activated \"{name}\""))
+        } else {
+            Err(format!("windowactivate \"{name}\" failed"))
+        }
+    }
+
+    /// Live: a click or a key may go only to a Rexon window — activate one
+    /// when another program is in front.
+    fn ensure_active(&self) -> Result<Option<String>, String> {
+        if self.rexon_active() {
+            return Ok(None);
+        }
+        if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("x11") {
+            return Err("the Rexon window is not active, and outside X11 the robot cannot activate it".into());
+        }
+        let how = self.activate()?;
+        if self.rexon_active() {
+            Ok(Some(how))
+        } else {
+            Err(format!("{how}, but the Rexon window is still not active"))
+        }
+    }
+
+    /// What a key would land on: the deepest focused element and the default
+    /// buttons of the active Rexon window (of every Rexon window when none
+    /// says it is active), each with the title of its window (empty for the
+    /// main one).
+    fn key_targets(&self) -> (Vec<(Node, String)>, Vec<(Node, String)>) {
+        let wins = self.windows();
+        let active: Vec<&Win> = wins.iter().filter(|w| w.active).collect();
+        let wins: Vec<&Win> = if active.is_empty() { wins.iter().collect() } else { active };
+        let (mut focused, mut defaults) = (Vec::new(), Vec::new());
+        for w in wins {
+            let context = if w.main { String::new() } else { w.title.clone() };
+            let nodes = self.at.walk(&w.obj, true);
+            // Containers report "focused" too when the focus is inside them.
+            if let Some(n) = nodes.iter().filter(|n| n.has(STATE_FOCUSED) && n.depth > 0).max_by_key(|n| n.depth) {
+                focused.push((n.clone(), context.clone()));
+            }
+            defaults.extend(nodes.into_iter().filter(|n| n.has(STATE_IS_DEFAULT) && n.on_screen()).map(|n| (n, context.clone())));
+        }
+        (focused, defaults)
+    }
+
+    /// Elements matching `t` on screen, with the title of their window
+    /// (empty for the main window), dialogs first.
+    fn find(&self, t: &Target) -> Vec<(Node, String)> {
+        if ignore_showing(t) {
+            return Vec::new();
+        }
+        let mut any = t.clone();
+        any.window = WindowSel::Any;
+        let mut out = Vec::new();
+        for w in self.windows() {
+            let wanted = match t.window {
+                WindowSel::Any => !w.child,
+                WindowSel::Main => w.main,
+                WindowSel::Dialog => !w.main && !w.child,
+                WindowSel::Child => w.child,
+            };
+            if !wanted {
+                continue;
+            }
+            let nodes = self.at.walk(&w.obj, true);
+            let mut views: Vec<NodeView> = nodes.iter().map(Node::view).collect();
+            // The window frame itself is not "showing" in every toolkit.
+            if let Some(v) = views.first_mut() {
+                v.showing = true;
+            }
+            let mut here: Vec<(Node, String)> = sc::pick(&views, &any)
+                .into_iter()
+                .map(|i| (nodes[i].clone(), if w.main { String::new() } else { w.title.clone() }))
+                .collect();
+            // In each window SHOWING and VISIBLE first: an element marked so
+            // by the toolkit itself before one only inside a shown container.
+            here.sort_by_key(|(n, _)| !(n.has(STATE_SHOWING) && n.has(STATE_VISIBLE)));
+            out.extend(here);
+        }
+        out
+    }
+
+    /// The target exists but lies outside the visible part of a scrolled
+    /// area: inside a container that is on screen, not SHOWING itself, but
+    /// with a real place (an item hidden with `visible: false` has no place
+    /// at all — Qt reports an empty rectangle, and it is never taken).
+    /// Returns the element and the window it is in.
+    /// Where an element is, by its rectangle: inside the window and inside
+    /// the visible part of the scrolled area (the vertical span of the
+    /// nearest scroll bar to its right). A second opinion next to the
+    /// toolkit's SHOWING, which a live session was seen not to update for the
+    /// items of a grid card while it scrolled. `None` — no rectangle.
+    fn placed(&self, n: &Node, win: &Win) -> Option<Placement> {
+        let (x, y, w, h) = self.at.extents(n)?;
+        let (wx, wy, ww, wh) = self.at.extents(&Node { obj: Some(win.obj.clone()), ..Default::default() })?;
+        let (cx, cy) = (x + w / 2, y + h / 2);
+        let in_window = cx >= wx && cy >= wy && cx < wx + ww && cy < wy + wh;
+        // The scrolled area that holds the element: a vertical scroll bar
+        // whose container (its parent in the tree) has the element inside;
+        // the deepest such container wins. A bar of another area — the page
+        // scroll for a tab above it — says nothing about this element.
+        let nodes = self.at.walk(&win.obj, true);
+        let me = n.obj.as_ref().and_then(|o| nodes.iter().position(|m| m.obj.as_ref() == Some(o)));
+        let end = |i: usize| (i + 1..nodes.len()).find(|&j| nodes[j].depth <= nodes[i].depth).unwrap_or(nodes.len());
+        let mut port: Option<(usize, (i32, i32), usize)> = None;
+        if let Some(me) = me {
+            for (bi, b) in nodes.iter().enumerate() {
+                if b.role != "scroll bar" || !b.on_screen() {
+                    continue;
+                }
+                let Some((_, by, bw, bh)) = self.at.extents(b) else { continue };
+                if bh <= bw {
+                    continue;
+                }
+                let Some(pi) = (0..bi).rev().find(|&j| nodes[j].depth < b.depth) else { continue };
+                if me > pi && me < end(pi) && port.is_none_or(|(d, _, _)| nodes[pi].depth > d) {
+                    port = Some((nodes[pi].depth, (by, by + bh), bi));
+                }
+            }
+        }
+        let bar_node = port.map(|(_, _, bi)| nodes[bi].clone());
+        let port = port.map(|(_, span, _)| span);
+        // Wholly inside the visible span when it fits there, else its middle.
+        let in_port = port.is_none_or(|(top, bottom)| {
+            if h <= bottom - top {
+                y >= top - 2 && y + h <= bottom + 2
+            } else {
+                cy >= top && cy < bottom
+            }
+        });
+        Some(Placement {
+            rect: (x, y, w, h),
+            window: (wx, wy, ww, wh),
+            port,
+            visible: in_window && in_port,
+            bar: bar_node.as_ref().map(|b| format!("{:?}", self.at.extents(b))),
+            bar_node,
+        })
+    }
+
+    fn find_offscreen(&self, t: &Target) -> Option<(Node, Win, Placement)> {
+        let mut any = t.clone();
+        any.window = WindowSel::Any;
+        for w in self.windows() {
+            let wanted = match t.window {
+                WindowSel::Any => !w.child,
+                WindowSel::Main => w.main,
+                WindowSel::Dialog => !w.main && !w.child,
+                WindowSel::Child => w.child,
+            };
+            if !wanted {
+                continue;
+            }
+            let nodes = self.at.walk(&w.obj, true);
+            let mut views: Vec<NodeView> = nodes.iter().map(Node::view).collect();
+            if let Some(v) = views.first_mut() {
+                v.showing = true;
+            }
+            // Children of a shown container that match the target count as
+            // candidates here; their place decides below.
+            for (i, n) in nodes.iter().enumerate() {
+                if !views[i].showing && t.matches(&n.role, &n.name, &n.description, "") {
+                    views[i].showing = true;
+                }
+            }
+            for i in sc::pick(&views, &any) {
+                let n = &nodes[i];
+                if n.has(STATE_SHOWING) && !ignore_showing(t) {
+                    continue;
+                }
+                if let Some(p) = self.placed(n, &w) {
+                    return Some((n.clone(), w.clone(), p));
+                }
+            }
+        }
+        None
+    }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Acting: every action goes through the door
+// ─────────────────────────────────────────────────────────────────────────────
+
+struct Driver<'a> {
+    s: &'a Session,
+    policy: Policy,
+    live: bool,
+    actions: Vec<String>,
+}
+
+impl Driver<'_> {
+    /// Live, the robot acts only on Rexon's own elements; on the stand also
+    /// on the windows of processes Rexon started (everything there is ours).
+    fn own(&self, node: &Node) -> Result<(), String> {
+        match &node.obj {
+            Some(o) if o.0 == self.s.app_bus => Ok(()),
+            Some(_) if !self.live => Ok(()),
+            _ => Err("not an element of the Rexon window".into()),
+        }
+    }
+
+    fn door(&self, node: &Node, context: &str, intent: Intent, action: &str) -> Result<(), String> {
+        action_allowed(&node.role, &node.label(), context, intent, action, &self.policy)
+    }
+
+    fn log(&mut self, what: String) {
+        self.actions.push(what);
+    }
+
+    /// Press an element: its own action when it has one, otherwise a mouse
+    /// click on its middle (checked as "Press" by the door).
+    fn press(&mut self, node: &Node, context: &str) -> Result<String, String> {
+        let res = self.press_inner(node, context);
+        self.log(format!("press {} {}: {}", node.short(), ctx(context), res.as_ref().map_or_else(|e| format!("REFUSED/FAILED: {e}"), |h| h.clone())));
+        res
+    }
+
+    fn press_inner(&self, node: &Node, context: &str) -> Result<String, String> {
+        self.own(node)?;
+        // Read the states again: an element hidden since the walk (a
+        // sidebar row of the previous desktop) is never pressed.
+        if let Some(obj) = &node.obj {
+            let st = self.s.at.states(obj);
+            if st & (1u64 << STATE_VISIBLE | 1u64 << STATE_SHOWING) == 0 && !node.shown {
+                return Err("the element is not visible".into());
+            }
+            if st & (1u64 << STATE_VISIBLE | 1u64 << STATE_SHOWING) == 0 && node.role == "list item" {
+                return Err("the list item is not visible (a hidden delegate)".into());
+            }
+        }
+        for a in ["Press", "Click", "Activate", "Toggle", "Select"] {
+            if node.actions.iter().any(|x| x == a) {
+                self.door(node, context, Intent::Action, a)?;
+                let replied = self.s.at.do_action_raw(node, a)?;
+                return Ok(if replied {
+                    format!("action {a}")
+                } else {
+                    format!("action {a} (no reply in 5 s: a modal window is probably open)")
+                });
+            }
+        }
+        self.door(node, context, Intent::Action, "Press")?;
+        let (x, y, w, h) = self.s.at.extents(node).ok_or("the element has no action and no screen position")?;
+        let (cx, cy) = (x + w / 2, y + h / 2);
+        // The point must lie inside a Rexon window: a stale or hidden
+        // element may report a place another program now shows.
+        let inside = self.s.windows().iter().any(|win| {
+            self.s.at.extents(&Node { obj: Some(win.obj.clone()), ..Default::default() })
+                .is_some_and(|(wx, wy, ww, wh)| cx >= wx && cy >= wy && cx < wx + ww && cy < wy + wh)
+        });
+        if !inside {
+            return Err(format!("the click point {cx},{cy} is outside every Rexon window"));
+        }
+        let mut how = String::new();
+        if self.live {
+            if let Some(a) = self.s.ensure_active()? {
+                how = format!(" ({a} first)");
+            }
+        }
+        self.s.at.click(cx, cy)?;
+        Ok(format!("mouse click at {cx},{cy} (the element has no action){how}"))
+    }
+
+    fn focus(&mut self, node: &Node, context: &str) -> Result<(), String> {
+        self.own(node)?;
+        let a = if node.actions.iter().any(|a| a == "SetFocus") { "SetFocus" } else { "Set Focus" };
+        self.door(node, context, Intent::Action, a)?;
+        self.s.at.do_action_raw(node, a).map(|_| ())
+    }
+
+    fn set_text(&mut self, node: &Node, context: &str, text: &str) -> Result<String, String> {
+        let res = (|| {
+            self.own(node)?;
+            self.door(node, context, Intent::SetText, "")?;
+            let obj = node.obj.as_ref().ok_or("no reference")?;
+            self.s
+                .at
+                .call::<_, bool>(obj, IFACE_EDITABLE_TEXT, "SetTextContents", &(text,))
+                .map_err(|e| format!("SetTextContents: {e}"))?;
+            // Read back: what a screen reader would hear in the field now.
+            Ok(self.s.at.text_of(obj))
+        })();
+        self.log(format!("type \"{text}\" into {} {}: {res:?}", node.short(), ctx(context)));
+        res
+    }
+
+    /// Send a key to the active Rexon window. A key that activates something
+    /// (Return, Space…) goes through the door like a press of what it lands
+    /// on: the focused element and, for Return, the default buttons
+    /// (`sc::key_allowed`). `expected` — the element the robot has just
+    /// focused itself (already through the door): it stands for the focus
+    /// when the toolkit reports none.
+    fn key(&mut self, name: &str, keysym: i32, expected: Option<(&Node, &str)>) -> Result<(), String> {
+        let res = (|| {
+            self.key_door(name, keysym, expected)?;
+            let mut how = String::new();
+            if self.live {
+                if let Some(a) = self.s.ensure_active()? {
+                    how = format!(" ({a} first)");
+                }
+            }
+            self.s.at.key(keysym).map(|_| how)
+        })();
+        self.log(format!("key {name}: {res:?}"));
+        res.map(|_| ())
+    }
+
+    fn key_door(&self, name: &str, keysym: i32, expected: Option<(&Node, &str)>) -> Result<(), String> {
+        if sc::key_effect(keysym).is_none() {
+            return Ok(());
+        }
+        let (mut focused, defaults) = self.s.key_targets();
+        if focused.is_empty() {
+            focused.extend(expected.map(|(n, c)| (n.clone(), c.to_string())));
+        }
+        // The door reads the name and the description together, as for a press.
+        let owned = |v: &[(Node, String)]| -> Vec<(String, String, String)> {
+            v.iter().map(|(n, c)| (n.role.clone(), n.label(), c.clone())).collect()
+        };
+        let (f, d) = (owned(&focused), owned(&defaults));
+        fn refs(v: &[(String, String, String)]) -> Vec<sc::KeyTarget<'_>> {
+            v.iter().map(|(role, name, context)| sc::KeyTarget { role, name, context }).collect()
+        }
+        sc::key_allowed(name, keysym, &refs(&f), &refs(&d), &self.policy).map_err(|e| format!("{KEY_REFUSED}{e}"))
+    }
+
+    /// Switches to a section tab: the AT-SPI "Press" action when the tab offers
+    /// one, otherwise as a keyboard user does it — focus, then Space.
+    fn activate_tab(&mut self, tab: &Node) -> Result<String, String> {
+        self.focus(tab, "")?;
+        if tab.actions.iter().any(|a| a == "Press") {
+            self.door(tab, "", Intent::Action, "Press")?;
+            let _ = self.s.at.do_action_raw(tab, "Press")?;
+            self.log(format!("tab {}: action Press", tab.short()));
+            return Ok("action Press".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        self.key("space", KEYSYM_SPACE, Some((tab, "")))?;
+        Ok("the Space key (the tab has no Press action)".into())
+    }
+}
+
+fn ctx(context: &str) -> String {
+    if context.is_empty() {
+        "(main window)".to_string()
+    } else {
+        format!("(window \"{context}\")")
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Arguments
+// ─────────────────────────────────────────────────────────────────────────────
+
+struct Args {
+    out: PathBuf,
+    window: PathBuf,
+    window_given: bool,
+    sections: Vec<String>,
+    query: String,
+    settle: Duration,
+    tabs: usize,
+    language: Option<String>,
+    scenario: Option<PathBuf>,
+    live: bool,
+    /// The stand keeps the window at its own size (like a person who never
+    /// maximized it): checks scrolling to what is below the fold.
+    keep_size: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let mut a = Args {
+        out: PathBuf::from(home).join(".cache/rexon/a11y"),
+        window: exe_dir.join(WINDOW_EXE),
+        window_given: false,
+        sections: Vec::new(),
+        query: "girl".into(),
+        settle: Duration::from_millis(2500),
+        tabs: 30,
+        language: None,
+        scenario: None,
+        live: false,
+        keep_size: false,
+    };
+    let mut confirmed = false;
+    let mut it = args.iter();
+    while let Some(k) = it.next() {
+        let (key, inline) = match k.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_string())),
+            None => (k.as_str(), None),
+        };
+        let mut val = || inline.clone().or_else(|| it.next().cloned()).ok_or(format!("{key}: needs a value"));
+        match key {
+            "--out" => a.out = PathBuf::from(val()?),
+            "--window" => {
+                a.window = PathBuf::from(val()?);
+                a.window_given = true;
+            }
+            "--sections" => a.sections = val()?.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect(),
+            "--query" => a.query = val()?,
+            "--settle" => a.settle = Duration::from_secs_f64(val()?.parse().map_err(|_| "--settle: seconds")?),
+            "--tabs" => a.tabs = val()?.parse().map_err(|_| "--tabs: a number")?,
+            "--language" => a.language = Some(val()?),
+            "--scenario" => a.scenario = Some(PathBuf::from(val()?)),
+            "--live" => a.live = true,
+            "--keep-size" => a.keep_size = true,
+            sc::LIVE_CONFIRM_FLAG => confirmed = true,
+            "-h" | "--help" => return Err(String::new()),
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    sc::live_gate(a.live, confirmed, a.scenario.is_some())?;
+    Ok(a)
+}
+
+fn clean_out(out: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    for f in std::fs::read_dir(out).map_err(|e| e.to_string())?.flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".log") || name.ends_with(".png") || name.starts_with("tree-") || name == "report.txt" || name == "journal.txt" {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Audit run (no scenario)
+// ─────────────────────────────────────────────────────────────────────────────
 
 fn push_audit(r: &mut String, a: &Audit) {
     let _ = writeln!(
         r,
-        "  элементов: {}, управляющих: {}, без имени: {}, только описание: {}, имя из одних значков: {}, без фокуса с клавиатуры: {}, действие без роли: {}",
+        "  elements: {}, controls: {}, unnamed: {}, description only: {}, name of symbols only: {}, no keyboard focus: {}, action without a role: {}",
         a.total,
         a.interactive,
         a.unnamed.len(),
@@ -709,11 +1586,11 @@ fn push_audit(r: &mut String, a: &Audit) {
         a.roleless.len()
     );
     for (title, list) in [
-        ("без имени", &a.unnamed),
-        ("только описание", &a.described_only),
-        ("имя из значков", &a.symbol_only),
-        ("без фокуса", &a.not_focusable),
-        ("действие без роли", &a.roleless),
+        ("unnamed", &a.unnamed),
+        ("description only", &a.described_only),
+        ("name of symbols", &a.symbol_only),
+        ("no focus", &a.not_focusable),
+        ("action without a role", &a.roleless),
     ] {
         // Collapse repeats (a grid of identical cards) into one line with a count.
         let mut counted: BTreeMap<&str, usize> = BTreeMap::new();
@@ -727,56 +1604,59 @@ fn push_audit(r: &mut String, a: &Audit) {
     }
 }
 
-fn run(a: &Args) -> Result<String, String> {
-    std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
-    for f in std::fs::read_dir(&a.out).map_err(|e| e.to_string())?.flatten() {
-        let name = f.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".log") || name.starts_with("tree-") || name == "report.txt" {
-            let _ = std::fs::remove_file(f.path());
-        }
-    }
+fn run_audit(a: &Args) -> Result<String, String> {
+    clean_out(&a.out)?;
     if !a.window.exists() {
-        return Err(format!("окно не найдено: {} (cargo build-app)", a.window.display()));
+        return Err(format!("window not found: {} (cargo build-app)", a.window.display()));
     }
-    let mut stand = Stand::start(&a.out)?;
-    let at = stand.atspi()?;
-    let pid = stand.launch(&a.window, &a.out)?;
-    let win = find_window(&at, pid, Duration::from_secs(60))
-        .ok_or("окно Rexon не появилось на шине доступности за 60 с (см. window.log)")?;
+    let mut stand = Stand::start(&a.out, &sc::StandConfig::default(), a.language.as_deref())?;
+    let at = stand.atspi(&a.out)?;
+    let owner = stand.launch(&a.window, &a.out)?;
+    let (app_bus, rexon_pid, win) = find_rexon(&at, Some(owner), None, Duration::from_secs(60))
+        .ok_or("the Rexon window did not appear on the accessibility bus in 60 s (see window.log)")?;
+    if !a.keep_size {
+        let resized = stand.maximize(rexon_pid);
+        stand.notes.push(resized);
+    }
+    let session = Session { at, app_bus, rexon_pid, main: win.clone() };
+    let mut drv = Driver { s: &session, policy: Policy::safe(), live: false, actions: Vec::new() };
     std::thread::sleep(a.settle);
+    let at = &session.at;
 
     let mut r = String::new();
-    let mut actions_log = String::new();
     let mut totals = Audit::default();
-    let _ = writeln!(r, "Робот доступности Rexon (AT-SPI2, rexon-a11y-robot)");
-    let _ = writeln!(r, "окно: {} (pid {pid}), запрос поиска: «{}»\n", a.window.display(), a.query);
+    let _ = writeln!(r, "Rexon accessibility robot (AT-SPI2, rexon-a11y-robot)");
+    let _ = writeln!(r, "window: {} (pid {rexon_pid}), search query: \"{}\"", a.window.display(), a.query);
+    for n in &stand.notes {
+        let _ = writeln!(r, "stand: {n}");
+    }
+    r.push('\n');
 
     let first = at.walk(&win, false);
     std::fs::write(a.out.join("tree-00-start.txt"), dump_tree(&first)).map_err(|e| e.to_string())?;
     let tabs: Vec<Node> = first.iter().filter(|n| n.role == "page tab").cloned().collect();
-    let _ = writeln!(r, "== Вкладки разделов (роль page tab) ==");
+    let _ = writeln!(r, "== Section tabs (role page tab) ==");
     if tabs.is_empty() {
-        let _ = writeln!(r, "  НЕ НАЙДЕНО ни одной: робот не может переключать разделы");
+        let _ = writeln!(r, "  NONE FOUND: the robot cannot switch sections");
     }
     for t in &tabs {
-        let _ = writeln!(r, "  «{}» {{{}}}", t.name, t.actions.join(","));
+        let _ = writeln!(r, "  \"{}\" {{{}}}", t.name, t.actions.join(","));
     }
 
-    let mut not_found: Vec<String> = a.sections.iter().filter(|s| !tabs.iter().any(|t| t.name.to_lowercase().contains(s.as_str()))).cloned().collect();
+    let mut not_found: Vec<String> =
+        a.sections.iter().filter(|s| !tabs.iter().any(|t| t.name.to_lowercase().contains(s.as_str()))).cloned().collect();
     for (i, tab) in tabs.iter().enumerate() {
         if !a.sections.is_empty() && !a.sections.iter().any(|s| tab.name.to_lowercase().contains(s.as_str())) {
             continue;
         }
-        let _ = writeln!(r, "\n== Раздел {}: «{}» ==", i + 1, tab.name);
-        let pressed = activate_tab(&at, tab);
-        let _ = writeln!(actions_log, "Press вкладка «{}»: {}", tab.name, pressed.as_ref().map_or_else(|e| e.clone(), |how| how.clone()));
-        match &pressed {
+        let _ = writeln!(r, "\n== Section {}: \"{}\" ==", i + 1, tab.name);
+        match drv.activate_tab(tab) {
             Err(e) => {
-                let _ = writeln!(r, "  переключить не удалось: {e}");
+                let _ = writeln!(r, "  could not switch: {e}");
                 continue;
             }
             Ok(how) => {
-                let _ = writeln!(r, "  переключено: {how}");
+                let _ = writeln!(r, "  switched: {how}");
             }
         }
         std::thread::sleep(a.settle);
@@ -784,8 +1664,8 @@ fn run(a: &Args) -> Result<String, String> {
         let selected = nodes
             .iter()
             .any(|n| n.role == "page tab" && n.name == tab.name && (n.has(STATE_SELECTED) || n.has(STATE_CHECKED)));
-        let verdict = if selected { "да" } else { "НЕ подтверждено (у вкладки нет состояния selected/checked)" };
-        let _ = writeln!(r, "  вкладка выбрана: {verdict}");
+        let verdict = if selected { "yes" } else { "NOT confirmed (the tab has no selected/checked state)" };
+        let _ = writeln!(r, "  tab selected: {verdict}");
         let au = audit(&nodes);
         push_audit(&mut r, &au);
         totals.total += au.total;
@@ -798,44 +1678,44 @@ fn run(a: &Args) -> Result<String, String> {
 
         // Search: the first editable field whose name says "search".
         let fields: Vec<&Node> = nodes.iter().filter(|n| n.editable && n.has(STATE_SHOWING)).collect();
-        let search = fields.iter().find(|n| action_allowed(&n.role, &n.label(), Intent::SetText, "").is_ok());
-        let _ = writeln!(r, "  полей ввода на экране: {}", fields.len());
+        let search = fields.iter().find(|n| action_allowed(&n.role, &n.label(), "", Intent::SetText, "", &Policy::safe()).is_ok());
+        let _ = writeln!(r, "  input fields on screen: {}", fields.len());
         match search {
             None => {
-                let _ = writeln!(r, "  поле поиска по имени не найдено");
+                let _ = writeln!(r, "  no search field found by name");
                 for f in &fields {
-                    let _ = writeln!(r, "    поле [{}] «{}» ({}) в {}", f.role, f.name, short(&f.description, 50), f.where_());
+                    let _ = writeln!(r, "    field [{}] \"{}\" ({}) in {}", f.role, f.name, short(&f.description, 50), f.where_());
                 }
             }
             Some(f) => {
-                let res = at.set_text(f, &a.query);
-                let _ = writeln!(actions_log, "SetText «{}» ← «{}»: {:?}", f.name, a.query, res);
-                match res {
+                match drv.set_text(f, "", &a.query) {
                     Ok(back) => {
-                        let _ = writeln!(r, "  поиск: «{}» ← «{}», в поле теперь «{back}»", f.label().trim(), a.query);
+                        let _ = writeln!(r, "  search: \"{}\" ← \"{}\", the field now holds \"{back}\"", f.label().trim(), a.query);
                         // Confirm with Enter, like a person: focus the field first.
-                        let enter = at.focus(f).and_then(|_| {
+                        let enter = drv.focus(f, "").and_then(|_| {
                             std::thread::sleep(Duration::from_millis(300));
-                            at.key(KEYSYM_RETURN)
+                            drv.key("Return", KEYSYM_RETURN, Some((f, "")))
                         });
-                        let _ = writeln!(actions_log, "Enter в «{}»: {:?}", f.name, enter);
+                        drv.log(format!("Enter in \"{}\": {:?}", f.name, enter));
                     }
                     Err(e) => {
-                        let _ = writeln!(r, "  поиск: ввод не удался: {e}");
+                        let _ = writeln!(r, "  search: typing failed: {e}");
                     }
                 }
                 std::thread::sleep(a.settle);
                 let after = at.walk(&win, false);
                 if let Some(b) = after.iter().find(|n| {
-                    n.has(STATE_SHOWING) && n.actions.iter().any(|x| x == "Press") && matches!(n.role.as_str(), "push button" | "button") && action_allowed(&n.role, &n.label(), Intent::Action, "Press").is_ok()
+                    n.has(STATE_SHOWING)
+                        && n.actions.iter().any(|x| x == "Press")
+                        && matches!(n.role.as_str(), "push button" | "button")
+                        && action_allowed(&n.role, &n.label(), "", Intent::Action, "Press", &Policy::safe()).is_ok()
                 }) {
-                    let res = at.do_action(b, "Press");
-                    let _ = writeln!(actions_log, "Press кнопка «{}»: {res:?}", b.name);
-                    let _ = writeln!(r, "  кнопка поиска «{}»: {}", b.name, res.map_or_else(|e| e, |_| "нажата".into()));
+                    let res = drv.press(b, "");
+                    let _ = writeln!(r, "  search button \"{}\": {}", b.name, res.map_or_else(|e| e, |_| "pressed".into()));
                     std::thread::sleep(a.settle);
                 }
                 let after = at.walk(&win, false);
-                let _ = writeln!(r, "  после поиска элементов: {} (до: {})", after.len(), nodes.len());
+                let _ = writeln!(r, "  elements after the search: {} (before: {})", after.len(), nodes.len());
                 std::fs::write(a.out.join(format!("tree-{:02}-search.txt", i + 1)), dump_tree(&after)).map_err(|e| e.to_string())?;
             }
         }
@@ -844,40 +1724,40 @@ fn run(a: &Args) -> Result<String, String> {
 
     // Keyboard: where does Tab take the focus, starting from the first tab?
     if a.tabs > 0 {
-        let _ = writeln!(r, "\n== Клавиатура: {} нажатий Tab ==", a.tabs);
+        let _ = writeln!(r, "\n== Keyboard: {} Tab presses ==", a.tabs);
         if let Some(t) = tabs.first() {
-            let _ = activate_tab(&at, t);
+            let _ = drv.activate_tab(t);
             std::thread::sleep(a.settle);
         }
         let mut stops: Vec<String> = Vec::new();
         for _ in 0..a.tabs {
             if let Err(e) = at.key(KEYSYM_TAB) {
-                let _ = writeln!(r, "  нажатие не удалось: {e}");
+                let _ = writeln!(r, "  the key press failed: {e}");
                 break;
             }
             std::thread::sleep(Duration::from_millis(250));
             // Containers report "focused" too when the focus is inside them:
             // the stop is the deepest focused element.
             let focused = at.walk(&win, true).into_iter().filter(|n| n.has(STATE_FOCUSED) && n.depth > 0).max_by_key(|n| n.depth);
-            let stop = focused.map_or("(фокус потерян или не виден через AT-SPI)".to_string(), |n| {
-                format!("[{}] «{}»{}", n.role, short(&n.name, 50), if n.name.trim().is_empty() { " ← БЕЗ ИМЕНИ" } else { "" })
+            let stop = focused.map_or("(focus lost or not visible through AT-SPI)".to_string(), |n| {
+                format!("[{}] \"{}\"{}", n.role, short(&n.name, 50), if n.name.trim().is_empty() { " ← NO NAME" } else { "" })
             });
             stops.push(stop);
         }
         for (i, s) in stops.iter().enumerate() {
             let _ = writeln!(r, "  {:2}. {s}", i + 1);
         }
-        let unnamed = stops.iter().filter(|s| s.contains("БЕЗ ИМЕНИ")).count();
+        let unnamed = stops.iter().filter(|s| s.contains("NO NAME")).count();
         let lost = stops.iter().filter(|s| s.starts_with('(')).count();
-        let _ = writeln!(r, "  остановок без имени: {unnamed}, без видимого фокуса: {lost}");
+        let _ = writeln!(r, "  stops without a name: {unnamed}, without visible focus: {lost}");
     }
 
     let mut head = String::new();
-    let _ = writeln!(head, "== Итог ==");
-    let _ = writeln!(head, "  разделов найдено: {}, пройдено: {}", tabs.len(), r.matches("\n== Раздел").count());
+    let _ = writeln!(head, "== Summary ==");
+    let _ = writeln!(head, "  sections found: {}, visited: {}", tabs.len(), r.matches("\n== Section ").count());
     if !not_found.is_empty() {
         not_found.sort();
-        let _ = writeln!(head, "  НЕ найдены разделы по --sections: {}", not_found.join(", "));
+        let _ = writeln!(head, "  sections of --sections NOT found: {}", not_found.join(", "));
     }
     // Shared chrome (the tab strip, the window menu) is seen in every
     // section: the summary counts each distinct element once.
@@ -885,10 +1765,898 @@ fn run(a: &Args) -> Result<String, String> {
         list.sort();
         list.dedup();
     }
-    let _ = writeln!(head, "  (элементов/управляющих — сумма по разделам; списки — без повторов между разделами)");
+    let _ = writeln!(head, "  (elements/controls — summed over sections; lists — without repeats between sections)");
     push_audit(&mut head, &totals);
-    let _ = writeln!(head, "\n== Действия робота ==\n{actions_log}");
+    let _ = writeln!(head, "\n== Robot actions ==\n{}", drv.actions.join("\n"));
     Ok(format!("{r}\n{head}"))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Scenario run
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// How a step ended.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Pass(String),
+    Fail(String),
+    Skipped(String),
+    /// A password prompt appeared: the run stops, nothing is typed.
+    Password(String),
+}
+
+/// The scenario run's journal: every line is printed and written at once,
+/// so a run that hangs or is killed still leaves what it did.
+struct Journal {
+    file: std::fs::File,
+    start: Instant,
+}
+
+impl Journal {
+    fn line(&mut self, s: &str) {
+        let t = self.start.elapsed().as_secs_f64();
+        let l = format!("[{t:7.1}s] {s}");
+        println!("{l}");
+        let _ = writeln!(self.file, "{l}");
+    }
+}
+
+struct Run<'a> {
+    s: &'a Session,
+    drv: Driver<'a>,
+    out: PathBuf,
+    live: bool,
+    display: Option<String>,
+    blocked_log: Option<PathBuf>,
+    blocked_seen: usize,
+    settle: Duration,
+    shots: Vec<String>,
+}
+
+/// Unwraps the element a wait found (a wait for presence returns `Some`).
+macro_rules! found {
+    ($e:expr) => {
+        match $e {
+            Ok(Some(f)) => f,
+            Ok(None) => return Outcome::Fail("internal: the element was not returned".into()),
+            Err(o) => return o,
+        }
+    };
+}
+
+impl Run<'_> {
+    /// A password prompt anywhere: a stub call on the stand, a window of a
+    /// polkit agent (or titled like one) in the session, a password field in
+    /// a Rexon window.
+    fn password_prompt(&mut self) -> Option<String> {
+        if let Some(p) = &self.blocked_log {
+            let text = std::fs::read_to_string(p).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.len() > self.blocked_seen {
+                let new = lines[self.blocked_seen..].join("; ");
+                self.blocked_seen = lines.len();
+                return Some(format!("the window called a blocked command (a password prompt / an AUR build): {new}"));
+            }
+        }
+        for app in self.s.at.apps() {
+            if app.0 == self.s.app_bus {
+                continue;
+            }
+            let app_name = self.s.at.prop_string(&app, IFACE_ACCESSIBLE, "Name");
+            for w in self.s.at.children(&app) {
+                if self.s.at.states(&w) & (1u64 << STATE_SHOWING) == 0 {
+                    continue;
+                }
+                let title = self.s.at.prop_string(&w, IFACE_ACCESSIBLE, "Name");
+                if sc::looks_like_password_prompt(&app_name) || sc::looks_like_password_prompt(&title) {
+                    return Some(format!("a password window is on screen: \"{title}\" ({app_name})"));
+                }
+            }
+        }
+        if self.live && std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("x11") && which("xdotool").is_some() {
+            let out = Command::new("xdotool").args(["search", "--onlyvisible", "--classname", "polkit"]).output();
+            if out.is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty()) {
+                return Some("a polkit agent window is on screen".to_string());
+            }
+        }
+        for w in self.s.windows() {
+            if !w.child && !w.main && self.s.at.walk(&w.obj, true).iter().any(|n| n.role == "password text" && n.on_screen()) {
+                return Some(format!("a password field in the Rexon window \"{}\"", w.title));
+            }
+        }
+        None
+    }
+
+    /// One step of a scroll bar towards `dir` ("Increase"/"Decrease"), made
+    /// sure it moved: its own action first; when the bar's value did not
+    /// change — the value set over AT-SPI; when that did not move it either
+    /// — the mouse wheel over the scrolled area (left of the bar, inside a
+    /// Rexon window; live: the window activated first). `mode` remembers the
+    /// way that worked (0 action, 1 value, 2 wheel). Returns the journal line.
+    fn scroll_step(&mut self, bar: &Node, dir: &str, mode: &mut u8) -> String {
+        let Some(obj) = bar.obj.clone() else { return "no bar".into() };
+        let up = dir == "Decrease";
+        let v0 = self.s.at.value(&obj);
+        let mut tried = Vec::new();
+        while *mode <= 2 {
+            match *mode {
+                0 => {
+                    if self.drv.door(bar, "", Intent::Action, dir).is_ok() {
+                        let _ = self.s.at.do_action_raw(bar, dir);
+                    }
+                    tried.push(format!("action {dir}"));
+                }
+                1 => {
+                    let get = |n: &str| self.s.at.prop(&obj, IFACE_VALUE, n).and_then(|v| f64::try_from(v).ok());
+                    match (v0, get("MinimumValue"), get("MaximumValue")) {
+                        (Some(v), Some(lo), Some(hi)) if hi > lo => {
+                            let step = get("MinimumIncrement").filter(|s| *s > 0.0).unwrap_or(0.0).max((hi - lo) / 10.0);
+                            let want = if up { (v - step).max(lo) } else { (v + step).min(hi) };
+                            let res = self.s.at.call::<_, ()>(
+                                &obj,
+                                "org.freedesktop.DBus.Properties",
+                                "Set",
+                                &(IFACE_VALUE, "CurrentValue", Value::from(want)),
+                            );
+                            tried.push(format!("set value {want:.3}: {}", if res.is_ok() { "ok" } else { "refused" }));
+                        }
+                        _ => tried.push("set value: the bar has no value range".into()),
+                    }
+                }
+                _ => {
+                    let point = self.s.at.extents(bar).map(|(bx, by, _, bh)| (bx - 60, by + bh / 2));
+                    let inside = point.is_some_and(|(px, py)| {
+                        self.s.windows().iter().any(|w| {
+                            self.s
+                                .at
+                                .extents(&Node { obj: Some(w.obj.clone()), ..Default::default() })
+                                .is_some_and(|(wx, wy, ww, wh)| px >= wx && py >= wy && px < wx + ww && py < wy + wh)
+                        })
+                    });
+                    let active = !self.live || self.s.ensure_active().is_ok();
+                    match point {
+                        Some((px, py)) if inside && active => {
+                            let button = if up { "b4c" } else { "b5c" };
+                            for _ in 0..6 {
+                                let _ = self.s.at.call::<_, ()>(
+                                    &self.s.at.dec(),
+                                    "org.a11y.atspi.DeviceEventController",
+                                    "GenerateMouseEvent",
+                                    &(px, py, button),
+                                );
+                            }
+                            tried.push(format!("wheel {} ×6 at {px},{py}", if up { "up" } else { "down" }));
+                        }
+                        _ => tried.push("wheel: no point inside an active Rexon window".into()),
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(180));
+            let v1 = self.s.at.value(&obj);
+            // Without a value the bar cannot tell: the caller watches the target.
+            if v0.is_none() || v1.is_none() || v1 != v0 {
+                return format!("{} (value {:?} → {:?})", tried.join(", "), v0, v1);
+            }
+            *mode += 1;
+        }
+        format!("{} (value {:?} did not change)", tried.join(", "), v0)
+    }
+
+    /// The vertical scroll bars of a window that have Increase/Decrease,
+    /// the one closest to the right of `x` first.
+    fn bars(&self, win: &Win, x: Option<i32>) -> Vec<(Node, (i32, i32, i32, i32))> {
+        let mut bars: Vec<(Node, (i32, i32, i32, i32))> = self
+            .s
+            .at
+            .walk(&win.obj, true)
+            .into_iter()
+            .filter(|n| n.role == "scroll bar" && n.on_screen() && n.actions.iter().any(|a| a == "Increase"))
+            .filter_map(|n| self.s.at.extents(&n).filter(|e| e.3 > e.2).map(|e| (n, e)))
+            .collect();
+        if let Some(cx) = x {
+            bars.sort_by_key(|(_, (bx, _, _, _))| if *bx >= cx { bx - cx } else { i32::MAX / 2 + (cx - bx) });
+        }
+        bars
+    }
+
+    /// Scrolls the area that holds the target (found, but outside the
+    /// visible part) until it is on screen. The target is looked up again
+    /// after every step: a grid recreates its delegates while scrolling, and
+    /// the element read before goes stale ("Could not find accessible").
+    /// Every step is written into the actions list with the bar's value.
+    /// The mouse wheel over the scrolled area of `bar` (left of the bar,
+    /// inside a Rexon window; live — the window activated first).
+    fn wheel(&self, bar: &Node, up: bool, notches: u32) -> Result<String, String> {
+        let (bx, by, _, bh) = self.s.at.extents(bar).ok_or("the bar has no place")?;
+        let (px, py) = (bx - 60, by + bh / 2);
+        let inside = self.s.windows().iter().any(|w| {
+            self.s
+                .at
+                .extents(&Node { obj: Some(w.obj.clone()), ..Default::default() })
+                .is_some_and(|(wx, wy, ww, wh)| px >= wx && py >= wy && px < wx + ww && py < wy + wh)
+        });
+        if !inside {
+            return Err(format!("the wheel point {px},{py} is outside every Rexon window"));
+        }
+        if self.live {
+            self.s.ensure_active()?;
+        }
+        let button = if up { "b4c" } else { "b5c" };
+        for _ in 0..notches {
+            self.s
+                .at
+                .call::<_, ()>(&self.s.at.dec(), "org.a11y.atspi.DeviceEventController", "GenerateMouseEvent", &(px, py, button))
+                .map_err(|e| format!("GenerateMouseEvent: {e}"))?;
+        }
+        Ok(format!("wheel {} ×{notches} at {px},{py}", if up { "up" } else { "down" }))
+    }
+
+    /// Sets the bar's value over AT-SPI (clamped to its range); `false` when
+    /// the bar has no range or the value did not take.
+    fn set_value(&self, bar: &Node, want: f64) -> (bool, String) {
+        let Some(obj) = bar.obj.clone() else { return (false, "no bar".into()) };
+        let get = |n: &str| self.s.at.prop(&obj, IFACE_VALUE, n).and_then(|v| f64::try_from(v).ok());
+        let (Some(lo), Some(hi)) = (get("MinimumValue"), get("MaximumValue")) else {
+            return (false, "the bar has no value range".into());
+        };
+        let want = want.clamp(lo, hi);
+        let before = self.s.at.value(&obj);
+        let _ = self.s.at.call::<_, ()>(&obj, "org.freedesktop.DBus.Properties", "Set", &(IFACE_VALUE, "CurrentValue", Value::from(want)));
+        std::thread::sleep(Duration::from_millis(200));
+        let after = self.s.at.value(&obj);
+        let took = after.is_some_and(|a| (a - want).abs() < 0.5 || Some(a) != before);
+        (took, format!("set value {want:.2} ({before:?} → {after:?})"))
+    }
+
+    /// Scrolls the area that holds the target (found, but outside the visible
+    /// part) until it is in view, by its place (the toolkit's SHOWING is not
+    /// trusted: a live session never marked a card's button SHOWING, and it
+    /// marks cards clipped above the area SHOWING). Each step: where the
+    /// target is now decides the direction; the first step is a small one
+    /// (the wheel, or the bar's action), it measures how far the content moves
+    /// per unit of the bar's value; then the value is set so that the target
+    /// stands in the middle of the visible span. A target that left the tree
+    /// (its card scrolled away) brings a step back. Every step goes into the
+    /// actions list with the value and the target's place.
+    fn scroll_to(&mut self, target: &Target, node: &Node, win: &Win, place: &Placement) -> Option<(Node, String)> {
+        let ctx = if win.main { String::new() } else { win.title.clone() };
+        let Some(bar) = place.bar_node.clone().or_else(|| self.bars(win, Some(place.rect.0 + place.rect.2 / 2)).into_iter().next().map(|b| b.0)) else {
+            self.drv.log(format!("scroll to {}: no vertical scroll bar in the window", node.short()));
+            return None;
+        };
+        let obj = bar.obj.clone()?;
+        let mut cur = place.clone();
+        let mut per_unit: Option<f64> = None; // pixels the target moves per unit of value
+        let mut last_dir_up: bool;
+        let mut wheel_ok = std::env::var("REXON_A11Y_SCROLL_FROM").as_deref() != Ok("1");
+        let mut value_ok = true;
+        for step in 1..=40 {
+            let (top, bottom) = cur.port.unwrap_or_else(|| self.s.at.extents(&bar).map(|(_, by, _, bh)| (by, by + bh)).unwrap_or((0, 0)));
+            let (_, y, _, h) = cur.rect;
+            let mid = y + h / 2;
+            let up = mid < (top + bottom) / 2;
+            last_dir_up = up;
+            let v0 = self.s.at.value(&obj);
+            let how = match (per_unit, v0) {
+                (Some(r), Some(v)) if value_ok && r.abs() > 0.01 => {
+                    // Content moves by r pixels per unit: bring the middle of the
+                    // target to the middle of the visible span.
+                    let want = v + ((top + bottom) / 2 - mid) as f64 / r;
+                    let (took, line) = self.set_value(&bar, want);
+                    if !took {
+                        value_ok = false;
+                    }
+                    line
+                }
+                _ if wheel_ok => match self.wheel(&bar, up, 3) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        wheel_ok = false;
+                        format!("wheel: {e}")
+                    }
+                },
+                _ => {
+                    let dir = if up { "Decrease" } else { "Increase" };
+                    let _ = self.drv.door(&bar, "", Intent::Action, dir).and_then(|_| self.s.at.do_action_raw(&bar, dir).map(|_| ()));
+                    format!("action {dir}")
+                }
+            };
+            std::thread::sleep(Duration::from_millis(250));
+            let v1 = self.s.at.value(&obj);
+            let found = self.s.find_offscreen(target);
+            let states = found.as_ref().and_then(|(n, _, _)| n.obj.as_ref()).map(|o| {
+                let st = self.s.at.states(o);
+                format!("{}{}", if st & (1u64 << STATE_SHOWING) != 0 { "S" } else { "-" }, if st & (1u64 << STATE_VISIBLE) != 0 { "v" } else { "-" })
+            });
+            self.drv.log(format!(
+                "scroll to {} step {step}: {how}, value {v0:?} → {v1:?}; target {} at {}",
+                node.short(),
+                states.as_deref().unwrap_or("gone"),
+                found.as_ref().map_or("—".to_string(), |(_, _, p)| p.brief())
+            ));
+            if let Some(f) = self.s.find(target).into_iter().next() {
+                return Some(f);
+            }
+            match found {
+                Some((n, _, p)) => {
+                    if p.visible {
+                        self.drv.log(format!("{} taken by its place (not marked SHOWING)", n.short()));
+                        std::thread::sleep(Duration::from_millis(200));
+                        return Some((n, ctx));
+                    }
+                    if let (Some(a), Some(b)) = (v0, v1) {
+                        let dv = b - a;
+                        let dy = (p.rect.1 - cur.rect.1) as f64;
+                        if dv.abs() > 1e-6 && dy.abs() >= 1.0 {
+                            per_unit = Some(dy / dv);
+                        }
+                    }
+                    if v0.is_some() && v0 == v1 && per_unit.is_none() && !wheel_ok {
+                        self.drv.log(format!("scroll to {}: the bar did not move", node.short()));
+                        return None;
+                    }
+                    cur = p;
+                }
+                None => {
+                    // The card left the tree: one small step back.
+                    let back = if wheel_ok { self.wheel(&bar, !last_dir_up, 2).unwrap_or_default() } else { String::new() };
+                    self.drv.log(format!("scroll to {}: the target left the view, back: {back}", node.short()));
+                    std::thread::sleep(Duration::from_millis(250));
+                    match self.s.find_offscreen(target) {
+                        Some((_, _, p)) => {
+                            per_unit = None;
+                            cur = p;
+                        }
+                        None => return None,
+                    }
+                }
+            }
+        }
+        self.drv.log(format!("scroll to {}: not in view after 40 steps", node.short()));
+        None
+    }
+
+    /// Like a person looking for something below the fold (a card the grid
+    /// has not created yet): every vertical scroll bar is moved to the top,
+    /// then down step by step, until the target shows. The view is left where
+    /// the search ended.
+    fn scroll_search(&mut self, target: &Target) -> Option<(Node, String)> {
+        for w in self.s.windows() {
+            let wanted = match target.window {
+                WindowSel::Any => !w.child,
+                WindowSel::Main => w.main,
+                WindowSel::Dialog => !w.main && !w.child,
+                WindowSel::Child => w.child,
+            };
+            if !wanted {
+                continue;
+            }
+            for (bar, _) in self.bars(&w, None) {
+                let Some(obj) = bar.obj.clone() else { continue };
+                for dir in ["Decrease", "Increase"] {
+                    let mut mode = first_scroll_mode();
+                    let mut same = 0;
+                    let mut steps = 0;
+                    let first = self.s.at.value(&obj);
+                    for _ in 0..60 {
+                        let before = self.s.at.value(&obj);
+                        let line = self.scroll_step(&bar, dir, &mut mode);
+                        steps += 1;
+                        if dir == "Increase" {
+                            // Created now, but not in view: the precise scroll
+                            // takes over (big steps would jump past it).
+                            if self.s.find(target).is_empty() {
+                                if let Some((n, w, p)) = self.s.find_offscreen(target) {
+                                    if p.visible {
+                                        self.drv.log(format!("{} taken by its place: {} (not marked SHOWING)", n.short(), p.brief()));
+                                        return Some((n, if w.main { String::new() } else { w.title.clone() }));
+                                    }
+                                    self.drv.log(format!("scroll search: {} appeared at {}", n.short(), p.brief()));
+                                    if let Some(f) = self.scroll_to(target, &n, &w, &p) {
+                                        return Some(f);
+                                    }
+                                }
+                            }
+                            if let Some(f) = self.s.find(target).into_iter().next() {
+                                self.drv.log(format!("scrolled {} {dir} ×{steps} to find {}: {line}", bar.short(), target.describe()));
+                                std::thread::sleep(Duration::from_millis(300));
+                                return Some(f);
+                            }
+                        }
+                        let now = self.s.at.value(&obj);
+                        if now.is_some() && now == before {
+                            same += 1;
+                            if same >= 2 {
+                                break; // the end of the range
+                            }
+                        } else {
+                            same = 0;
+                        }
+                    }
+                    self.drv.log(format!("scroll search: {} {dir} ×{steps}, value {first:?} → {:?}", bar.short(), self.s.at.value(&obj)));
+                }
+            }
+        }
+        self.drv.log(format!("scrolled every vertical scroll bar: {} not found", target.describe()));
+        None
+    }
+
+    fn wait_for(&mut self, target: &Target, gone: bool, timeout: Duration) -> Result<Option<(Node, String)>, Outcome> {
+        let t = Instant::now();
+        let mut scrolled_at: Option<Instant> = None;
+        // The target's place at the previous poll: scrolling starts only for a
+        // place that holds still (a grid being filled shows delegates at
+        // places they leave a moment later).
+        let mut last_place: Option<(i32, i32, i32, i32)> = None;
+        loop {
+            if let Some(p) = self.password_prompt() {
+                return Err(Outcome::Password(p));
+            }
+            let found = self.s.find(target);
+            if gone && found.is_empty() {
+                return Ok(None);
+            }
+            if !gone {
+                if let Some(f) = found.into_iter().next() {
+                    return Ok(Some(f));
+                }
+                // Found, but below (or above) the visible part: scroll to it.
+                if let Some((node, win, place)) = self.s.find_offscreen(target) {
+                    let settled = last_place == Some(place.rect);
+                    last_place = Some(place.rect);
+                    // On screen by its place, though not marked SHOWING.
+                    if settled && place.visible {
+                        self.drv.log(format!("{} taken by its place: {} (not marked SHOWING)", node.short(), place.brief()));
+                        return Ok(Some((node, if win.main { String::new() } else { win.title.clone() })));
+                    }
+                    if settled {
+                        if let Some(f) = self.scroll_to(target, &node, &win, &place) {
+                            return Ok(Some(f));
+                        }
+                        last_place = None;
+                    }
+                } else {
+                    last_place = None;
+                }
+                // Not created at all after a while: maybe below the fold (a
+                // grid makes only the delegates near the view). A target that
+                // exists is scrolled to above instead.
+                let due = last_place.is_none() && match scrolled_at {
+                    None => t.elapsed() >= Duration::from_secs(3).min(timeout / 2),
+                    Some(at) => at.elapsed() >= Duration::from_secs(15),
+                };
+                if due {
+                    scrolled_at = Some(Instant::now());
+                    if let Some(f) = self.scroll_search(target) {
+                        return Ok(Some(f));
+                    }
+                }
+            }
+            if t.elapsed() >= timeout {
+                return Err(Outcome::Fail(format!(
+                    "{} in {:.0} s: {}",
+                    if gone { "still on screen" } else { "not found" },
+                    timeout.as_secs_f64(),
+                    target.describe()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+
+    fn shot(&mut self, slug: &str) -> String {
+        let mut files = Vec::new();
+        let res = self.shot_into(slug, &mut files);
+        self.shots.extend(files.iter().cloned());
+        match res {
+            Ok(()) if files.is_empty() => "screenshot: nothing captured".to_string(),
+            Ok(()) => format!("screenshot: {}", files.join(", ")),
+            Err(e) => format!("screenshot: {e}"),
+        }
+    }
+
+    fn shot_into(&self, slug: &str, files: &mut Vec<String>) -> Result<(), String> {
+        let import = which("import").ok_or("no `import` (ImageMagick): no screenshots")?;
+        if let Some(d) = &self.display {
+            // The stand's own X server: the whole screen is ours.
+            let f = format!("{slug}.png");
+            let st = Command::new(&import)
+                .args(["-display", d, "-window", "root"])
+                .arg(self.out.join(&f))
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| e.to_string())?;
+            if st.success() {
+                files.push(f);
+            }
+            return Ok(());
+        }
+        // Live: only the windows of Rexon and of its children, never the screen.
+        if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("x11") {
+            return Err("no screenshots outside X11 (the robot does not capture a Wayland screen)".into());
+        }
+        let xdotool = which("xdotool").ok_or("no `xdotool`: the Rexon windows cannot be found for a screenshot")?;
+        let mut pids = vec![self.s.rexon_pid];
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                if let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() {
+                    if p != self.s.rexon_pid && is_descendant(p, self.s.rexon_pid) {
+                        pids.push(p);
+                    }
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        for pid in pids {
+            let o = Command::new(&xdotool).args(["search", "--onlyvisible", "--pid", &pid.to_string()]).output().map_err(|e| e.to_string())?;
+            ids.extend(String::from_utf8_lossy(&o.stdout).lines().map(str::to_string));
+        }
+        for (i, id) in ids.iter().enumerate() {
+            let f = if i == 0 { format!("{slug}.png") } else { format!("{slug}-{i}.png") };
+            let st = Command::new(&import).args(["-window", id]).arg(self.out.join(&f)).stderr(Stdio::null()).status();
+            if st.is_ok_and(|s| s.success()) {
+                files.push(f);
+            }
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, s: &Step) -> Outcome {
+        let settle = s.settle.unwrap_or(self.settle);
+        match &s.action {
+            Action::Open { section, sub } => {
+                let tab_t = Target { name: section.clone(), role: vec!["page tab".into()], window: WindowSel::Main, ..Default::default() };
+                let (tab, _) = found!(self.wait_for(&tab_t, false, s.timeout));
+                if let Err(e) = self.drv.activate_tab(&tab) {
+                    return Outcome::Fail(format!("tab {}: {e}", tab.short()));
+                }
+                std::thread::sleep(settle);
+                let mut what = format!("tab \"{}\"", tab.name);
+                if !sub.is_empty() {
+                    let sub_t = Target {
+                        name: sub.clone(),
+                        role: SUB_ROLES.iter().map(|r| r.to_string()).collect(),
+                        window: WindowSel::Main,
+                        ..Default::default()
+                    };
+                    let (node, c) = found!(self.wait_for(&sub_t, false, s.timeout));
+                    if let Err(e) = self.drv.press(&node, &c) {
+                        return Outcome::Fail(format!("subsection {}: {e}", node.short()));
+                    }
+                    std::thread::sleep(settle);
+                    what.push_str(&format!(", subsection {}", node.short()));
+                }
+                Outcome::Pass(what)
+            }
+            Action::Press(t) | Action::Choose(t) => {
+                let mut t = t.clone();
+                let choose = matches!(s.action, Action::Choose(_));
+                if choose && t.role.is_empty() {
+                    t.role = CHOICE_ROLES.iter().map(|r| r.to_string()).collect();
+                }
+                let (node, c) = found!(self.wait_for(&t, false, s.timeout));
+                if !node.has(STATE_SENSITIVE) && !node.has(STATE_ENABLED) && node.role != "list item" {
+                    return Outcome::Fail(format!("{} is disabled", node.short()));
+                }
+                match self.drv.press(&node, &c) {
+                    Ok(how) => {
+                        std::thread::sleep(settle);
+                        let mut msg = format!("{} {}: {how}", node.short(), ctx(&c));
+                        if choose && matches!(node.role.as_str(), "radio button" | "check box" | "list item") {
+                            if let Some(obj) = &node.obj {
+                                let st = self.s.at.states(obj);
+                                let on = st & (1u64 << STATE_CHECKED | 1u64 << STATE_SELECTED) != 0;
+                                msg.push_str(if on { ", now selected" } else { ", NOT shown as selected" });
+                            }
+                        }
+                        Outcome::Pass(msg)
+                    }
+                    Err(e) => Outcome::Fail(e),
+                }
+            }
+            Action::Type { target, text } => {
+                let (node, c) = found!(self.wait_for(target, false, s.timeout));
+                match self.drv.set_text(&node, &c, text) {
+                    Ok(back) => {
+                        let enter = self.drv.focus(&node, &c).and_then(|_| {
+                            std::thread::sleep(Duration::from_millis(300));
+                            self.drv.key("Return", KEYSYM_RETURN, Some((&node, &c)))
+                        });
+                        if let Err(e) = enter.as_ref() {
+                            if e.starts_with(KEY_REFUSED) {
+                                return Outcome::Fail(format!("{} now holds \"{back}\", but Enter is {e}", node.short()));
+                            }
+                        }
+                        std::thread::sleep(settle);
+                        Outcome::Pass(format!("{} now holds \"{back}\"; Enter: {enter:?}", node.short()))
+                    }
+                    Err(e) => Outcome::Fail(e),
+                }
+            }
+            Action::Key(k) => {
+                let sym = sc::keysym(k).unwrap_or(KEYSYM_RETURN);
+                match self.drv.key(k, sym, None) {
+                    Ok(()) => {
+                        std::thread::sleep(settle);
+                        Outcome::Pass(format!("key {k}"))
+                    }
+                    Err(e) => Outcome::Fail(e),
+                }
+            }
+            Action::Wait { target, gone } => match self.wait_for(target, *gone, s.timeout) {
+                Ok(Some((n, c))) => Outcome::Pass(format!("{} {}", n.short(), ctx(&c))),
+                Ok(None) => Outcome::Pass("gone".into()),
+                Err(o) => o,
+            },
+            Action::Assert { target, gone, states } => {
+                // A short grace: the window may still be redrawing after the last action.
+                let grace = s.timeout.min(Duration::from_secs(5));
+                match self.wait_for(target, *gone, grace) {
+                    Ok(None) => Outcome::Pass("not on screen, as expected".into()),
+                    Ok(Some((n, c))) => {
+                        let bad: Vec<String> = states
+                            .iter()
+                            .filter(|r| state_bit(&r.state).is_some_and(|b| n.has(b)) != r.present)
+                            .map(|r| format!("{}{}", if r.present { "" } else { "!" }, r.state))
+                            .collect();
+                        if bad.is_empty() {
+                            Outcome::Pass(format!("{} {}", n.short(), ctx(&c)))
+                        } else {
+                            Outcome::Fail(format!("{} does not have: {}", n.short(), bad.join(", ")))
+                        }
+                    }
+                    Err(o) => o,
+                }
+            }
+            Action::Order { names, first } => {
+                let nodes = self.s.at.walk(&self.s.main, true);
+                // Positions of the cards (list items): the grid publishes its
+                // delegates in creation order, not in the order shown.
+                let views: Vec<NodeView> = nodes
+                    .iter()
+                    .map(|n| {
+                        let mut v = n.view();
+                        if n.role == "list item" {
+                            v.pos = self.s.at.extents(n).map(|(x, y, _, _)| (x, y));
+                        }
+                        v
+                    })
+                    .collect();
+                match sc::check_order(&views, names, first) {
+                    Ok(()) => Outcome::Pass(format!("\"{first}\" comes first")),
+                    Err(e) => Outcome::Fail(e),
+                }
+            }
+            Action::Shot => Outcome::Pass(String::new()),
+            Action::Sleep(d) => {
+                std::thread::sleep(*d);
+                Outcome::Pass(String::new())
+            }
+            Action::Note(m) => Outcome::Pass(format!("NOTE: {m}")),
+        }
+    }
+}
+
+/// Live: attaches to the running Rexon window, or starts `--window` in the
+/// session's own environment (left running afterwards — it is the person's
+/// window).
+fn attach_live(a: &Args, at: Atspi, language: Option<&str>, journal: &mut Journal) -> Result<Session, String> {
+    let want = a.window_given.then_some(a.window.as_path());
+    let found = match find_rexon(&at, None, want, Duration::from_secs(3)) {
+        Some(f) => f,
+        None => {
+            if !a.window_given {
+                return Err("no Rexon window with accessibility on the session bus; start it or pass --window".into());
+            }
+            let mut cmd = Command::new(&a.window);
+            cmd.env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")
+                .stdin(Stdio::null())
+                .stdout(log_file(&a.out, "window.log")?)
+                .stderr(log_file(&a.out, "window.log")?)
+                .process_group(0);
+            if let Some(l) = language {
+                let mut env: Vec<(String, String)> = Vec::new();
+                set_language(&mut env, l);
+                cmd.env_remove("LC_ALL").env_remove("LC_MESSAGES").envs(env);
+            }
+            let child = cmd.spawn().map_err(|e| format!("{}: {e}", a.window.display()))?;
+            journal.line(&format!("started {} (pid {})", a.window.display(), child.id()));
+            find_rexon(&at, Some(child.id()), None, Duration::from_secs(60)).ok_or(
+                "the started Rexon window did not appear on the accessibility bus in 60 s \
+                 (another Rexon running without accessibility takes the start over: close it)",
+            )?
+        }
+    };
+    journal.line(&format!("Rexon window: pid {} ({})", found.1, exe_of(found.1).map(|p| p.display().to_string()).unwrap_or_default()));
+    Ok(Session { at, app_bus: found.0, rexon_pid: found.1, main: found.2 })
+}
+
+fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let scen: Scenario = sc::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    clean_out(&a.out)?;
+    let language = a.language.clone().or_else(|| scen.language.clone());
+    let mut journal = Journal { file: log_file(&a.out, "journal.txt")?, start: Instant::now() };
+    journal.line(&format!("scenario \"{}\" ({}) — {}", scen.name, path.display(), if a.live { "LIVE session" } else { "stand" }));
+    if let Some(b) = &scen.branch {
+        journal.line(&format!("written for: {b}"));
+    }
+
+    // Either the stand or the live session; both end up as a Session.
+    let mut stand: Option<Stand> = None;
+    let mut live_a11y: Option<LiveA11y> = None;
+    let session = if a.live {
+        let (guard, at) = LiveA11y::connect()?;
+        if guard.switched_on() {
+            journal.line("accessibility of the session switched on for the run (put back at the end)");
+        }
+        live_a11y = Some(guard);
+        attach_live(a, at, language.as_deref(), &mut journal)?
+    } else {
+        if !a.window.exists() {
+            return Err(format!("window not found: {} (cargo build-app)", a.window.display()));
+        }
+        let mut st = Stand::start(&a.out, &scen.stand, language.as_deref())?;
+        for n in &st.notes {
+            journal.line(&format!("stand: {n}"));
+        }
+        let at = st.atspi(&a.out)?;
+        let owner = st.launch(&a.window, &a.out)?;
+        journal.line(&format!("stand {}: {} (language {})", st.display, a.window.display(), language.as_deref().unwrap_or("as the session")));
+        let (bus, pid, win) = find_rexon(&at, Some(owner), None, Duration::from_secs(60))
+            .ok_or("the Rexon window did not appear on the accessibility bus in 60 s (see window.log)")?;
+        if !a.keep_size {
+            journal.line(&format!("stand: {}", st.maximize(pid)));
+        }
+        stand = Some(st);
+        Session { at, app_bus: bus, rexon_pid: pid, main: win }
+    };
+    std::thread::sleep(scen.settle.max(Duration::from_secs(2)));
+
+    let mut run = Run {
+        s: &session,
+        drv: Driver { s: &session, policy: Policy::for_scenario(&scen), live: a.live, actions: Vec::new() },
+        out: a.out.clone(),
+        live: a.live,
+        display: stand.as_ref().map(|s| s.display.clone()),
+        blocked_log: stand.as_ref().map(|s| s.blocked_log.clone()),
+        blocked_seen: 0,
+        settle: scen.settle,
+        shots: Vec::new(),
+    };
+    let mut results: Vec<(usize, String, Outcome, bool)> = Vec::new();
+    let mut stop: Option<(bool, String)> = None;
+    for (i, s) in scen.steps.iter().enumerate() {
+        let n = i + 1;
+        let skip = match s.only {
+            Only::Stand if a.live => Some("stand only"),
+            Only::Live if !a.live => Some("live only"),
+            _ => None,
+        };
+        let outcome = match skip {
+            Some(why) => Outcome::Skipped(why.to_string()),
+            None => {
+                journal.line(&format!("step {n}: {}", s.label));
+                run.step(s)
+            }
+        };
+        let shot = (s.shot && !matches!(outcome, Outcome::Skipped(_))).then(|| run.shot(&sc::file_slug(n, &s.label)));
+        let line = match &outcome {
+            Outcome::Pass(m) => format!("  OK   {m}"),
+            Outcome::Fail(m) => format!("  FAIL {m}{}", if s.optional { " (optional step)" } else { "" }),
+            Outcome::Skipped(m) => format!("  skip step {n} ({m}): {}", s.label),
+            Outcome::Password(m) => format!("  STOP {m} — nothing was typed, the prompt is left alone"),
+        };
+        journal.line(&line);
+        if let Some(sh) = shot {
+            journal.line(&format!("       {sh}"));
+        }
+        let fatal = match &outcome {
+            Outcome::Password(m) => Some((true, format!("step {n}: stopped at a password prompt: {m}"))),
+            Outcome::Fail(m) if !s.optional => Some((false, format!("step {n} ({}): {m}", s.label))),
+            _ => None,
+        };
+        results.push((n, s.label.clone(), outcome, s.optional));
+        if let Some(f) = fatal {
+            // The tree at the failure: what WAS on screen.
+            let mut dump = String::new();
+            for w in session.windows() {
+                let _ = writeln!(dump, "=== window \"{}\"{}", w.title, if w.child { " (child process)" } else { "" });
+                // With the screen rectangle of every named element: where the
+                // toolkit says it is, next to whether it says it is shown.
+                let nodes = session.at.walk(&w.obj, true);
+                for (line, n) in dump_tree(&nodes).lines().zip(nodes.iter()) {
+                    let rect = if n.name.trim().is_empty() { None } else { session.at.extents(n) };
+                    match rect {
+                        Some((x, y, rw, rh)) => {
+                            let _ = writeln!(dump, "{line} @{x},{y} {rw}×{rh}");
+                        }
+                        None => {
+                            let _ = writeln!(dump, "{line}");
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::write(a.out.join(format!("tree-{n:02}-failure.txt")), dump);
+            stop = Some(f);
+            break;
+        }
+    }
+    // A blocked call after the last step is reported too.
+    let late = run.password_prompt();
+
+    let passed = results.iter().filter(|r| matches!(r.2, Outcome::Pass(_))).count();
+    let failed_opt = results.iter().filter(|r| matches!(r.2, Outcome::Fail(_)) && r.3).count();
+    let skipped = results.iter().filter(|r| matches!(r.2, Outcome::Skipped(_))).count();
+    let mut r = String::new();
+    let _ = writeln!(r, "Rexon accessibility robot — scenario \"{}\"", scen.name);
+    if !scen.description.is_empty() {
+        let _ = writeln!(r, "{}", scen.description.trim());
+    }
+    let _ = writeln!(r, "file: {}", path.display());
+    let _ = writeln!(r, "mode: {}", if a.live { "LIVE session" } else { "stand (Xvfb, own buses and HOME)" });
+    let exe = exe_of(session.rexon_pid).map(|p| p.display().to_string()).unwrap_or_else(|| a.window.display().to_string());
+    let _ = writeln!(r, "window: pid {} {exe}", session.rexon_pid);
+    if let Some(b) = &scen.branch {
+        let _ = writeln!(r, "written for: {b}");
+    }
+    let _ = writeln!(r, "allowed dangerous controls: {}", if scen.allow.is_empty() { "none".to_string() } else { scen.allow.join(", ") });
+    if let Some(st) = &stand {
+        for n in &st.notes {
+            let _ = writeln!(r, "stand: {n}");
+        }
+    }
+    let _ = writeln!(r, "\n== Steps ==");
+    for (n, label, o, _) in &results {
+        let (tag, msg) = match o {
+            Outcome::Pass(m) => ("OK  ", m.as_str()),
+            Outcome::Fail(m) => ("FAIL", m.as_str()),
+            Outcome::Skipped(m) => ("skip", m.as_str()),
+            Outcome::Password(m) => ("STOP", m.as_str()),
+        };
+        let _ = writeln!(r, "  {n:2}. {tag} {label}{}{msg}", if msg.is_empty() { "" } else { " — " });
+    }
+    let notes: Vec<&str> = scen.steps.iter().filter_map(|s| if let Action::Note(m) = &s.action { Some(m.as_str()) } else { None }).collect();
+    if !notes.is_empty() {
+        let _ = writeln!(r, "\n== Notes of the scenario ==");
+        for m in notes {
+            let _ = writeln!(r, "  * {m}");
+        }
+    }
+    let _ = writeln!(r, "\n== Summary ==");
+    let _ = writeln!(r, "  steps run: {} of {}, passed: {passed}, skipped: {skipped}, optional failed: {failed_opt}", results.len(), scen.steps.len());
+    let code = match &stop {
+        Some((true, s)) => {
+            let _ = writeln!(r, "  STOPPED: {s}");
+            4
+        }
+        Some((false, s)) => {
+            let _ = writeln!(r, "  FAILED: {s}");
+            3
+        }
+        None => {
+            let _ = writeln!(r, "  every step passed");
+            0
+        }
+    };
+    if let Some(l) = late {
+        let _ = writeln!(r, "  after the last step: {l}");
+    }
+    if let Some(st) = &stand {
+        let blocked = std::fs::read_to_string(&st.blocked_log).unwrap_or_default();
+        if !blocked.trim().is_empty() {
+            let _ = writeln!(r, "  blocked commands on the stand:\n{}", blocked.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n"));
+            let _ = std::fs::write(a.out.join("blocked.log"), &blocked);
+        }
+    }
+    let _ = writeln!(r, "  screenshots: {}", if run.shots.is_empty() { "none".to_string() } else { run.shots.join(", ") });
+    let _ = writeln!(r, "  journal: {}", a.out.join("journal.txt").display());
+    let _ = writeln!(r, "\n== Robot actions ==\n{}", run.drv.actions.join("\n"));
+    drop(run);
+    drop(session);
+    drop(stand);
+    drop(live_a11y);
+    Ok((r, code))
 }
 
 fn main() {
@@ -897,24 +2665,34 @@ fn main() {
         Ok(a) => a,
         Err(e) => {
             if !e.is_empty() {
-                eprintln!("робот: {e}");
+                eprintln!("robot: {e}");
             }
-            eprintln!("использование: rexon-a11y-robot [--out ПАПКА] [--window ПУТЬ] [--sections a,b] [--query СЛОВО] [--settle С] [--tabs N]");
+            eprintln!(
+                "usage: rexon-a11y-robot [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       rexon-a11y-robot --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--live {}]",
+                sc::LIVE_CONFIRM_FLAG
+            );
             std::process::exit(2);
         }
     };
-    match run(&a) {
-        Ok(report) => {
+    let result = match &a.scenario {
+        Some(p) => run_scenario(&a, p),
+        None => run_audit(&a).map(|r| (r, 0)),
+    };
+    match result {
+        Ok((report, code)) => {
             let path = a.out.join("report.txt");
             if let Err(e) = std::fs::write(&path, &report) {
-                eprintln!("робот: {}: {e}", path.display());
+                eprintln!("robot: {}: {e}", path.display());
                 std::process::exit(1);
             }
-            print!("{report}");
-            println!("отчёт: {}", path.display());
+            if a.scenario.is_none() {
+                print!("{report}");
+            }
+            println!("report: {}", path.display());
+            std::process::exit(code);
         }
         Err(e) => {
-            eprintln!("робот: {e}");
+            eprintln!("robot: {e}");
             std::process::exit(1);
         }
     }
@@ -925,49 +2703,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tabs_switch_whatever_their_label() {
-        assert!(action_allowed("page tab", "Рабочие столы", Intent::Action, "Press").is_ok());
-        assert!(action_allowed("page tab", "Установка", Intent::Action, "Press").is_ok());
-    }
-
-    #[test]
-    fn only_search_buttons_are_pressed() {
-        assert!(action_allowed("push button", "Найти", Intent::Action, "Press").is_ok());
-        assert!(action_allowed("push button", "Search", Intent::Action, "Press").is_ok());
-        assert!(action_allowed("push button", "Применить", Intent::Action, "Press").is_err());
-        assert!(action_allowed("push button", "OK", Intent::Action, "Press").is_err());
-        assert!(action_allowed("check box", "Поиск", Intent::Action, "Toggle").is_err());
-    }
-
-    #[test]
-    fn deny_word_beats_search_word() {
-        assert!(action_allowed("push button", "Найти и установить", Intent::Action, "Press").is_err());
-        assert!(action_allowed("push button", "Search and install", Intent::Action, "Press").is_err());
-        assert!(action_allowed("text", "Поиск и удаление", Intent::SetText, "").is_err());
-    }
-
-    #[test]
-    fn text_goes_only_into_search_fields() {
-        assert!(action_allowed("text", "Поиск тем…", Intent::SetText, "").is_ok());
-        assert!(action_allowed("entry", "Search", Intent::SetText, "").is_ok());
-        assert!(action_allowed("text", "Имя профиля", Intent::SetText, "").is_err());
-        assert!(action_allowed("password text", "Search", Intent::SetText, "").is_err());
-    }
-
-    #[test]
-    fn focus_is_always_harmless() {
-        assert!(action_allowed("push button", "Удалить", Intent::Action, "SetFocus").is_err(),
-            "a deny word refuses even focus: Enter/Space after it would act");
-        assert!(action_allowed("push button", "OK", Intent::Action, "SetFocus").is_ok());
-    }
-
-    #[test]
     fn audit_counts_unnamed_and_unfocusable() {
         let on = |bits: &[u32]| bits.iter().fold(0u64, |s, b| s | 1u64 << b);
         let nodes = vec![
             Node { role: "push button".into(), states: on(&[STATE_SENSITIVE, STATE_SHOWING, STATE_FOCUSABLE]), ..Default::default() },
             Node { role: "push button".into(), name: "OK".into(), states: on(&[STATE_SENSITIVE, STATE_SHOWING]), ..Default::default() },
-            Node { role: "check box".into(), description: "Тёмная тема".into(), states: on(&[STATE_SHOWING]), ..Default::default() },
+            Node { role: "check box".into(), description: "Dark theme".into(), states: on(&[STATE_SHOWING]), ..Default::default() },
             Node { role: "unknown".into(), actions: vec!["Press".into()], states: on(&[STATE_SHOWING]), ..Default::default() },
             Node { role: "label".into(), states: on(&[STATE_SHOWING]), ..Default::default() },
             Node { role: "push button".into(), name: "🔍".into(), states: on(&[STATE_SHOWING]), ..Default::default() },
@@ -985,10 +2726,39 @@ mod tests {
 
     #[test]
     fn args_inline_and_split() {
-        let a = parse_args(&["--sections=оформ,steam".into(), "--query".into(), "cat".into(), "--tabs=5".into()]).unwrap();
-        assert_eq!(a.sections, vec!["оформ", "steam"]);
+        let a = parse_args(&["--sections=appear,steam".into(), "--query".into(), "cat".into(), "--tabs=5".into()]).unwrap();
+        assert_eq!(a.sections, vec!["appear", "steam"]);
         assert_eq!(a.query, "cat");
         assert_eq!(a.tabs, 5);
         assert!(parse_args(&["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn live_args_need_a_scenario_and_the_flag() {
+        assert!(parse_args(&["--live".into()]).is_err());
+        assert!(parse_args(&["--live".into(), "--scenario=x.toml".into()]).is_err());
+        assert!(parse_args(&[sc::LIVE_CONFIRM_FLAG.into(), "--scenario=x.toml".into()]).is_err());
+        let a = parse_args(&["--live".into(), "--scenario=x.toml".into(), sc::LIVE_CONFIRM_FLAG.into()]).unwrap();
+        assert!(a.live);
+    }
+
+    #[test]
+    fn language_env() {
+        let mut env = vec![("LC_ALL".to_string(), "de_DE.UTF-8".to_string()), ("LANG".into(), "de_DE.UTF-8".into())];
+        set_language(&mut env, "en");
+        assert!(env.contains(&("LANGUAGE".into(), "en".into())));
+        assert!(env.contains(&("LANG".into(), "en_US.UTF-8".into())));
+        assert!(!env.iter().any(|(k, _)| k == "LC_ALL"));
+        let mut env = Vec::new();
+        set_language(&mut env, "de");
+        assert!(env.contains(&("LANG".into(), "de_DE.UTF-8".into())));
+    }
+
+    #[test]
+    fn descendants() {
+        let me = std::process::id();
+        assert!(is_descendant(me, me));
+        assert!(parent_pid(me).is_some_and(|p| is_descendant(me, p)));
+        assert!(!is_descendant(1, me));
     }
 }
