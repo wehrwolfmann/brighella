@@ -1001,6 +1001,73 @@ impl Stand {
     }
 }
 
+/// There is no window manager on the stand, so nothing keeps a desktop
+/// window (`_NET_WM_WINDOW_TYPE_DESKTOP`: the wallpaper engine's
+/// "waywallen screen", mapped over the whole screen after the Rexon window)
+/// under the other windows: it covers Rexon, and every screenshot is black.
+/// Lowers such windows on the stand's own display, as any window manager
+/// keeps them. Returns the windows lowered now that were not lowered before
+/// (id and name, for the journal).
+fn keep_desktop_below(display: &str, seen: &mut Vec<String>) -> Vec<String> {
+    let (Some(xwininfo), Some(xprop), Some(xdotool)) =
+        (which("xwininfo"), which("xprop"), which("xdotool"))
+    else {
+        return Vec::new();
+    };
+    let Ok(tree) = Command::new(&xwininfo)
+        .args(["-root", "-children"])
+        .env("DISPLAY", display)
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut lowered = Vec::new();
+    for line in String::from_utf8_lossy(&tree.stdout).lines() {
+        let Some((id, name)) = xwininfo_child(line) else {
+            continue;
+        };
+        let is_desktop = Command::new(&xprop)
+            .args(["-id", id, "_NET_WM_WINDOW_TYPE"])
+            .env("DISPLAY", display)
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|o| {
+                String::from_utf8_lossy(&o.stdout).contains("_NET_WM_WINDOW_TYPE_DESKTOP")
+            });
+        if !is_desktop {
+            continue;
+        }
+        let ok = Command::new(&xdotool)
+            .args(["windowlower", id])
+            .env("DISPLAY", display)
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok && !seen.iter().any(|w| w == id) {
+            seen.push(id.to_string());
+            lowered.push(format!("{id} \"{name}\""));
+        }
+    }
+    lowered
+}
+
+/// A child line of `xwininfo -root -children`: the window id and its name,
+/// `0xc00000 "waywallen screen": ("waywallen-x11" …)  1920x1200+0+0`
+/// (a window without a name says `(has no name)`).
+fn xwininfo_child(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    let id = line
+        .split_whitespace()
+        .next()
+        .filter(|w| w.starts_with("0x"))?;
+    let name = line
+        .split_once('"')
+        .and_then(|(_, rest)| rest.split_once("\":"))
+        .map_or("", |(n, _)| n);
+    Some((id, name))
+}
+
 /// `[[stand.file]]` and `[[stand.store_item]]` into the fresh stand profile,
 /// before anything starts: the files (with the folder placeholders filled
 /// in) and the store catalog cache pages (`a11y_scenario::store_seed_pages`),
@@ -1308,17 +1375,25 @@ struct Placement {
     /// The scroll bar of the area that holds the element.
     bar: Option<String>,
     bar_node: Option<Node>,
+    /// Without a scroll bar: the nearest ancestor that clips the element (a
+    /// list or a flickable without a bar — the Appearance side panel), its
+    /// rectangle cut to the window. The wheel over it scrolls it.
+    area: Option<(Node, (i32, i32, i32, i32))>,
 }
 
 impl Placement {
     /// For the report: the rectangle, the window, the visible span of the area.
     fn brief(&self) -> String {
         format!(
-            "rect {:?}, window {:?}, area {:?}, bar {}, {}",
+            "rect {:?}, window {:?}, area {:?}, bar {}{}, {}",
             self.rect,
             self.window,
             self.port,
             self.bar.as_deref().unwrap_or("none"),
+            self.area.as_ref().map_or(String::new(), |(n, r)| format!(
+                ", clipped by {} {r:?}",
+                n.short()
+            )),
             if self.visible {
                 "in view"
             } else {
@@ -1666,7 +1741,47 @@ impl Session {
             }
         }
         let bar_node = port.map(|(_, _, bi)| nodes[bi].clone());
-        let port = port.map(|(_, span, _)| span);
+        let mut port = port.map(|(_, span, _)| span);
+        // No bar: the nearest ancestor whose rectangle does not hold the
+        // element clips it (a list or a flickable without a scroll bar). Its
+        // span, cut to the window, is the visible part, and it is what the
+        // wheel scrolls.
+        let mut area = None;
+        let had_bar = port.is_some();
+        {
+            if let Some(me) = me {
+                let mut depth = nodes[me].depth;
+                for j in (0..me).rev() {
+                    if nodes[j].depth >= depth {
+                        continue;
+                    }
+                    depth = nodes[j].depth;
+                    if depth == 0 {
+                        break;
+                    }
+                    let Some((ax, ay, aw, ah)) = self.at.extents(&nodes[j]) else {
+                        continue;
+                    };
+                    if aw <= 0 || ah <= 0 || !nodes[j].on_screen() {
+                        continue;
+                    }
+                    if y >= ay && y + h <= ay + ah {
+                        continue;
+                    }
+                    let top = ay.max(wy);
+                    let bottom = (ay + ah).min(wy + wh);
+                    let left = ax.max(wx);
+                    let right = (ax + aw).min(wx + ww);
+                    if bottom - top > 0 && right - left > 0 {
+                        if !had_bar {
+                            port = Some((top, bottom));
+                        }
+                        area = Some((nodes[j].clone(), (left, top, right - left, bottom - top)));
+                    }
+                    break;
+                }
+            }
+        }
         // Wholly inside the visible span when it fits there, else its middle.
         let in_port = port.is_none_or(|(top, bottom)| {
             if h <= bottom - top {
@@ -1684,6 +1799,7 @@ impl Session {
                 .as_ref()
                 .map(|b| format!("{:?}", self.at.extents(b))),
             bar_node,
+            area,
         })
     }
 
@@ -2455,6 +2571,10 @@ struct Run<'a> {
     blocked_seen: usize,
     settle: Duration,
     shots: Vec<String>,
+    /// Desktop windows already kept under the others (see [`keep_desktop_below`]).
+    desktop_below: Vec<String>,
+    /// When the stand's windows were last looked over for that.
+    desktop_checked: Option<Instant>,
 }
 
 /// Unwraps the element a wait found (a wait for presence returns `Some`).
@@ -2469,6 +2589,27 @@ macro_rules! found {
 }
 
 impl Run<'_> {
+    /// The stand only: keeps desktop windows under the Rexon windows (no
+    /// window manager does it there); a window lowered for the first time
+    /// goes into the actions list.
+    fn keep_desktop_below(&mut self) {
+        let Some(d) = self.display.clone() else {
+            return;
+        };
+        if self
+            .desktop_checked
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
+        {
+            return;
+        }
+        self.desktop_checked = Some(Instant::now());
+        for w in keep_desktop_below(&d, &mut self.desktop_below) {
+            self.drv.log(format!(
+                "stand: desktop window {w} kept under the windows (no window manager on the stand)"
+            ));
+        }
+    }
+
     /// A password prompt anywhere: a stub call on the stand, a window of a
     /// polkit agent (or titled like one) in the session, a password field in
     /// a Rexon window.
@@ -2671,7 +2812,12 @@ impl Run<'_> {
     /// inside a Rexon window; live — the window activated first).
     fn wheel(&self, bar: &Node, up: bool, notches: u32) -> Result<String, String> {
         let (bx, by, _, bh) = self.s.at.extents(bar).ok_or("the bar has no place")?;
-        let (px, py) = (bx - 60, by + bh / 2);
+        self.wheel_at((bx - 60, by + bh / 2), up, notches)
+    }
+
+    /// The mouse wheel at a point of a Rexon window (live — the window
+    /// activated first).
+    fn wheel_at(&self, (px, py): (i32, i32), up: bool, notches: u32) -> Result<String, String> {
         let inside = self.s.windows().iter().any(|w| {
             self.s
                 .at
@@ -2763,6 +2909,11 @@ impl Run<'_> {
         } else {
             win.title.clone()
         };
+        if place.bar_node.is_none() {
+            if let Some((area, rect)) = place.area.clone() {
+                return self.scroll_area_to(target, node, &area.short(), rect, place, ctx);
+            }
+        }
         let Some(bar) = place.bar_node.clone().or_else(|| {
             self.bars(win, Some(place.rect.0 + place.rect.2 / 2))
                 .into_iter()
@@ -2781,6 +2932,10 @@ impl Run<'_> {
         let mut last_dir_up: bool;
         let mut wheel_ok = std::env::var("REXON_A11Y_SCROLL_FROM").as_deref() != Ok("1");
         let mut value_ok = true;
+        // Steps after which the target stood where it was: the bar may scroll
+        // another area (Qt Quick flattens the tree, so the bar of the page
+        // content passes for the bar of a side panel next to it).
+        let mut unmoved = 0;
         for step in 1..=40 {
             let (top, bottom) = cur.port.unwrap_or_else(|| {
                 self.s
@@ -2864,6 +3019,23 @@ impl Run<'_> {
                         std::thread::sleep(Duration::from_millis(200));
                         return Some((n, ctx));
                     }
+                    if p.rect == cur.rect {
+                        unmoved += 1;
+                        if unmoved >= 2 {
+                            self.drv.log(format!(
+                                "scroll to {}: the bar {} does not move it, the wheel in its own column",
+                                node.short(),
+                                bar.short()
+                            ));
+                            let (label, rect) = match &p.area {
+                                Some((a, r)) => (a.short(), *r),
+                                None => ("the window".to_string(), p.window),
+                            };
+                            return self.scroll_area_to(target, node, &label, rect, &p, ctx);
+                        }
+                    } else {
+                        unmoved = 0;
+                    }
                     if let (Some(a), Some(b)) = (v0, v1) {
                         let dv = b - a;
                         let dy = (p.rect.1 - cur.rect.1) as f64;
@@ -2897,6 +3069,98 @@ impl Run<'_> {
                         }
                         None => return None,
                     }
+                }
+            }
+        }
+        self.drv.log(format!(
+            "scroll to {}: not in view after 40 steps",
+            node.short()
+        ));
+        None
+    }
+
+    /// Scrolls an area without a scroll bar (a list or a flickable: the
+    /// Appearance side panel) until the target is in view: the mouse wheel
+    /// over the area, in the target's own column, towards the target. The
+    /// first step measures how far one notch moves the target; the next ones
+    /// bring its middle to the middle of the visible span. Stops when the
+    /// target no longer moves (the end of the content).
+    fn scroll_area_to(
+        &mut self,
+        target: &Target,
+        node: &Node,
+        area: &str,
+        rect: (i32, i32, i32, i32),
+        place: &Placement,
+        ctx: String,
+    ) -> Option<(Node, String)> {
+        let (ax, ay, aw, ah) = rect;
+        let (tx, _, tw, _) = place.rect;
+        let px = (tx + tw / 2).clamp(ax + 2, ax + aw - 3);
+        let point = (px, ay + ah / 2);
+        let mut cur = place.clone();
+        let mut per_notch: Option<f64> = None; // pixels the target moves per notch
+        let mut still = 0;
+        for step in 1..=40 {
+            let (top, bottom) = cur.port.unwrap_or((ay, ay + ah));
+            let (_, y, _, h) = cur.rect;
+            let mid = y + h / 2;
+            let up = mid < (top + bottom) / 2;
+            let notches = match per_notch {
+                Some(r) if r.abs() >= 1.0 => {
+                    let n = (((top + bottom) / 2 - mid) as f64 / r).round().abs() as u32;
+                    n.clamp(1, 20)
+                }
+                _ => 3,
+            };
+            let how = match self.wheel_at(point, up, notches) {
+                Ok(l) => l,
+                Err(e) => {
+                    self.drv
+                        .log(format!("scroll to {} in {area}: wheel: {e}", node.short()));
+                    return None;
+                }
+            };
+            std::thread::sleep(Duration::from_millis(300));
+            let found = self.s.find_offscreen(target);
+            self.drv.log(format!(
+                "scroll to {} in {area} step {step}: {how}; target at {}",
+                node.short(),
+                found
+                    .as_ref()
+                    .map_or("—".to_string(), |(_, _, p)| p.brief())
+            ));
+            match found {
+                Some((n, _, p)) => {
+                    if p.visible {
+                        std::thread::sleep(Duration::from_millis(200));
+                        return Some((n, ctx));
+                    }
+                    let dy = (p.rect.1 - cur.rect.1) as f64;
+                    if dy.abs() < 1.0 {
+                        still += 1;
+                        if still >= 2 {
+                            self.drv.log(format!(
+                                "scroll to {}: {area} does not move any further",
+                                node.short()
+                            ));
+                            return None;
+                        }
+                    } else {
+                        still = 0;
+                        // Signed: the wheel down moves the content up.
+                        let signed = if up {
+                            notches as f64
+                        } else {
+                            -(notches as f64)
+                        };
+                        per_notch = Some(dy / signed);
+                    }
+                    cur = p;
+                }
+                // In view by the toolkit's word, or gone: the caller looks again.
+                None => {
+                    return self.s.find(target).into_iter().next();
                 }
             }
         }
@@ -3014,6 +3278,7 @@ impl Run<'_> {
             if let Some(p) = self.password_prompt() {
                 return Err(Outcome::Password(p));
             }
+            self.keep_desktop_below();
             let found = self.s.find(target);
             if gone && found.is_empty() {
                 return Ok(None);
@@ -3079,6 +3344,8 @@ impl Run<'_> {
     }
 
     fn shot(&mut self, slug: &str) -> String {
+        self.desktop_checked = None;
+        self.keep_desktop_below();
         let mut files = Vec::new();
         let res = self.shot_into(slug, &mut files);
         self.shots.extend(files.iter().cloned());
@@ -3456,6 +3723,8 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         blocked_seen: 0,
         settle: scen.settle,
         shots: Vec::new(),
+        desktop_below: Vec::new(),
+        desktop_checked: None,
     };
     let mut results: Vec<(usize, String, Outcome, bool)> = Vec::new();
     let mut stop: Option<(bool, String)> = None;
@@ -3470,6 +3739,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             Some(why) => Outcome::Skipped(why.to_string()),
             None => {
                 journal.line(&format!("step {n}: {}", s.label));
+                run.keep_desktop_below();
                 run.step(s)
             }
         };
@@ -3787,6 +4057,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xwininfo_children_are_read() {
+        assert_eq!(
+            xwininfo_child(
+                "     0xc00000 \"waywallen screen\": (\"waywallen-x11\" \"waywallen-x11\")  1920x1200+0+0  +0+0"
+            ),
+            Some(("0xc00000", "waywallen screen"))
+        );
+        assert_eq!(
+            xwininfo_child("     0x400001 (has no name): ()  1x1+-1+-1  +-1+-1"),
+            Some(("0x400001", ""))
+        );
+        assert_eq!(
+            xwininfo_child("  Root window id: 0x3c5 (the root window)"),
+            None
+        );
+        assert_eq!(xwininfo_child("     12 children:"), None);
+    }
 
     #[test]
     fn audit_counts_unnamed_and_unfocusable() {

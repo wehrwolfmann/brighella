@@ -44,6 +44,7 @@ pub const DENY_WORDS: &[&str] = &[
     "enable",
     "disable",
     "download",
+    "upload",
     "save",
     "import",
     "export",
@@ -63,7 +64,14 @@ pub const DENY_WORDS: &[&str] = &[
     "включ",
     "выключ",
     "скача",
-    "загруз",
+    // "Load/upload" as an action: the verb ("Загрузить новые…", "Загрузите
+    // части", "загружаем") and the thing being started ("Продолжить
+    // загрузку"). Not the bare stem: "загрузки"/"загрузка" are nouns that
+    // name things — "Заставка загрузки (Plymouth)" is a section, "Загрузка…"
+    // a status line.
+    "загрузит",
+    "загружа",
+    "загрузку",
     "сохран",
     "импорт",
     "экспорт",
@@ -1556,6 +1564,28 @@ mod tests {
         assert!(
             action_allowed("push button", "Reinstall", "", Intent::Action, "Press", &p).is_err()
         );
+    }
+
+    #[test]
+    fn loading_is_denied_as_an_action_not_as_a_name() {
+        let p = scen(&[]);
+        let press = |role: &str, name: &str| {
+            action_allowed(role, name, "", Intent::Action, "Press", &p).is_ok()
+        };
+        // Sections and status lines that only name the boot or a load.
+        assert!(press("list item", "Заставка загрузки (Plymouth)"));
+        assert!(press("list item", "Загрузочный экран"));
+        assert!(press("list item", "Система: загрузка и вход"));
+        // Buttons that start a load or an upload.
+        assert!(!press("push button", "Загрузить новые…"));
+        assert!(!press("push button", "Шаг 1. Загрузите части"));
+        assert!(!press(
+            "push button",
+            "Продолжить загрузку прежнего набора:"
+        ));
+        assert!(!press("push button", "Загружаем"));
+        assert!(!press("push button", "Upload"));
+        assert!(!press("push button", "Перезагрузить"));
     }
 
     #[test]
