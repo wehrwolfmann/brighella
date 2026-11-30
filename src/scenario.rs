@@ -517,6 +517,24 @@ pub struct StandConfig {
     /// only from the seeded cache, the run does not depend on the KDE Store.
     #[serde(default)]
     pub offline: bool,
+    /// The window is EXPECTED to reach a blocked command (`pkexec` and the
+    /// other stubs of the stand): the scenario checks what the window shows
+    /// when the privileged step fails (the progress window of a desktop
+    /// install). The call is written into the report and the run goes on; see
+    /// [`blocked_call_stops`]. A password WINDOW still stops every run.
+    #[serde(default)]
+    pub expect_blocked: bool,
+}
+
+/// Whether a call of a blocked command (a stub on the stand) stops the run.
+///
+/// The stub only writes the call down and fails: nothing is installed and no
+/// password is asked for. So a scenario that declares the call
+/// ([`StandConfig::expect_blocked`]) may watch the window handle that failure.
+/// A live run has no stubs: there the real command would ask for a password,
+/// and the run stops whatever the scenario says.
+pub fn blocked_call_stops(stand: &StandConfig, live: bool) -> bool {
+    live || !stand.expect_blocked
 }
 
 /// One file of `[[stand.file]]`.
@@ -2071,6 +2089,19 @@ message = "window borders are returned separately"
             d.expand(r#"{"paths": ["{home}/.config/conky/W"], "c": "{config}/x"}"#),
             r#"{"paths": ["/p/home/.config/conky/W"], "c": "/p/config/x"}"#
         );
+    }
+
+    #[test]
+    fn expected_blocked_call_goes_on_only_on_the_stand() {
+        let s = parse("name = \"x\"\n[stand]\nexpect_blocked = true\n[[step]]\ndo = \"shot\"\n")
+            .unwrap();
+        assert!(s.stand.expect_blocked);
+        assert!(!blocked_call_stops(&s.stand, false));
+        // Live: the real pkexec would ask for a password.
+        assert!(blocked_call_stops(&s.stand, true));
+        let plain = parse("name = \"x\"\n[[step]]\ndo = \"shot\"\n").unwrap();
+        assert!(!plain.stand.expect_blocked);
+        assert!(blocked_call_stops(&plain.stand, false));
     }
 
     #[test]
