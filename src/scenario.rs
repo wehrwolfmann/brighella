@@ -22,6 +22,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::models::ThemeItem;
+
 /// Words that mark a search control (English and Russian UI).
 // i18n-exempt-begin: recognition data, words looked for in the names the window publishes
 pub const SEARCH_WORDS: &[&str] = &["search", "find", "поиск", "найти", "искать"];
@@ -315,6 +317,73 @@ pub fn live_gate(live: bool, confirmed: bool, has_scenario: bool) -> Result<bool
     }
 }
 
+// ── All scenarios in one run (`--all`) ────────────────────────────────────
+
+/// Where `--all` looks for scenarios: `tools/robot-scenarios` in the first
+/// of `start` and its parents that has it (the robot runs from anywhere in
+/// the tree or a worktree).
+pub fn scenario_dir_from(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    start
+        .ancestors()
+        .map(|d| d.join("tools").join("robot-scenarios"))
+        .find(|d| d.is_dir())
+}
+
+/// The scenario files of a folder, `*.toml` by name, so every run goes in
+/// the same order.
+pub fn scenario_files(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut v: Vec<String> = names
+        .into_iter()
+        .filter(|n| n.ends_with(".toml") && !n.starts_with('.'))
+        .collect();
+    v.sort();
+    v
+}
+
+/// What one scenario's exit code says, for the `--all` summary.
+pub fn outcome_word(code: i32) -> &'static str {
+    match code {
+        0 => "PASS",
+        3 => "FAIL",
+        4 => "STOP (password prompt)",
+        2 => "BAD SCENARIO",
+        1 => "STAND FAILED",
+        // Killed by a signal or an unexpected exit: not a pass either.
+        _ => "ABORTED",
+    }
+}
+
+/// The `--all` summary: one line per scenario (`PASS`/`FAIL`/…, the name,
+/// where its report is) and the exit code of the whole run: 0 only when
+/// every scenario passed; otherwise the most telling one of them — a bad
+/// scenario (2) before a stand that did not start (1) before a password
+/// prompt (4) before a failed step (3). There are no scenarios — 2.
+pub fn all_summary(results: &[(String, i32, String)]) -> (String, i32) {
+    use std::fmt::Write as _;
+    let mut out = String::from("== All scenarios ==\n");
+    for (name, code, report) in results {
+        let _ = writeln!(out, "  {:<22} {name}  ({report})", outcome_word(*code));
+    }
+    let passed = results.iter().filter(|(_, c, _)| *c == 0).count();
+    let _ = writeln!(out, "  passed: {passed} of {}", results.len());
+    let code = if results.is_empty() {
+        2
+    } else {
+        [2, 1, 4]
+            .into_iter()
+            .find(|w| results.iter().any(|(_, c, _)| c == w))
+            .or_else(|| {
+                results
+                    .iter()
+                    .map(|(_, c, _)| *c)
+                    .find(|c| *c != 0)
+                    .map(|_| 3)
+            })
+            .unwrap_or(0)
+    };
+    (out, code)
+}
+
 /// Turns the session's accessibility switch back off when dropped, if the run
 /// turned it on. It is made the moment the switch is turned on — before the
 /// next step of the connection can fail — so every way out of a live run puts
@@ -428,6 +497,139 @@ pub struct StandConfig {
     /// folder for the Steam sections. Nothing is written through them.
     #[serde(default)]
     pub share: Vec<String>,
+    /// Files written into the stand profile before the window starts
+    /// (`[[stand.file]]`): a widget in `~/.config/conky`, an install log.
+    #[serde(default, rename = "file")]
+    pub files: Vec<StandFile>,
+    /// Store items the stand's catalog cache holds (`[[stand.store_item]]`):
+    /// the store section shows them without the network.
+    #[serde(default, rename = "store_item")]
+    pub store_items: Vec<StandStoreItem>,
+    /// No network for the window (`bwrap --unshare-net`): the store answers
+    /// only from the seeded cache, the run does not depend on the KDE Store.
+    #[serde(default)]
+    pub offline: bool,
+}
+
+/// One file of `[[stand.file]]`.
+///
+/// `path` starts with `~/` (the stand HOME) or with `$XDG_CONFIG_HOME/`,
+/// `$XDG_DATA_HOME/`, `$XDG_CACHE_HOME/`, `$XDG_STATE_HOME/` (the stand's own
+/// folders: they are not under its HOME). In `text`, `{home}`, `{config}`,
+/// `{data}`, `{cache}` and `{state}` become those folders' real paths, so an
+/// install log can name the files it lists.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StandFile {
+    pub path: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+/// One item of `[[stand.store_item]]`: a store card of an Appearance section.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StandStoreItem {
+    /// The Appearance section key (`conky`, `gtk`, `icons`…).
+    pub section: String,
+    /// The store number (content id) of the item.
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// The stand profile's folders, the roots of [`StandFile::path`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandDirs {
+    pub home: String,
+    pub config: String,
+    pub data: String,
+    pub cache: String,
+    pub state: String,
+}
+
+impl StandDirs {
+    fn roots(&self) -> [(&'static str, &'static str, &str); 5] {
+        [
+            ("~/", "{home}", self.home.as_str()),
+            ("$XDG_CONFIG_HOME/", "{config}", self.config.as_str()),
+            ("$XDG_DATA_HOME/", "{data}", self.data.as_str()),
+            ("$XDG_CACHE_HOME/", "{cache}", self.cache.as_str()),
+            ("$XDG_STATE_HOME/", "{state}", self.state.as_str()),
+        ]
+    }
+
+    /// The real path of a [`StandFile::path`] (checked by [`parse`]).
+    pub fn resolve(&self, path: &str) -> Option<String> {
+        let (dir, rel) = self
+            .roots()
+            .into_iter()
+            .find_map(|(prefix, _, dir)| path.strip_prefix(prefix).map(|rel| (dir, rel)))?;
+        plain_relative(rel).then(|| format!("{}/{rel}", dir.trim_end_matches('/')))
+    }
+
+    /// [`StandFile::text`] with the folder placeholders filled in.
+    pub fn expand(&self, text: &str) -> String {
+        self.roots()
+            .into_iter()
+            .fold(text.to_string(), |t, (_, mark, dir)| {
+                t.replace(mark, dir.trim_end_matches('/'))
+            })
+    }
+}
+
+/// A path below a folder: no `..`, `.`, empty parts or leading `/`.
+fn plain_relative(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel
+            .split('/')
+            .any(|p| p == ".." || p.is_empty() || p == ".")
+}
+
+/// The OCS category number of an Appearance section key.
+fn store_category(section: &str) -> Option<i64> {
+    crate::categories::DE_SECTIONS
+        .iter()
+        .chain(crate::categories::KDE_INSTALLED_SECTIONS)
+        .find(|(_, key)| *key == section)
+        .map(|(id, _)| *id)
+}
+
+/// The catalog cache pages that show `items` with no network: per section,
+/// the first page of every sort order with an empty search (the keys the
+/// store page asks for, [`crate::ocs::list_key`]), the items in file order.
+pub fn store_seed_pages(items: &[StandStoreItem]) -> Vec<(String, Vec<ThemeItem>)> {
+    let mut by_category: Vec<(i64, Vec<ThemeItem>)> = Vec::new();
+    for it in items {
+        let Some(category) = store_category(&it.section) else {
+            continue;
+        };
+        let item = ThemeItem {
+            id: it.id.clone(),
+            name: it.name.clone(),
+            author: it.author.clone(),
+            description: it.description.clone(),
+            category_id: category,
+            ..ThemeItem::default()
+        };
+        match by_category.iter_mut().find(|(c, _)| *c == category) {
+            Some((_, list)) => list.push(item),
+            None => by_category.push((category, vec![item])),
+        }
+    }
+    let mut out = Vec::new();
+    for (category, list) in by_category {
+        for sort in crate::ocs::SORT_MODES.iter().copied().chain(["updated"]) {
+            out.push((
+                crate::ocs::list_key(&category.to_string(), 0, sort, ""),
+                list.clone(),
+            ));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -764,6 +966,32 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             return Err(format!(
                 "scenario: share \"{s}\" is not a plain path under ~/"
             ));
+        }
+    }
+    let probe = StandDirs {
+        home: "/h".into(),
+        config: "/c".into(),
+        data: "/d".into(),
+        cache: "/k".into(),
+        state: "/s".into(),
+    };
+    for f in &raw.stand.files {
+        if probe.resolve(&f.path).is_none() {
+            return Err(format!(
+                "scenario: [[stand.file]] path \"{}\" is not a plain path under ~/ or $XDG_{{CONFIG,DATA,CACHE,STATE}}_HOME/",
+                f.path
+            ));
+        }
+    }
+    for it in &raw.stand.store_items {
+        if store_category(&it.section).is_none() {
+            return Err(format!(
+                "scenario: [[stand.store_item]] section \"{}\" is not an Appearance section with a store",
+                it.section
+            ));
+        }
+        if it.id.trim().is_empty() || it.name.trim().is_empty() {
+            return Err("scenario: [[stand.store_item]] needs id and name".to_string());
         }
     }
     let default_timeout = Duration::from_secs_f64(DEFAULT_TIMEOUT_S);
@@ -1653,6 +1881,124 @@ message = "window borders are returned separately"
             n += 1;
         }
         assert!(n >= 3, "scenarios not found in {}", dir.display());
+    }
+
+    #[test]
+    fn all_scenarios_summary_and_code() {
+        let r = |name: &str, code: i32| (name.to_string(), code, format!("{name}/report.txt"));
+        let (text, code) = all_summary(&[r("a", 0), r("b", 0)]);
+        assert_eq!(code, 0);
+        assert!(text.contains("PASS") && text.contains("passed: 2 of 2"));
+        let (text, code) = all_summary(&[r("a", 0), r("b", 3)]);
+        assert_eq!(code, 3);
+        assert!(text.contains("FAIL") && text.contains("b/report.txt"));
+        assert_eq!(all_summary(&[r("a", 3), r("b", 1)]).1, 1);
+        assert_eq!(all_summary(&[r("a", 1), r("b", 2)]).1, 2);
+        assert_eq!(all_summary(&[r("a", 3), r("b", 4)]).1, 4);
+        assert_eq!(all_summary(&[r("a", 137)]).1, 3, "a killed run fails too");
+        assert_eq!(all_summary(&[]).1, 2, "no scenarios is not a pass");
+        assert_eq!(
+            scenario_files(["b.toml", "a.toml", "x.md", ".h.toml"].map(String::from)),
+            ["a.toml", "b.toml"]
+        );
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(scenario_dir_from(here).is_some_and(|d| d.ends_with("tools/robot-scenarios")));
+    }
+
+    fn dirs() -> StandDirs {
+        StandDirs {
+            home: "/p/home".into(),
+            config: "/p/config/".into(),
+            data: "/p/data".into(),
+            cache: "/p/cache".into(),
+            state: "/p/state".into(),
+        }
+    }
+
+    #[test]
+    fn stand_files_land_in_the_stand_folders() {
+        let d = dirs();
+        assert_eq!(
+            d.resolve("~/.config/conky/W/conky.conf").as_deref(),
+            Some("/p/home/.config/conky/W/conky.conf")
+        );
+        assert_eq!(
+            d.resolve("$XDG_CONFIG_HOME/rexon/ocs_installed.json")
+                .as_deref(),
+            Some("/p/config/rexon/ocs_installed.json")
+        );
+        for bad in [
+            "/etc/passwd",
+            "~/../x",
+            "~/",
+            "$XDG_DATA_HOME//x",
+            "~/a/./b",
+            "x",
+        ] {
+            assert_eq!(d.resolve(bad), None, "{bad}");
+        }
+        assert_eq!(
+            d.expand(r#"{"paths": ["{home}/.config/conky/W"], "c": "{config}/x"}"#),
+            r#"{"paths": ["/p/home/.config/conky/W"], "c": "/p/config/x"}"#
+        );
+    }
+
+    #[test]
+    fn stand_files_and_store_items_parse_and_are_checked() {
+        let s = parse(
+            "name = \"x\"\n[stand]\noffline = true\n\
+             [[stand.file]]\npath = \"~/.config/conky/W/conky.conf\"\ntext = \"conky.text = [[x]]\"\n\
+             [[stand.store_item]]\nsection = \"conky\"\nid = \"9000001\"\nname = \"W\"\n\
+             [[step]]\ndo = \"shot\"\n",
+        )
+        .unwrap();
+        assert!(s.stand.offline);
+        assert_eq!(s.stand.files.len(), 1);
+        assert_eq!(s.stand.store_items[0].id, "9000001");
+        let bad = |stand: &str| {
+            parse(&format!(
+                "name = \"x\"\n[stand]\n{stand}\n[[step]]\ndo = \"shot\"\n"
+            ))
+            .unwrap_err()
+        };
+        assert!(bad("[[stand.file]]\npath = \"/etc/x\"\n").contains("plain path"));
+        assert!(
+            bad("[[stand.store_item]]\nsection = \"nope\"\nid = \"1\"\nname = \"n\"\n")
+                .contains("section")
+        );
+        assert!(
+            bad("[[stand.store_item]]\nsection = \"conky\"\nid = \"\"\nname = \"n\"\n")
+                .contains("needs id")
+        );
+    }
+
+    /// The seeded pages are exactly the keys the store page asks for: the
+    /// first page of each sort with an empty search, in the section's category.
+    #[test]
+    fn store_seed_covers_every_sort_of_the_first_page() {
+        let item = |section: &str, id: &str| StandStoreItem {
+            section: section.into(),
+            id: id.into(),
+            name: format!("n{id}"),
+            ..StandStoreItem::default()
+        };
+        let pages = store_seed_pages(&[item("conky", "1"), item("conky", "2"), item("icons", "3")]);
+        let conky = crate::categories::CONKY_SECTION_ID.to_string();
+        for sort in ["new", "down", "high", "alpha", "updated", ""] {
+            let key = crate::ocs::list_key(&conky, 0, sort, "");
+            let (_, list) = pages
+                .iter()
+                .find(|(k, _)| *k == key)
+                .unwrap_or_else(|| panic!("{key}"));
+            let ids: Vec<&str> = list.iter().map(|i| i.id.as_str()).collect();
+            assert_eq!(ids, ["1", "2"], "{key}");
+            assert!(list
+                .iter()
+                .all(|i| i.category_id == crate::categories::CONKY_SECTION_ID));
+        }
+        assert!(pages
+            .iter()
+            .any(|(k, l)| k.starts_with("cat132:") && l[0].id == "3"));
     }
 
     #[test]
