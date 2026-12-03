@@ -2580,6 +2580,9 @@ struct Run<'a> {
     display: Option<String>,
     blocked_log: Option<PathBuf>,
     blocked_seen: usize,
+    /// A blocked call stops the run (`sc::blocked_call_stops`); otherwise it is
+    /// only written into the actions list.
+    blocked_stops: bool,
     settle: Duration,
     shots: Vec<String>,
     /// Desktop windows already kept under the others (see [`keep_desktop_below`]).
@@ -2631,9 +2634,15 @@ impl Run<'_> {
             if lines.len() > self.blocked_seen {
                 let new = lines[self.blocked_seen..].join("; ");
                 self.blocked_seen = lines.len();
-                return Some(format!(
-                    "the window called a blocked command (a password prompt / an AUR build): {new}"
-                ));
+                if !self.blocked_stops {
+                    self.drv.log(format!(
+                        "stand: the window called a blocked command, as the scenario expects (the stub failed it): {new}"
+                    ));
+                } else {
+                    return Some(format!(
+                        "the window called a blocked command (a password prompt / an AUR build): {new}"
+                    ));
+                }
             }
         }
         for app in self.s.at.apps() {
@@ -3743,6 +3752,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         display: stand.as_ref().map(|s| s.display.clone()),
         blocked_log: stand.as_ref().map(|s| s.blocked_log.clone()),
         blocked_seen: 0,
+        blocked_stops: sc::blocked_call_stops(&scen.stand, a.live),
         settle: scen.settle,
         shots: Vec::new(),
         desktop_below: Vec::new(),
