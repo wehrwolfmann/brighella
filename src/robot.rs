@@ -757,6 +757,8 @@ impl Stand {
         let settings = serde_json::Value::Object(settings);
         std::fs::write(rexon_cfg.join("settings.json"), settings.to_string())
             .map_err(|e| format!("profile: {e}"))?;
+        let mut notes = Vec::new();
+        seed_profile(&profile, config, &mut notes)?;
 
         // Stubs: a call that would ask for a password (or build from the AUR)
         // is written down and refused.
@@ -818,15 +820,20 @@ impl Stand {
             env.push(("XDG_SESSION_TYPE".into(), "x11".into()));
         }
 
-        let mut notes = Vec::new();
         let wrap = match which("bwrap") {
-            Some(bwrap) => {
-                bwrap_args(&bwrap, &profile, &runtime, &stub, &config.share, &mut notes)?
-            }
+            Some(bwrap) => bwrap_args(&bwrap, &profile, &runtime, &stub, config, &mut notes)?,
             None => {
                 if !config.share.is_empty() {
                     return Err(
                         "[stand] share needs bubblewrap (bwrap), it is not installed".into(),
+                    );
+                }
+                // The seeded store cache is read before the network anyway:
+                // the run goes on, only no longer proves it needs no network.
+                if config.offline {
+                    notes.push(
+                        "offline: NOT applied, bwrap not found (the window may reach the network)"
+                            .into(),
                     );
                 }
                 notes.push("bwrap not found: the live HOME is NOT read-only for the stand window; pkexec/sudo are blocked only through PATH".into());
@@ -994,6 +1001,56 @@ impl Stand {
     }
 }
 
+/// `[[stand.file]]` and `[[stand.store_item]]` into the fresh stand profile,
+/// before anything starts: the files (with the folder placeholders filled
+/// in) and the store catalog cache pages (`a11y_scenario::store_seed_pages`),
+/// each item also as fresh full details, so the details panel needs no
+/// network either.
+fn seed_profile(
+    profile: &Path,
+    config: &sc::StandConfig,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
+    let p = |d: &str| profile.join(d).to_string_lossy().into_owned();
+    let dirs = sc::StandDirs {
+        home: p("home"),
+        config: p("config"),
+        data: p("data"),
+        cache: p("cache"),
+        state: p("state"),
+    };
+    for f in &config.files {
+        let target = dirs
+            .resolve(&f.path)
+            .ok_or_else(|| format!("[[stand.file]] {}: not a stand path", f.path))?;
+        let target = PathBuf::from(target);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("stand file {}: {e}", f.path))?;
+        }
+        std::fs::write(&target, dirs.expand(&f.text))
+            .map_err(|e| format!("stand file {}: {e}", f.path))?;
+        notes.push(format!("stand file {}", f.path));
+    }
+    if !config.store_items.is_empty() {
+        let dir = rexon_core::appearance_cache::cache_dir_in(Some(dirs.cache.as_str()), &dirs.home);
+        let mut cache = rexon_core::appearance_cache::LiveCache::open_dir(&dir);
+        let pages = sc::store_seed_pages(&config.store_items);
+        for (key, items) in &pages {
+            cache.put_list(key, items, items.len() as i64);
+            for it in items {
+                cache.put_item(it);
+            }
+        }
+        for it in &config.store_items {
+            notes.push(format!(
+                "store item {} «{}» in the {} section's catalog cache",
+                it.id, it.name, it.section
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The bubblewrap command line: the whole file system as it is, the live
 /// HOME read-only (the stand profile and its runtime folder stay writable),
 /// `[stand] share` bound read-only into the stand HOME, and the
@@ -1004,11 +1061,18 @@ fn bwrap_args(
     profile: &Path,
     runtime: &Path,
     stub: &Path,
-    share: &[String],
+    config: &sc::StandConfig,
     notes: &mut Vec<String>,
 ) -> Result<Vec<String>, String> {
+    let share = &config.share;
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut a = vec![s(bwrap), "--dev-bind".into(), "/".into(), "/".into()];
+    if config.offline {
+        // X and both buses are reached through socket FILES, which a new
+        // network namespace keeps; only the network goes away.
+        a.push("--unshare-net".into());
+        notes.push("offline: the window has no network (bwrap --unshare-net)".into());
+    }
     let home = PathBuf::from(std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?);
     if home.is_dir() {
         a.extend(["--ro-bind".into(), s(&home), s(&home)]);
@@ -1903,6 +1967,8 @@ struct Args {
     tabs: usize,
     language: Option<String>,
     scenario: Option<PathBuf>,
+    /// `--all`: every scenario of this folder, one stand each.
+    all: Option<PathBuf>,
     live: bool,
     /// The stand keeps the window at its own size (like a person who never
     /// maximized it): checks scrolling to what is below the fold.
@@ -1925,6 +1991,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         tabs: 30,
         language: None,
         scenario: None,
+        all: None,
         live: false,
         keep_size: false,
     };
@@ -1961,12 +2028,30 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--tabs" => a.tabs = val()?.parse().map_err(|_| "--tabs: a number")?,
             "--language" => a.language = Some(val()?),
             "--scenario" => a.scenario = Some(PathBuf::from(val()?)),
+            "--all" => {
+                // `--all` or `--all=DIR`: without a folder, tools/robot-scenarios
+                // of the tree the robot is run from (or the robot's own tree).
+                let dir = match inline.clone() {
+                    Some(d) => PathBuf::from(d),
+                    None => std::env::current_dir()
+                        .ok()
+                        .and_then(|d| sc::scenario_dir_from(&d))
+                        .or_else(|| sc::scenario_dir_from(&exe_dir))
+                        .ok_or("--all: tools/robot-scenarios not found, give --all=DIR")?,
+                };
+                a.all = Some(dir);
+            }
             "--live" => a.live = true,
             "--keep-size" => a.keep_size = true,
             sc::LIVE_CONFIRM_FLAG => confirmed = true,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown option {other}")),
         }
+    }
+    if a.all.is_some() && (a.live || confirmed || a.scenario.is_some()) {
+        return Err(
+            "--all runs every scenario on a stand of its own: not with --live or --scenario".into(),
+        );
     }
     sc::live_gate(a.live, confirmed, a.scenario.is_some())?;
     Ok(a)
@@ -3583,6 +3668,80 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     Ok((r, code))
 }
 
+/// `--all`: every scenario of `dir` in turn, each by a child robot of its own
+/// (`--scenario FILE --out OUT/<name>` plus the other flags as given): its
+/// own stand and profile, and a crash of one does not end the rest. The
+/// summary goes to the screen and to `OUT/summary.txt`; the exit code is
+/// `a11y_scenario::all_summary`'s.
+fn run_all(a: &Args, dir: &Path, args: &[String]) -> i32 {
+    let names = match std::fs::read_dir(dir) {
+        Ok(rd) => sc::scenario_files(
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned()),
+        ),
+        Err(e) => {
+            eprintln!("robot: {}: {e}", dir.display());
+            return 2;
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(&a.out) {
+        eprintln!("robot: {}: {e}", a.out.display());
+        return 1;
+    }
+    // The flags every child gets: all but --all and --out (with its value).
+    let mut pass: Vec<String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(k) = it.next() {
+        match k.split_once('=').map_or(k.as_str(), |(k, _)| k) {
+            "--all" => {}
+            "--out" => {
+                if !k.contains('=') {
+                    it.next();
+                }
+            }
+            _ => pass.push(k.clone()),
+        }
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rexon-a11y-robot"));
+    let mut results = Vec::new();
+    for (i, file) in names.iter().enumerate() {
+        let name = file.trim_end_matches(".toml").to_string();
+        let out = a.out.join(&name);
+        println!("[{}/{}] {name}", i + 1, names.len());
+        let status = Command::new(&exe)
+            .arg("--scenario")
+            .arg(dir.join(file))
+            .arg("--out")
+            .arg(&out)
+            .args(&pass)
+            .stdout(Stdio::null())
+            .status();
+        let code = match status {
+            Ok(s) => {
+                use std::os::unix::process::ExitStatusExt;
+                s.code().unwrap_or(128 + s.signal().unwrap_or(0))
+            }
+            Err(e) => {
+                eprintln!("robot: {name}: {e}");
+                1
+            }
+        };
+        println!("      {} {name}", sc::outcome_word(code));
+        results.push((
+            name,
+            code,
+            out.join("report.txt").to_string_lossy().into_owned(),
+        ));
+    }
+    let (summary, code) = sc::all_summary(&results);
+    print!("{summary}");
+    let path = a.out.join("summary.txt");
+    if let Err(e) = std::fs::write(&path, &summary) {
+        eprintln!("robot: {}: {e}", path.display());
+    }
+    code
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a = match parse_args(&args) {
@@ -3592,12 +3751,15 @@ fn main() {
                 eprintln!("robot: {e}");
             }
             eprintln!(
-                "usage: rexon-a11y-robot [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       rexon-a11y-robot --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--live {}]",
+                "usage: rexon-a11y-robot [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       rexon-a11y-robot --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--live {}]\n       rexon-a11y-robot --all[=DIR] [--out DIR] [--window PATH] [--language LANG]",
                 sc::LIVE_CONFIRM_FLAG
             );
             std::process::exit(2);
         }
     };
+    if let Some(dir) = &a.all {
+        std::process::exit(run_all(&a, dir, &args));
+    }
     let result = match &a.scenario {
         Some(p) => run_scenario(&a, p),
         None => run_audit(&a).map(|r| (r, 0)),
