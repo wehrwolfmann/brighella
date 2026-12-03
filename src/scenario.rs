@@ -525,13 +525,17 @@ pub struct StandConfig {
 /// `$XDG_DATA_HOME/`, `$XDG_CACHE_HOME/`, `$XDG_STATE_HOME/` (the stand's own
 /// folders: they are not under its HOME). In `text`, `{home}`, `{config}`,
 /// `{data}`, `{cache}` and `{state}` become those folders' real paths, so an
-/// install log can name the files it lists.
+/// install log can name the files it lists. `exec = true` makes the file
+/// executable (mode 0755): a stub of an outside program the window starts
+/// (a Conky Studio that answers `--version` and writes down its arguments).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StandFile {
     pub path: String,
     #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub exec: bool,
 }
 
 /// One item of `[[stand.store_item]]`: a store card of an Appearance section.
@@ -666,6 +670,14 @@ struct RawStep {
     #[serde(default)]
     state: OneOrMany,
     #[serde(default)]
+    min_width: Option<i32>,
+    #[serde(default)]
+    max_width: Option<i32>,
+    #[serde(default)]
+    min_height: Option<i32>,
+    #[serde(default)]
+    max_height: Option<i32>,
+    #[serde(default)]
     names: Vec<String>,
     #[serde(default)]
     first: Option<String>,
@@ -777,6 +789,40 @@ pub struct StateReq {
     pub present: bool,
 }
 
+/// Size limits an `assert` may require of the element's rectangle, in
+/// pixels (`min_width`, `max_width`, `min_height`, `max_height`): a combo box
+/// that does not run across a wide window, a button sized to its label.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SizeReq {
+    pub min_width: Option<i32>,
+    pub max_width: Option<i32>,
+    pub min_height: Option<i32>,
+    pub max_height: Option<i32>,
+}
+
+impl SizeReq {
+    pub fn is_empty(&self) -> bool {
+        *self == SizeReq::default()
+    }
+
+    /// The limits the rectangle `width` x `height` breaks, as
+    /// "width 1700 > 420"; empty when it fits.
+    pub fn check(&self, width: i32, height: i32) -> Vec<String> {
+        let mut bad = Vec::new();
+        let mut test = |what: &str, have: i32, min: Option<i32>, max: Option<i32>| {
+            if let Some(m) = min.filter(|m| have < *m) {
+                bad.push(format!("{what} {have} < {m}"));
+            }
+            if let Some(m) = max.filter(|m| have > *m) {
+                bad.push(format!("{what} {have} > {m}"));
+            }
+        };
+        test("width", width, self.min_width, self.max_width);
+        test("height", height, self.min_height, self.max_height);
+        bad
+    }
+}
+
 /// The states a step may name.
 pub const KNOWN_STATES: &[&str] = &[
     "checked",
@@ -819,6 +865,7 @@ pub enum Action {
         target: Target,
         gone: bool,
         states: Vec<StateReq>,
+        size: SizeReq,
     },
     /// `first` comes before every other of `names` (empty: before every
     /// sibling of its role, e.g. the other cards); names not on screen are
@@ -1051,7 +1098,28 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             "assert" => {
                 need_target(&target)?;
-                Action::Assert { target, gone: r.gone, states: states_of(r, n)? }
+                let size = SizeReq {
+                    min_width: r.min_width,
+                    max_width: r.max_width,
+                    min_height: r.min_height,
+                    max_height: r.max_height,
+                };
+                for (what, v) in [
+                    ("min_width", size.min_width),
+                    ("max_width", size.max_width),
+                    ("min_height", size.min_height),
+                    ("max_height", size.max_height),
+                ] {
+                    if v.is_some_and(|v| v < 0) {
+                        return Err(format!("step {n} (assert): {what} is negative"));
+                    }
+                }
+                if r.gone && !size.is_empty() {
+                    return Err(format!(
+                        "step {n} (assert): a size is checked on screen, not with gone"
+                    ));
+                }
+                Action::Assert { target, gone: r.gone, states: states_of(r, n)?, size }
             }
             "order" => {
                 let first = r.first.clone().ok_or_else(|| format!("step {n} (order): needs first"))?;
@@ -1068,6 +1136,16 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         };
         if !matches!(action, Action::Assert { .. }) && !r.state.list().is_empty() {
             return Err(format!("step {n} ({}): state is only for assert", r.kind));
+        }
+        if !matches!(action, Action::Assert { .. })
+            && [r.min_width, r.max_width, r.min_height, r.max_height]
+                .iter()
+                .any(Option::is_some)
+        {
+            return Err(format!(
+                "step {n} ({}): min_/max_width and _height are only for assert",
+                r.kind
+            ));
         }
         let only = match r.only.as_deref() {
             None => Only::Both,
@@ -1946,6 +2024,28 @@ message = "window borders are returned separately"
     }
 
     #[test]
+    fn assert_checks_the_size_of_the_element() {
+        let s = parse(
+            "name = \"x\"\n[[step]]\ndo = \"assert\"\nrole = \"combo box\"\nmax_width = 420\nmin_height = 20\n",
+        )
+        .unwrap();
+        let Action::Assert { size, .. } = &s.steps[0].action else {
+            panic!("not an assert");
+        };
+        assert_eq!(size.max_width, Some(420));
+        assert!(size.check(420, 32).is_empty(), "the limit itself fits");
+        assert_eq!(
+            size.check(1700, 10),
+            vec!["width 1700 > 420", "height 10 < 20"]
+        );
+        assert!(SizeReq::default().check(5000, 0).is_empty());
+        let bad = |step: &str| parse(&format!("name = \"x\"\n[[step]]\n{step}\n")).unwrap_err();
+        assert!(bad("do = \"wait\"\nname = \"a\"\nmax_width = 1").contains("only for assert"));
+        assert!(bad("do = \"assert\"\nname = \"a\"\nmax_width = -1").contains("negative"));
+        assert!(bad("do = \"assert\"\nname = \"a\"\ngone = true\nmax_width = 9").contains("gone"));
+    }
+
+    #[test]
     fn stand_files_land_in_the_stand_folders() {
         let d = dirs();
         assert_eq!(
@@ -1984,6 +2084,16 @@ message = "window borders are returned separately"
         .unwrap();
         assert!(s.stand.offline);
         assert_eq!(s.stand.files.len(), 1);
+        assert!(
+            !s.stand.files[0].exec,
+            "a stand file is not executable by default"
+        );
+        let stub = parse(
+            "name = \"x\"\n[[stand.file]]\npath = \"~/bin/stub\"\ntext = \"#!/bin/sh\"\nexec = true\n\
+             [[step]]\ndo = \"shot\"\n",
+        )
+        .unwrap();
+        assert!(stub.stand.files[0].exec);
         assert_eq!(s.stand.store_items[0].id, "9000001");
         let bad = |stand: &str| {
             parse(&format!(

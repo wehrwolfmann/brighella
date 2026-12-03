@@ -780,8 +780,10 @@ impl Stand {
 
         let p = |d: &str| profile.join(d).to_string_lossy().into_owned();
         let path = format!("{}:{}", p("bin"), std::env::var("PATH").unwrap_or_default());
-        let mut env: Vec<(String, String)> =
-            std::env::vars().filter(|(k, _)| inherit_var(k)).collect();
+        let mut env: Vec<(String, String)> = rexon_core::utils::env_vars_utf8()
+            .into_iter()
+            .filter(|(k, _)| inherit_var(k))
+            .collect();
         if let Some(lang) = language {
             set_language(&mut env, lang);
         }
@@ -1096,7 +1098,16 @@ fn seed_profile(
         }
         std::fs::write(&target, dirs.expand(&f.text))
             .map_err(|e| format!("stand file {}: {e}", f.path))?;
-        notes.push(format!("stand file {}", f.path));
+        if f.exec {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("stand file {}: {e}", f.path))?;
+        }
+        notes.push(format!(
+            "stand file {}{}",
+            f.path,
+            if f.exec { " (executable)" } else { "" }
+        ));
     }
     if !config.store_items.is_empty() {
         let dir = rexon_core::appearance_cache::cache_dir_in(Some(dirs.cache.as_str()), &dirs.home);
@@ -3534,19 +3545,30 @@ impl Run<'_> {
                 target,
                 gone,
                 states,
+                size,
             } => {
                 // A short grace: the window may still be redrawing after the last action.
                 let grace = s.timeout.min(Duration::from_secs(5));
                 match self.wait_for(target, *gone, grace) {
                     Ok(None) => Outcome::Pass("not on screen, as expected".into()),
                     Ok(Some((n, c))) => {
-                        let bad: Vec<String> = states
+                        let mut bad: Vec<String> = states
                             .iter()
                             .filter(|r| state_bit(&r.state).is_some_and(|b| n.has(b)) != r.present)
                             .map(|r| format!("{}{}", if r.present { "" } else { "!" }, r.state))
                             .collect();
+                        let mut measured = String::new();
+                        if !size.is_empty() {
+                            match self.s.at.extents(&n) {
+                                Some((_, _, w, h)) => {
+                                    measured = format!(" {w}x{h}");
+                                    bad.extend(size.check(w, h));
+                                }
+                                None => bad.push("a size (the toolkit gave no rectangle)".into()),
+                            }
+                        }
                         if bad.is_empty() {
-                            Outcome::Pass(format!("{} {}", n.short(), ctx(&c)))
+                            Outcome::Pass(format!("{}{measured} {}", n.short(), ctx(&c)))
                         } else {
                             Outcome::Fail(format!(
                                 "{} does not have: {}",
