@@ -717,6 +717,44 @@ struct RawStep {
     optional: bool,
     #[serde(default)]
     only: Option<String>,
+    /// `compare`: the golden picture, a path from the tree root.
+    #[serde(default)]
+    golden: Option<String>,
+    /// `compare`: the element whose rectangle is compared (default: the window).
+    #[serde(default)]
+    region: Option<RawRegion>,
+    #[serde(default)]
+    tolerance: Option<f64>,
+    #[serde(default)]
+    pixel_threshold: Option<i64>,
+    #[serde(default)]
+    mask: Vec<RawMask>,
+}
+
+/// `region = { name = "Menta", role = "list item" }` of a `compare` step.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRegion {
+    #[serde(default)]
+    name: OneOrMany,
+    #[serde(default)]
+    contains: OneOrMany,
+    #[serde(default)]
+    role: OneOrMany,
+    #[serde(default, rename = "in")]
+    inside: OneOrMany,
+    #[serde(default)]
+    window: Option<String>,
+}
+
+/// `mask = [{ x = 0, y = 0, w = 200, h = 40 }]`: in the region's pixels.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMask {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
 }
 
 /// Which windows of the Rexon process a target is looked for in.
@@ -894,6 +932,13 @@ pub enum Action {
     },
     /// A screenshot only.
     Shot,
+    /// The picture of the element (`region`; `None` — the whole main window)
+    /// compared with `golden` within `params` (see [`crate::visual_compare`]).
+    Compare {
+        region: Option<Target>,
+        golden: String,
+        params: crate::visual_compare::Params,
+    },
     Sleep(Duration),
     /// A line into the report (what the scenario cannot check by itself).
     Note(String),
@@ -946,7 +991,27 @@ fn secs(v: f64, what: &str) -> Result<Duration, String> {
 }
 
 fn target_of(raw: &RawStep, n: usize) -> Result<Target, String> {
-    let window = match raw.window.as_deref() {
+    Ok(Target {
+        name: raw.name.list(),
+        contains: raw.contains.list(),
+        role: raw.role.list(),
+        inside: raw.inside.list(),
+        window: window_of(raw.window.as_deref(), n)?,
+    })
+}
+
+fn region_of(raw: &RawRegion, n: usize) -> Result<Target, String> {
+    Ok(Target {
+        name: raw.name.list(),
+        contains: raw.contains.list(),
+        role: raw.role.list(),
+        inside: raw.inside.list(),
+        window: window_of(raw.window.as_deref(), n)?,
+    })
+}
+
+fn window_of(window: Option<&str>, n: usize) -> Result<WindowSel, String> {
+    Ok(match window {
         None | Some("any") => WindowSel::Any,
         Some("main") => WindowSel::Main,
         Some("dialog") => WindowSel::Dialog,
@@ -956,13 +1021,6 @@ fn target_of(raw: &RawStep, n: usize) -> Result<Target, String> {
                 "step {n}: window = \"{other}\" (main | dialog | child | any)"
             ))
         }
-    };
-    Ok(Target {
-        name: raw.name.list(),
-        contains: raw.contains.list(),
-        role: raw.role.list(),
-        inside: raw.inside.list(),
-        window,
     })
 }
 
@@ -1144,11 +1202,12 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 Action::Order { names: r.names.clone(), first }
             }
             "shot" => Action::Shot,
+            "compare" => compare_of(r, &target, n)?,
             "sleep" => Action::Sleep(secs(r.seconds.ok_or_else(|| format!("step {n} (sleep): needs seconds"))?, "sleep")?),
             "note" => Action::Note(r.message.clone().ok_or_else(|| format!("step {n} (note): needs message"))?),
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, order, shot, sleep, note)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, order, shot, compare, sleep, note)"
                 ))
             }
         };
@@ -1165,7 +1224,28 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
+        let compare = matches!(action, Action::Compare { .. });
+        if !compare
+            && (r.golden.is_some()
+                || r.region.is_some()
+                || r.tolerance.is_some()
+                || r.pixel_threshold.is_some()
+                || !r.mask.is_empty())
+        {
+            return Err(format!(
+                "step {n} ({}): golden, region, tolerance, pixel_threshold and mask are only for compare",
+                r.kind
+            ));
+        }
         let only = match r.only.as_deref() {
+            // Golden pictures are taken on the stand (its screen, fonts and
+            // theme); a live desktop draws differently, so compare is stand-only.
+            None if compare => Only::Stand,
+            Some("live") | Some("both") if compare => {
+                return Err(format!(
+                    "step {n} (compare): runs on the stand only (golden pictures are the stand's)"
+                ))
+            }
             None => Only::Both,
             Some("stand") => Only::Stand,
             Some("live") => Only::Live,
@@ -1227,9 +1307,106 @@ fn default_label(a: &Action) -> String {
         ),
         Action::Order { first, .. } => format!("assert \"{first}\" comes first"),
         Action::Shot => "screenshot".to_string(),
+        Action::Compare { region, golden, .. } => format!(
+            "compare {} with {golden}",
+            region
+                .as_ref()
+                .map(Target::describe)
+                .unwrap_or_else(|| "the window".to_string())
+        ),
         Action::Sleep(d) => format!("sleep {:.1} s", d.as_secs_f64()),
         Action::Note(_) => "note".to_string(),
     }
+}
+
+/// A `compare` step: the region (a `region = { ... }` table or the step's own
+/// name/contains/role/in, not both), the golden path and the limits.
+fn compare_of(r: &RawStep, own: &Target, n: usize) -> Result<Action, String> {
+    use crate::visual_compare::{Params, Rect};
+    let region = match (&r.region, own.is_empty() && own.inside.is_empty()) {
+        (Some(_), false) => {
+            return Err(format!(
+                "step {n} (compare): give the element either as region = {{ ... }} or as name/role, not both"
+            ))
+        }
+        (Some(reg), true) => {
+            let t = region_of(reg, n)?;
+            if t.is_empty() {
+                return Err(format!(
+                    "step {n} (compare): region needs name, contains or role"
+                ));
+            }
+            Some(t)
+        }
+        (None, false) => {
+            if own.is_empty() {
+                return Err(format!("step {n} (compare): needs name, contains or role"));
+            }
+            Some(own.clone())
+        }
+        (None, true) => None,
+    };
+    let golden = r.golden.clone().ok_or_else(|| {
+        format!("step {n} (compare): needs golden (a .png path from the tree root)")
+    })?;
+    if !golden_path_ok(&golden) {
+        return Err(format!(
+            "step {n} (compare): golden \"{golden}\" must be a relative .png path without .."
+        ));
+    }
+    let mut params = Params::default();
+    if let Some(t) = r.tolerance {
+        if !(0.0..=1.0).contains(&t) {
+            return Err(format!(
+                "step {n} (compare): tolerance {t} is a share of the pixels, 0.0…1.0"
+            ));
+        }
+        params.tolerance = t;
+    }
+    if let Some(p) = r.pixel_threshold {
+        params.pixel_threshold = u8::try_from(p)
+            .map_err(|_| format!("step {n} (compare): pixel_threshold {p} is not 0…255"))?;
+    }
+    for m in &r.mask {
+        if m.w <= 0 || m.h <= 0 {
+            return Err(format!(
+                "step {n} (compare): a mask needs a positive w and h"
+            ));
+        }
+        params.mask.push(Rect {
+            x: m.x,
+            y: m.y,
+            w: m.w,
+            h: m.h,
+        });
+    }
+    Ok(Action::Compare {
+        region,
+        golden,
+        params,
+    })
+}
+
+/// A golden path is relative, under the tree, and a PNG.
+fn golden_path_ok(p: &str) -> bool {
+    let path = std::path::Path::new(p);
+    !p.trim().is_empty()
+        && path.is_relative()
+        && path.extension().and_then(|e| e.to_str()) == Some("png")
+        && !path
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Where the golden picture of a scenario lies: `golden` is a path from the
+/// root of the tree that holds the scenario (the folder above
+/// `tools/robot-scenarios`), else from the scenario's own folder.
+pub fn golden_file(scenario: &std::path::Path, golden: &str) -> std::path::PathBuf {
+    let dir = scenario.parent().unwrap_or(std::path::Path::new("."));
+    dir.ancestors()
+        .find(|d| d.join("tools").join("robot-scenarios").is_dir())
+        .unwrap_or(dir)
+        .join(golden)
 }
 
 /// Keys a step may press, with their X keysyms.
@@ -2061,6 +2238,94 @@ message = "window borders are returned separately"
         assert!(bad("do = \"wait\"\nname = \"a\"\nmax_width = 1").contains("only for assert"));
         assert!(bad("do = \"assert\"\nname = \"a\"\nmax_width = -1").contains("negative"));
         assert!(bad("do = \"assert\"\nname = \"a\"\ngone = true\nmax_width = 9").contains("gone"));
+    }
+
+    #[test]
+    fn compare_reads_region_golden_and_limits() {
+        let one = |step: &str| {
+            parse(&format!("name = \"x\"\n[[step]]\n{step}\n")).map(|s| s.steps[0].clone())
+        };
+        let s = one(
+            "do = \"compare\"\ngolden = \"g/a.png\"\nregion = { name = \"Menta\", role = \"list item\" }\ntolerance = 0.02\npixel_threshold = 30\nmask = [ { x = 0, y = 0, w = 200, h = 40 } ]",
+        )
+        .unwrap();
+        let Action::Compare {
+            region,
+            golden,
+            params,
+        } = &s.action
+        else {
+            panic!("not a compare");
+        };
+        let r = region.as_ref().unwrap();
+        assert_eq!(
+            (r.name.clone(), r.role.clone()),
+            (vec!["Menta".into()], vec!["list item".into()])
+        );
+        assert_eq!(golden, "g/a.png");
+        assert_eq!((params.tolerance, params.pixel_threshold), (0.02, 30));
+        assert_eq!(
+            params.mask,
+            vec![crate::visual_compare::Rect {
+                x: 0,
+                y: 0,
+                w: 200,
+                h: 40
+            }]
+        );
+        assert_eq!(s.only, Only::Stand, "golden pictures are the stand's");
+        assert!(s.label.starts_with("compare [list item] \"Menta\""));
+        // The step's own name/role is the region too; none — the whole window.
+        let s = one("do = \"compare\"\ngolden = \"g/a.png\"\nname = \"Menta\"").unwrap();
+        assert!(
+            matches!(&s.action, Action::Compare { region: Some(t), .. } if t.name == ["Menta"])
+        );
+        let s = one("do = \"compare\"\ngolden = \"g/a.png\"").unwrap();
+        let Action::Compare {
+            region: None,
+            params,
+            ..
+        } = &s.action
+        else {
+            panic!("the window");
+        };
+        assert_eq!(*params, crate::visual_compare::Params::default());
+        let bad = |step: &str| one(step).unwrap_err();
+        assert!(bad("do = \"compare\"").contains("needs golden"));
+        assert!(bad("do = \"compare\"\ngolden = \"../a.png\"").contains("without .."));
+        assert!(bad("do = \"compare\"\ngolden = \"/a.png\"").contains("relative"));
+        assert!(bad("do = \"compare\"\ngolden = \"a.jpg\"").contains(".png"));
+        assert!(bad("do = \"compare\"\ngolden = \"a.png\"\ntolerance = 2").contains("0.0…1.0"));
+        assert!(
+            bad("do = \"compare\"\ngolden = \"a.png\"\npixel_threshold = 256").contains("0…255")
+        );
+        assert!(
+            bad("do = \"compare\"\ngolden = \"a.png\"\nmask = [{x=0,y=0,w=0,h=1}]")
+                .contains("positive")
+        );
+        assert!(bad(
+            "do = \"compare\"\ngolden = \"a.png\"\nname = \"A\"\nregion = { name = \"B\" }"
+        )
+        .contains("not both"));
+        assert!(
+            bad("do = \"compare\"\ngolden = \"a.png\"\nregion = { in = \"B\" }")
+                .contains("region needs")
+        );
+        assert!(bad("do = \"compare\"\ngolden = \"a.png\"\nonly = \"live\"").contains("stand only"));
+        assert!(bad("do = \"shot\"\ngolden = \"a.png\"").contains("only for compare"));
+        assert!(bad("do = \"wait\"\nname = \"a\"\ntolerance = 0.1").contains("only for compare"));
+    }
+
+    #[test]
+    fn golden_files_are_found_from_the_tree_root() {
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let scen = here.join("../../tools/robot-scenarios/release-0.1.3-mate.toml");
+        let g = golden_file(&scen, "tools/robot-scenarios/golden/x.png");
+        assert!(g.ends_with("tools/robot-scenarios/golden/x.png"));
+        assert!(g.starts_with(here.join("../..")));
+        // Outside a tree: from the scenario's own folder.
+        let g = golden_file(std::path::Path::new("/nowhere/s.toml"), "g/x.png");
+        assert_eq!(g, std::path::Path::new("/nowhere/g/x.png"));
     }
 
     #[test]

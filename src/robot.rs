@@ -37,8 +37,10 @@
 //! rexon-a11y-robot [--out DIR] [--window PATH] [--sections a,b] [--query WORD]
 //!     [--settle SECONDS] [--tabs N] [--language LANG]
 //! rexon-a11y-robot --scenario FILE [--out DIR] [--window PATH] [--language LANG]
-//!     [--live --i-understand-this-changes-the-desktop]
+//!     [--update-golden] [--live --i-understand-this-changes-the-desktop]
 //! ```
+//! `--update-golden` (or `REXON_UPDATE_GOLDEN=1`): `compare` steps write
+//! what they see as the golden picture instead of comparing with it.
 //! Exit codes: 0 — the run finished (audit) / every step passed (scenario);
 //! 1 — the stand could not be set up or the window never appeared on the
 //! accessibility bus; 2 — bad arguments; 3 — a scenario step failed; 4 — the
@@ -61,6 +63,7 @@ use rexon_core::a11y_scenario::{
     self as sc, action_allowed, Action, Intent, NodeView, Only, Policy, Scenario, Step, Target,
     WindowSel,
 };
+use rexon_core::visual_compare;
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
@@ -427,7 +430,10 @@ impl Atspi {
 
     /// Screen rectangle of an element (x, y, width, height).
     fn extents(&self, node: &Node) -> Option<(i32, i32, i32, i32)> {
-        let obj = node.obj.as_ref()?;
+        self.extents_of(node.obj.as_ref()?)
+    }
+
+    fn extents_of(&self, obj: &ObjRef) -> Option<(i32, i32, i32, i32)> {
         self.call::<_, (i32, i32, i32, i32)>(obj, IFACE_COMPONENT, "GetExtents", &(0u32,))
             .ok()
             .filter(|r| r.2 > 0 && r.3 > 0)
@@ -787,6 +793,13 @@ impl Stand {
         if let Some(lang) = language {
             set_language(&mut env, lang);
         }
+        // Grey antialiasing of Qt Quick text: with the default, the stand drew
+        // some labels with subpixel (coloured) edges and others grey, a
+        // different mix on every run (up to 1.35 % of the window differing
+        // with nothing changed), which no `compare` tolerance can tell from a
+        // regression. A scenario's `[stand] env` may still set it.
+        env.retain(|(k, _)| k != "QSG_DISTANCEFIELD_ANTIALIASING");
+        env.push(("QSG_DISTANCEFIELD_ANTIALIASING".into(), "gray".into()));
         for (k, v) in &config.env {
             env.retain(|(ek, _)| ek != k);
             env.push((k.clone(), v.clone()));
@@ -2100,6 +2113,9 @@ struct Args {
     /// The stand keeps the window at its own size (like a person who never
     /// maximized it): checks scrolling to what is below the fold.
     keep_size: bool,
+    /// `compare` steps write the actual picture as the golden one
+    /// (`--update-golden` or `REXON_UPDATE_GOLDEN=1`).
+    update_golden: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -2121,6 +2137,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         all: None,
         live: false,
         keep_size: false,
+        update_golden: visual_compare::update_from_env(
+            std::env::var("REXON_UPDATE_GOLDEN").ok().as_deref(),
+        ),
     };
     let mut confirmed = false;
     let mut it = args.iter();
@@ -2170,6 +2189,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             "--live" => a.live = true,
             "--keep-size" => a.keep_size = true,
+            "--update-golden" => a.update_golden = true,
             sc::LIVE_CONFIRM_FLAG => confirmed = true,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown option {other}")),
@@ -2589,6 +2609,11 @@ struct Run<'a> {
     desktop_below: Vec<String>,
     /// When the stand's windows were last looked over for that.
     desktop_checked: Option<Instant>,
+    /// The scenario file (golden paths are found from its tree).
+    scenario: PathBuf,
+    update_golden: bool,
+    /// The number of the step being run (file names of a compare).
+    step_no: usize,
 }
 
 /// Unwraps the element a wait found (a wait for presence returns `Some`).
@@ -3440,6 +3465,149 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// The stand's whole screen, read back as RGBA (through a file in the
+    /// output folder, removed after).
+    fn capture_screen(&self, tmp: &Path) -> Result<visual_compare::Rgba, String> {
+        let d = self
+            .display
+            .as_ref()
+            .ok_or("compare runs on the stand only")?;
+        let import = which("import").ok_or("no `import` (ImageMagick): nothing to compare")?;
+        let st = Command::new(&import)
+            .args(["-display", d, "-window", "root"])
+            .arg(tmp)
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !st.success() {
+            return Err(format!("`import` failed ({st})"));
+        }
+        let img = visual_compare::load(tmp);
+        let _ = std::fs::remove_file(tmp);
+        img
+    }
+
+    /// The picture a compare step checks: the element's rectangle (or the
+    /// main window's) cut from the stand's screen, taken when two looks in a
+    /// row agree (a card still drawing its preview, a fading highlight).
+    fn steady_picture(
+        &mut self,
+        s: &Step,
+        region: Option<&Target>,
+        tmp: &Path,
+    ) -> Result<(visual_compare::Rgba, String), Outcome> {
+        let node = match region {
+            Some(t) => match self.wait_for(t, false, s.timeout) {
+                Ok(Some((n, _))) => Some(n),
+                Ok(None) => {
+                    return Err(Outcome::Fail(
+                        "internal: the element was not returned".into(),
+                    ))
+                }
+                Err(o) => return Err(o),
+            },
+            None => None,
+        };
+        let deadline = Instant::now() + s.timeout.min(Duration::from_secs(10));
+        let mut last: Option<visual_compare::Rgba> = None;
+        let mut looks = 0;
+        loop {
+            let rect = match &node {
+                Some(n) => self.s.at.extents(n),
+                None => self.s.at.extents_of(&self.s.main),
+            }
+            .ok_or_else(|| Outcome::Fail("the toolkit gave no rectangle to compare".into()))?;
+            self.keep_desktop_below();
+            let screen = self.capture_screen(tmp).map_err(Outcome::Fail)?;
+            let r = visual_compare::Rect {
+                x: rect.0 as i64,
+                y: rect.1 as i64,
+                w: rect.2 as i64,
+                h: rect.3 as i64,
+            };
+            let pic = visual_compare::crop(&screen, r).map_err(Outcome::Fail)?;
+            looks += 1;
+            let what = format!(
+                "{} {}x{} at {},{}",
+                node.as_ref()
+                    .map(Node::short)
+                    .unwrap_or_else(|| "the window".into()),
+                pic.width,
+                pic.height,
+                rect.0,
+                rect.1
+            );
+            if last.as_ref() == Some(&pic) {
+                return Ok((pic, format!("{what}, steady after {looks} looks")));
+            }
+            if Instant::now() >= deadline {
+                return Ok((pic, format!("{what}, NOT steady in {looks} looks")));
+            }
+            last = Some(pic);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    fn compare(
+        &mut self,
+        s: &Step,
+        region: Option<&Target>,
+        golden: &str,
+        params: &visual_compare::Params,
+    ) -> Outcome {
+        let slug = sc::file_slug(self.step_no, &s.label);
+        let tmp = self.out.join(format!("{slug}-screen.png"));
+        let (pic, what) = match self.steady_picture(s, region, &tmp) {
+            Ok(p) => p,
+            Err(o) => return o,
+        };
+        let path = sc::golden_file(&self.scenario, golden);
+        let keep = |name: &str, img: &visual_compare::Rgba| -> String {
+            let f = format!("{slug}-{name}.png");
+            match visual_compare::save(img, &self.out.join(&f)) {
+                Ok(()) => f,
+                Err(e) => format!("({name} not written: {e})"),
+            }
+        };
+        match visual_compare::golden_plan(path.exists(), self.update_golden) {
+            visual_compare::GoldenPlan::Write { existed } => {
+                match visual_compare::save(&pic, &path) {
+                    Ok(()) => Outcome::Pass(format!(
+                        "{what}; golden {}: {}",
+                        if existed { "updated" } else { "created" },
+                        path.display()
+                    )),
+                    Err(e) => Outcome::Fail(format!("{what}; the golden is not written: {e}")),
+                }
+            }
+            visual_compare::GoldenPlan::Missing => {
+                let f = keep("actual", &pic);
+                Outcome::Fail(format!(
+                    "{what}; no golden {} — look at {f}, and if it is right, run again with --update-golden (or REXON_UPDATE_GOLDEN=1)",
+                    path.display()
+                ))
+            }
+            visual_compare::GoldenPlan::Compare => {
+                let gold = match visual_compare::load(&path) {
+                    Ok(g) => g,
+                    Err(e) => return Outcome::Fail(format!("{what}; golden: {e}")),
+                };
+                let v = visual_compare::compare(&pic, &gold, params);
+                let sum = v.summary(params);
+                if v.passed {
+                    Outcome::Pass(format!("{what}; {sum}"))
+                } else {
+                    let a = keep("actual", &pic);
+                    let d = keep("diff", &v.diff);
+                    Outcome::Fail(format!(
+                        "{what}; {sum}; golden {}; see {a} and {d}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+    }
+
     fn step(&mut self, s: &Step) -> Outcome {
         let settle = s.settle.unwrap_or(self.settle);
         match &s.action {
@@ -3609,6 +3777,11 @@ impl Run<'_> {
                 }
             }
             Action::Shot => Outcome::Pass(String::new()),
+            Action::Compare {
+                region,
+                golden,
+                params,
+            } => self.compare(s, region.as_ref(), golden, params),
             Action::Sleep(d) => {
                 std::thread::sleep(*d);
                 Outcome::Pass(String::new())
@@ -3757,6 +3930,9 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         shots: Vec::new(),
         desktop_below: Vec::new(),
         desktop_checked: None,
+        scenario: path.to_path_buf(),
+        update_golden: a.update_golden,
+        step_no: 0,
     };
     let mut results: Vec<(usize, String, Outcome, bool)> = Vec::new();
     let mut stop: Option<(bool, String)> = None;
@@ -3771,6 +3947,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             Some(why) => Outcome::Skipped(why.to_string()),
             None => {
                 journal.line(&format!("step {n}: {}", s.label));
+                run.step_no = n;
                 run.keep_desktop_below();
                 run.step(s)
             }
@@ -4053,7 +4230,7 @@ fn main() {
                 eprintln!("robot: {e}");
             }
             eprintln!(
-                "usage: rexon-a11y-robot [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       rexon-a11y-robot --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--live {}]\n       rexon-a11y-robot --all[=DIR] [--out DIR] [--window PATH] [--language LANG]",
+                "usage: rexon-a11y-robot [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       rexon-a11y-robot --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--live {}]\n       rexon-a11y-robot --all[=DIR] [--out DIR] [--window PATH] [--language LANG] [--update-golden]",
                 sc::LIVE_CONFIRM_FLAG
             );
             std::process::exit(2);
