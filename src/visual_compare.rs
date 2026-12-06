@@ -229,6 +229,38 @@ pub fn crop(img: &Rgba, r: Rect) -> Result<Rgba, String> {
     })
 }
 
+/// The share of the pixels of `img` whose R, G and B are each within
+/// `threshold` of `rgb` (alpha is not looked at; an empty picture: 0) — "is
+/// this area of the screen that colour", with room for scaling and video
+/// compression noise.
+pub fn color_share(img: &Rgba, rgb: [u8; 3], threshold: u8) -> f64 {
+    let total = img.data.len() / 4;
+    if total == 0 {
+        return 0.0;
+    }
+    let near = img
+        .data
+        .chunks_exact(4)
+        .filter(|p| (0..3).all(|c| p[c].abs_diff(rgb[c]) <= threshold))
+        .count();
+    near as f64 / total as f64
+}
+
+/// The most common colour of `img` (channels rounded to 16 levels), for a
+/// report that says what the area showed instead.
+pub fn dominant_color(img: &Rgba) -> Option<[u8; 3]> {
+    let mut counts = std::collections::HashMap::<[u8; 3], usize>::new();
+    for p in img.data.chunks_exact(4) {
+        *counts
+            .entry([p[0] & 0xf0, p[1] & 0xf0, p[2] & 0xf0])
+            .or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by_key(|&(c, n)| (n, c))
+        .map(|(c, _)| c.map(|v| v | 0x08))
+}
+
 /// Reads a picture file (PNG; whatever `image` can open) as RGBA.
 pub fn load(path: &Path) -> Result<Rgba, String> {
     let img = image::open(path)
@@ -493,5 +525,39 @@ mod tests {
         assert!(
             !update_from_env(None) && !update_from_env(Some("0")) && !update_from_env(Some(""))
         );
+    }
+
+    #[test]
+    fn colour_share_counts_pixels_near_the_colour() {
+        let img = Rgba {
+            width: 4,
+            height: 1,
+            data: vec![
+                208, 32, 144, 255, // the colour
+                200, 40, 150, 255, // within 10
+                0, 0, 0, 255, // black
+                208, 32, 200, 255, // blue too far
+            ],
+        };
+        assert_eq!(color_share(&img, [208, 32, 144], 10), 0.5);
+        assert_eq!(color_share(&img, [208, 32, 144], 0), 0.25);
+        assert_eq!(
+            color_share(
+                &Rgba {
+                    width: 0,
+                    height: 0,
+                    data: vec![]
+                },
+                [0, 0, 0],
+                10
+            ),
+            0.0
+        );
+        let three = Rgba {
+            width: 3,
+            height: 1,
+            data: vec![0, 0, 0, 255, 32, 192, 64, 255, 34, 194, 66, 255],
+        };
+        assert_eq!(dominant_color(&three), Some([0x28, 0xc8, 0x48]));
     }
 }
