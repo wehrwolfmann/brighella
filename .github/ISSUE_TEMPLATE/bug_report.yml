@@ -1,0 +1,40 @@
+name: Bug report
+description: Brighella doesn't drive or check an application as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Security problems: please don't file them here - see SECURITY.md.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: scenario
+    attributes:
+      label: Scenario
+      description: The scenario file (or the steps that fail) and the command line.
+      render: toml
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, desktop and toolkit of the application
+      placeholder: Arch Linux, MATE (X11), Qt 6.12
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Brighella version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Report
+      description: The robot's report and log. Please remove anything you don't want to share.
+      render: text

@@ -1,0 +1,9 @@
+Brighella
+Copyright 2026 Wehrwolfmann
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not
+use this software except in compliance with the License. You may obtain a copy
+of the License in the LICENSE file or at http://www.apache.org/licenses/LICENSE-2.0
+
+Brighella was split out of Rexon (https://github.com/wehrwolfmann/rexon), where
+it started as the accessibility robot rexon-a11y-robot.

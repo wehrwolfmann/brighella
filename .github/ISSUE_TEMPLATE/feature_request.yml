@@ -1,0 +1,16 @@
+name: Feature request
+description: A new step, check or stand ability
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you want to check?
+      description: The application, what a person does in it, and what the robot can't do yet.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How it could look in a scenario
+      render: toml
