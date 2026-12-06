@@ -118,6 +118,153 @@ const KEYSYM_SPACE: i32 = 0x20;
 /// a key that was sent but got no reply does not fail a `type` step.
 const KEY_REFUSED: &str = "refused: ";
 
+/// The AT-SPI role names by number (`AtspiRole`, as at-spi2-core's
+/// `atspi_role_get_name` spells them).
+const ROLE_NAMES: [&str; 130] = [
+    "invalid",
+    "accelerator label",
+    "alert",
+    "animation",
+    "arrow",
+    "calendar",
+    "canvas",
+    "check box",
+    "check menu item",
+    "color chooser",
+    "column header",
+    "combo box",
+    "date
+    editor",
+    "desktop icon",
+    "desktop frame",
+    "dial",
+    "dialog",
+    "directory pane",
+    "drawing area",
+    "file chooser",
+    "filler",
+    "focus traversable",
+    "font chooser",
+    "frame",
+    "glass pane",
+    "html container",
+    "icon",
+    "image",
+    "internal frame",
+    "label",
+    "layered pane",
+    "list",
+    "list item",
+    "menu",
+    "menu bar",
+    "menu item",
+    "option pane",
+    "page tab",
+    "page tab list",
+    "panel",
+    "password text",
+    "popup menu",
+    "progress bar",
+    "push button",
+    "radio button",
+    "radio menu item",
+    "root pane",
+    "row header",
+    "scroll
+    bar",
+    "scroll pane",
+    "separator",
+    "slider",
+    "spin button",
+    "split pane",
+    "status
+    bar",
+    "table",
+    "table cell",
+    "table column header",
+    "table row header",
+    "tearoff
+    menu item",
+    "terminal",
+    "text",
+    "toggle button",
+    "tool bar",
+    "tool tip",
+    "tree",
+    "tree table",
+    "unknown",
+    "viewport",
+    "window",
+    "extended",
+    "header",
+    "footer",
+    "paragraph",
+    "ruler",
+    "application",
+    "autocomplete",
+    "editbar",
+    "embedded",
+    "entry",
+    "chart",
+    "caption",
+    "document frame",
+    "heading",
+    "page",
+    "section",
+    "redundant
+    object",
+    "form",
+    "link",
+    "input method window",
+    "table row",
+    "tree item",
+    "document
+    spreadsheet",
+    "document presentation",
+    "document text",
+    "document web",
+    "document
+    email",
+    "comment",
+    "list box",
+    "grouping",
+    "image map",
+    "notification",
+    "info bar",
+    "level bar",
+    "title bar",
+    "block quote",
+    "audio",
+    "video",
+    "definition",
+    "article",
+    "landmark",
+    "log",
+    "marquee",
+    "math",
+    "rating",
+    "timer",
+    "static",
+    "math fraction",
+    "math root",
+    "subscript",
+    "superscript",
+    "description list",
+    "description term",
+    "description value",
+    "footnote",
+    "content deletion",
+    "content insertion",
+    "mark",
+    "suggestion",
+    "push button menu",
+];
+
+/// The name of AT-SPI role `n` (`GetRole`), as `GetRoleName` would give it.
+fn role_name(n: u32) -> Option<&'static str> {
+    ROLE_NAMES.get(n as usize).copied()
+}
+
 /// Limits of one tree walk: a runaway model must not hang the run.
 const MAX_NODES: usize = 20000;
 const MAX_DEPTH: usize = 80;
@@ -409,8 +556,18 @@ impl Atspi {
     }
 
     fn read(&self, obj: &ObjRef, depth: usize, path: &[String]) -> Node {
+        // `GetRoleName`; a toolkit without it (AccessKit: egui, winit)
+        // answers `GetRole` with the role's number.
         let role = self
             .call::<_, String>(obj, IFACE_ACCESSIBLE, "GetRoleName", &())
+            .ok()
+            .filter(|r| !r.is_empty())
+            .or_else(|| {
+                self.call::<_, u32>(obj, IFACE_ACCESSIBLE, "GetRole", &())
+                    .ok()
+                    .and_then(role_name)
+                    .map(str::to_string)
+            })
             .unwrap_or_default();
         let states = self.states(obj);
         let ifaces = self
@@ -759,6 +916,9 @@ struct Stand {
     xvfb: Child,
     dbus: Child,
     a11y: Option<Child>,
+    /// `org.a11y.Bus` and `org.a11y.Status` served on the stand's session
+    /// bus ([`serve_a11y_bus`]); dropped with the stand.
+    a11y_service: Option<Connection>,
     /// A window manager on the stand (`BRIGHELLA_A11Y_STAND_WM`), as on a desktop.
     wm: Option<Child>,
     window: Option<Child>,
@@ -1021,6 +1181,7 @@ impl Stand {
             xvfb,
             dbus,
             a11y: None,
+            a11y_service: None,
             wm: None,
             window: None,
             desktop: Vec::new(),
@@ -1082,6 +1243,16 @@ impl Stand {
         }
         // Exported to the window: Qt connects to it directly.
         self.env.push(("AT_SPI_BUS_ADDRESS".into(), addr.clone()));
+        // Toolkits that do not read AT_SPI_BUS_ADDRESS ask the session bus:
+        // AccessKit (egui, winit) looks up `org.a11y.Bus` there and stays
+        // silent until its `org.a11y.Status.IsEnabled` says an assistive
+        // technology is listening. The stand answers both itself.
+        match serve_a11y_bus(&self.env, &addr) {
+            Ok(c) => self.a11y_service = Some(c),
+            Err(e) => self.notes.push(format!(
+                "org.a11y.Bus not served on the stand's session bus ({e}): only toolkits that read AT_SPI_BUS_ADDRESS (Qt, GTK) appear"
+            )),
+        }
         Atspi::connect(&addr)
     }
 
@@ -1345,6 +1516,60 @@ impl Stand {
         self.notes.push(format!("wallpaper {wallpaper}: {shown}"));
         Ok(owner)
     }
+}
+
+/// The accessibility bus launcher's interface, as the stand serves it: the
+/// address of the stand's own accessibility bus.
+struct A11yBus {
+    address: String,
+}
+
+#[zbus::interface(name = "org.a11y.Bus")]
+impl A11yBus {
+    fn get_address(&self) -> String {
+        self.address.clone()
+    }
+}
+
+/// `org.a11y.Status`: an assistive technology is listening (the robot), so
+/// a toolkit that waits for it publishes its tree.
+struct A11yStatus;
+
+#[zbus::interface(name = "org.a11y.Status")]
+impl A11yStatus {
+    #[zbus(property)]
+    fn is_enabled(&self) -> bool {
+        true
+    }
+    #[zbus(property)]
+    fn screen_reader_enabled(&self) -> bool {
+        true
+    }
+}
+
+/// Serves `org.a11y.Bus` (`/org/a11y/bus`: `GetAddress` → `a11y_addr`, and
+/// `org.a11y.Status` with `IsEnabled`) on the stand's session bus, the one
+/// in `env`'s `DBUS_SESSION_BUS_ADDRESS`. The connection serves while kept.
+fn serve_a11y_bus(env: &[(String, String)], a11y_addr: &str) -> Result<Connection, String> {
+    let session = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "DBUS_SESSION_BUS_ADDRESS")
+        .map(|(_, v)| v.as_str())
+        .ok_or("no session bus")?;
+    zbus::blocking::connection::Builder::address(session)
+        .and_then(|b| {
+            b.name("org.a11y.Bus")?
+                .serve_at(
+                    "/org/a11y/bus",
+                    A11yBus {
+                        address: a11y_addr.to_string(),
+                    },
+                )?
+                .serve_at("/org/a11y/bus", A11yStatus)?
+                .build()
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// Polls `ok` every 250 ms until it holds or `timeout` passes.
@@ -6208,6 +6433,15 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn role_numbers_have_the_role_names() {
+        assert_eq!(role_name(43), Some("push button"));
+        assert_eq!(role_name(37), Some("page tab"));
+        assert_eq!(role_name(79), Some("entry"));
+        assert_eq!(role_name(129), Some("push button menu"));
+        assert_eq!(role_name(130), None);
+    }
 
     #[test]
     fn xwininfo_children_are_read() {
