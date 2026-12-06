@@ -1,5 +1,5 @@
-//! The desktop stand of the accessibility robot (`[stand] desktop = "mate"`,
-//! `src/bin/rexon-a11y-robot.rs`): instead of the Rexon window, a desktop on
+//! The desktop stand of the robot (`[stand] desktop = "mate"`, run by
+//! `robot.rs`): instead of the application window, a desktop on
 //! the stand's own X server — a compositing window manager, the file
 //! manager's desktop window with the icons, and the waywallen daemon showing
 //! a wallpaper through the display client the scenario picks. The robot
@@ -8,14 +8,12 @@
 //! person checks by hand when wallpaper clicks pass through the icons.
 //!
 //! Everything that decides lives here, without X or sockets, so it is tested
-//! by `cargo test-core`: which programs a desktop needs, the settings it gets,
+//! by `cargo test`: which programs a desktop needs, the settings it gets,
 //! the display manifest that makes the daemon start the chosen client, how an
 //! empty spot of the desktop is found from the icon window's alpha, and the
-//! small WebSocket client codec the robot uses to tell the daemon what to show.
-
-use prost::Message;
-
-use crate::proto::control as pb;
+//! small WebSocket client codec the robot uses to tell the daemon what to show
+//! (the daemon's own messages inside the frames come from the application,
+//! [`crate::app::App::daemon_request`]).
 
 /// The desktops the stand can raise.
 pub const DESKTOP_KINDS: &[&str] = &["mate"];
@@ -136,26 +134,27 @@ pub fn packaged_path(path: &str, home: &str) -> String {
 
 /// What displays wallpapers on an X11 desktop of a machine with only
 /// packages: the waywallen-display package's `waywallen-x11`, else — with the
-/// Rexon window on the stand — Rexon's own output (`rexon_host`, its
-/// wallpaper host in `--mode waywallen`, which Rexon registers with the
-/// daemon on «Apply»). `Ok` — a note for the journal; `Err` — why Wallpaper
+/// application window on the stand — the application's own output
+/// (`app_host`, its wallpaper host in `--mode waywallen`, which the
+/// application `app` registers with the daemon on «Apply»). `Ok` — a note for the journal; `Err` — why Wallpaper
 /// Engine wallpapers cannot reach the desktop (the run FAILS with it).
 pub fn packaged_client(
+    app: &str,
     x11_client: Option<&str>,
-    rexon_host: Option<&str>,
+    app_host: Option<&str>,
     window: bool,
 ) -> Result<String, String> {
     const NO_X11: &str = "no X11 display client: waywallen-x11 is not installed (the waywallen-display package is built without its x11 feature)";
-    match (x11_client, rexon_host, window) {
+    match (x11_client, app_host, window) {
         (Some(c), _, _) => Ok(format!("packaged: the daemon's X11 display client is {c}")),
         (None, Some(h), true) => Ok(format!(
-            "packaged: {NO_X11}; the only X11 output is Rexon's own ({h} --mode waywallen, registered by Rexon on «Apply»)"
+            "packaged: {NO_X11}; the only X11 output is {app}'s own ({h} --mode waywallen, registered by {app} on «Apply»)"
         )),
         (None, None, true) => Err(format!(
-            "{NO_X11}, and Rexon's wallpaper host is not installed either — Wallpaper Engine wallpapers cannot reach the desktop"
+            "{NO_X11}, and {app}'s wallpaper host is not installed either — Wallpaper Engine wallpapers cannot reach the desktop"
         )),
         (None, _, false) => Err(format!(
-            "{NO_X11} — Wallpaper Engine wallpapers cannot reach the desktop (without Rexon nothing else gives the daemon an output)"
+            "{NO_X11} — Wallpaper Engine wallpapers cannot reach the desktop (without {app} nothing else gives the daemon an output)"
         )),
     }
 }
@@ -355,79 +354,6 @@ pub fn parse_frame(buf: &[u8], limit: usize) -> Result<Option<(Frame, usize)>, S
     )))
 }
 
-fn encode(request_id: u64, payload: pb::request::Payload) -> Vec<u8> {
-    pb::Request {
-        request_id,
-        payload: Some(payload),
-    }
-    .encode_to_vec()
-}
-
-/// The daemon looks for the libraries of its source plugins (the Steam
-/// folder of the stand HOME for Wallpaper Engine).
-pub fn library_auto_detect(request_id: u64) -> Vec<u8> {
-    encode(
-        request_id,
-        pb::request::Payload::LibraryAutoDetect(pb::LibraryAutoDetectRequest {}),
-    )
-}
-
-/// The daemon rescans its libraries (asynchronously: the answer only acks).
-pub fn wallpaper_scan(request_id: u64) -> Vec<u8> {
-    encode(
-        request_id,
-        pb::request::Payload::WallpaperScan(pb::WallpaperScanRequest {}),
-    )
-}
-
-/// The wallpaper with this source id (a Workshop number) on every display.
-pub fn wallpaper_apply(request_id: u64, external_id: &str) -> Vec<u8> {
-    encode(
-        request_id,
-        pb::request::Payload::WallpaperApply(pb::WallpaperApplyRequest {
-            wallpaper: Some(pb::wallpaper_apply_request::Wallpaper::ExternalId(
-                external_id.to_string(),
-            )),
-            ..Default::default()
-        }),
-    )
-}
-
-/// What a server frame says about request `request_id`: `None` — another
-/// frame (an event, another response); `Some(Ok(..))` — success (for an
-/// apply: on how many displays); `Some(Err(..))` — the daemon's message.
-pub fn response_of(frame: &[u8], request_id: u64) -> Option<Result<String, String>> {
-    let f = pb::ServerFrame::decode(frame).ok()?;
-    let pb::server_frame::Kind::Response(r) = f.kind? else {
-        return None;
-    };
-    if r.request_id != request_id {
-        return None;
-    }
-    if r.status != pb::Status::Ok as i32 {
-        return Some(Err(if r.message.is_empty() {
-            format!("status {}", r.status)
-        } else {
-            r.message
-        }));
-    }
-    Some(Ok(match r.payload {
-        Some(pb::response::Payload::WallpaperApply(a)) => {
-            if a.display_ids.is_empty() && !a.deferred {
-                return Some(Err("applied to no display yet".into()));
-            }
-            format!(
-                "\"{}\" ({}) on {} display(s){}",
-                a.name,
-                a.wp_type,
-                a.display_ids.len(),
-                if a.deferred { ", deferred" } else { "" }
-            )
-        }
-        _ => "ok".into(),
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,9 +473,10 @@ mod tests {
 
     #[test]
     fn packaged_mode_names_the_missing_x11_client() {
-        let ok = packaged_client(Some(PACKAGED_X11_CLIENT), None, false).unwrap();
+        let ok = packaged_client("Rexon", Some(PACKAGED_X11_CLIENT), None, false).unwrap();
         assert!(ok.contains("/usr/bin/waywallen-x11"), "{ok}");
-        let host = packaged_client(None, Some("/usr/bin/rexon-wallpaper-host"), true).unwrap();
+        let host =
+            packaged_client("Rexon", None, Some("/usr/bin/rexon-wallpaper-host"), true).unwrap();
         assert!(
             host.contains("waywallen-x11 is not installed") && host.contains("Rexon's own"),
             "{host}"
@@ -559,7 +486,7 @@ mod tests {
             (Some("/usr/bin/rexon-wallpaper-host"), false),
             (None, false),
         ] {
-            let e = packaged_client(None, host, window).unwrap_err();
+            let e = packaged_client("Rexon", None, host, window).unwrap_err();
             assert!(
                 e.contains("waywallen-x11") && e.contains("cannot reach the desktop"),
                 "{e}"
@@ -585,65 +512,5 @@ mod tests {
         assert!(r.contains("Host: 127.0.0.1:4711\r\n") && r.ends_with("\r\n\r\n"));
         assert!(handshake_ok("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket").is_ok());
         assert!(handshake_ok("HTTP/1.1 400 Bad Request").is_err());
-    }
-
-    #[test]
-    fn requests_and_their_answers() {
-        let req = pb::Request::decode(wallpaper_apply(7, "3999999001").as_slice()).unwrap();
-        assert_eq!(req.request_id, 7);
-        let Some(pb::request::Payload::WallpaperApply(a)) = req.payload else {
-            panic!("not an apply")
-        };
-        assert_eq!(
-            a.wallpaper,
-            Some(pb::wallpaper_apply_request::Wallpaper::ExternalId(
-                "3999999001".into()
-            ))
-        );
-        assert!(matches!(
-            pb::Request::decode(library_auto_detect(1).as_slice())
-                .unwrap()
-                .payload,
-            Some(pb::request::Payload::LibraryAutoDetect(_))
-        ));
-        assert!(matches!(
-            pb::Request::decode(wallpaper_scan(2).as_slice())
-                .unwrap()
-                .payload,
-            Some(pb::request::Payload::WallpaperScan(_))
-        ));
-
-        let frame = |id: u64, status: pb::Status, msg: &str, payload| {
-            pb::ServerFrame {
-                kind: Some(pb::server_frame::Kind::Response(pb::Response {
-                    request_id: id,
-                    status: status as i32,
-                    message: msg.into(),
-                    payload,
-                    ..Default::default()
-                })),
-            }
-            .encode_to_vec()
-        };
-        let applied = |ids: Vec<u64>| {
-            Some(pb::response::Payload::WallpaperApply(
-                pb::WallpaperApplyResponse {
-                    name: "click test".into(),
-                    wp_type: "web".into(),
-                    display_ids: ids,
-                    ..Default::default()
-                },
-            ))
-        };
-        let ok = frame(7, pb::Status::Ok, "", applied(vec![1]));
-        assert_eq!(response_of(&ok, 8), None, "another request's answer");
-        assert!(response_of(&ok, 7).unwrap().unwrap().contains("1 display"));
-        let none = frame(7, pb::Status::Ok, "", applied(vec![]));
-        assert!(response_of(&none, 7).unwrap().is_err());
-        let err = frame(7, pb::Status::NotFound, "wallpaper not found", None);
-        assert_eq!(
-            response_of(&err, 7),
-            Some(Err("wallpaper not found".to_string()))
-        );
     }
 }

@@ -1,4 +1,4 @@
-//! `rexon-a11y-robot` — drives the Rexon window from OUTSIDE, through the
+//! The robot — drives an application window from OUTSIDE, through the
 //! accessibility tree (AT-SPI2 over D-Bus), the way a person or a screen
 //! reader would.
 //!
@@ -9,8 +9,8 @@
 //!   * a SCENARIO (`--scenario FILE`, `tools/robot-scenarios/*.toml`): the
 //!     steps of a live check — open a section, press, choose in a window,
 //!     wait, assert, screenshot — with a journal and a screenshot of every
-//!     step. The format and every decision live in
-//!     `rexon_core::a11y_scenario` (tests there).
+//!     step. The format and every decision live in [`crate::scenario`]
+//!     (tests there).
 //!
 //! Where it runs:
 //!   * the STAND (default): its own `Xvfb`, its own session and accessibility
@@ -21,19 +21,19 @@
 //!     is touched;
 //!   * LIVE (`--live --i-understand-this-changes-the-desktop`, only with a
 //!     scenario): the accessibility bus of the current session; the robot
-//!     attaches to the running Rexon window (or starts `--window`) and acts
-//!     only on Rexon's own windows. A password prompt is never touched: the
+//!     attaches to the running application window (or starts `--window`) and acts
+//!     only on the application's own windows. A password prompt is never touched: the
 //!     run stops and says so.
 //!
-//! Safety: every action goes through `a11y_scenario::action_allowed` —
+//! Safety: every action goes through `scenario::action_allowed` —
 //! without a scenario section tabs, search fields and search buttons only;
 //! with one also ordinary buttons, and a "dangerous" control (install /
 //! remove / apply / ...) only when the scenario lists it in `allow`. A key
 //! that activates something (Return, Space) is checked the same way against
-//! the focused element and the default buttons (`a11y_scenario::key_allowed`).
+//! the focused element and the default buttons (`scenario::key_allowed`).
 //!
-//! A DESKTOP stand (`[stand] desktop = "mate"`, `rexon_core::desktop_stand`):
-//! no Rexon window; the stand raises Marco with compositing, Caja's desktop
+//! A DESKTOP stand (`[stand] desktop = "mate"`, [`crate::desktop_stand`]):
+//! no application window; the stand raises Marco with compositing, Caja's desktop
 //! with its icons and the waywallen daemon showing the scenario's wallpaper
 //! through the display client of `[stand] display_client` / `--display-client`
 //! (its manifest in the stand's `$XDG_DATA_HOME/waywallen/displays/`). Caja is
@@ -45,13 +45,13 @@
 //!
 //! Usage:
 //! ```text
-//! rexon-a11y-robot [--out DIR] [--window PATH] [--sections a,b] [--query WORD]
+//! <robot> [--out DIR] [--window PATH] [--sections a,b] [--query WORD]
 //!     [--settle SECONDS] [--tabs N] [--language LANG]
-//! rexon-a11y-robot --scenario FILE [--out DIR] [--window PATH] [--language LANG]
+//! <robot> --scenario FILE [--out DIR] [--window PATH] [--language LANG]
 //!     [--update-golden] [--display-client PATH]
 //!     [--live --i-understand-this-changes-the-desktop]
 //! ```
-//! `--update-golden` (or `REXON_UPDATE_GOLDEN=1`): `compare` steps write
+//! `--update-golden` (or `BRIGHELLA_UPDATE_GOLDEN=1`): `compare` steps write
 //! what they see as the golden picture instead of comparing with it.
 //! Exit codes: 0 — the run finished (audit) / every step passed (scenario);
 //! 1 — the stand could not be set up or the window never appeared on the
@@ -73,12 +73,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rexon_core::a11y_scenario::{
+use crate::app::{app, env_var, DaemonRequest};
+use crate::desktop_stand as ds;
+use crate::scenario::{
     self as sc, action_allowed, Action, ClickPoint, Intent, NodeView, Only, Policy, Scenario, Step,
     Target, WindowSel,
 };
-use rexon_core::desktop_stand as ds;
-use rexon_core::visual_compare;
+use crate::visual_compare;
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
@@ -124,20 +125,19 @@ const MAX_DEPTH: usize = 80;
 /// For checking the scroll ladder on the stand: start from the way given
 /// (0 action, 1 value, 2 wheel) instead of the bar's own action.
 /// For checking the place-based path on the stand: act as if the toolkit
-/// never reported SHOWING — `REXON_A11Y_IGNORE_SHOWING=1` for every target,
+/// never reported SHOWING — `BRIGHELLA_A11Y_IGNORE_SHOWING=1` for every target,
 /// `=in` only for an element of a card (`in = …`), as a live session was seen
 /// to do for the button of a scrolled grid card.
 fn ignore_showing(t: &Target) -> bool {
-    match std::env::var("REXON_A11Y_IGNORE_SHOWING").as_deref() {
-        Ok("1") => true,
-        Ok("in") => !t.inside.is_empty(),
+    match env_var("A11Y_IGNORE_SHOWING").as_deref() {
+        Some("1") => true,
+        Some("in") => !t.inside.is_empty(),
         _ => false,
     }
 }
 
 fn first_scroll_mode() -> u8 {
-    std::env::var("REXON_A11Y_SCROLL_FROM")
-        .ok()
+    env_var("A11Y_SCROLL_FROM")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0u8)
         .min(2)
@@ -147,8 +147,43 @@ fn first_scroll_mode() -> u8 {
 const STAND_W: u32 = 1920;
 const STAND_H: u32 = 1200;
 
-/// The window binary the robot looks for.
-const WINDOW_EXE: &str = "rexon-main-window";
+/// The window binary the robot looks for ([`crate::app::App::window_exe`]).
+fn window_exe() -> &'static str {
+    app().window_exe()
+}
+
+/// All environment variables that are valid UTF-8.
+fn env_vars_utf8() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+/// The language of the session: the first of `LANGUAGE`, `LC_ALL`,
+/// `LC_MESSAGES`, `LANG` that is not `C`/`POSIX`, else English.
+fn env_locale() -> String {
+    for name in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(name) {
+            let first = value.split(':').next().unwrap_or("").trim();
+            if !first.is_empty() && first != "C" && first != "POSIX" {
+                return first.to_string();
+            }
+        }
+    }
+    String::from("en")
+}
+
+/// The stand profile's folders as the scenario format names them.
+fn stand_dirs(profile: &Path) -> sc::StandDirs {
+    let p = |d: &str| profile.join(d).to_string_lossy().into_owned();
+    sc::StandDirs {
+        home: p("home"),
+        config: p("config"),
+        data: p("data"),
+        cache: p("cache"),
+        state: p("state"),
+    }
+}
 
 /// Roles a person interacts with. An element of such a role must have a
 /// name (a screen reader announces it) and must be focusable.
@@ -724,7 +759,7 @@ struct Stand {
     xvfb: Child,
     dbus: Child,
     a11y: Option<Child>,
-    /// A window manager on the stand (`REXON_A11Y_STAND_WM`), as on a desktop.
+    /// A window manager on the stand (`BRIGHELLA_A11Y_STAND_WM`), as on a desktop.
     wm: Option<Child>,
     window: Option<Child>,
     /// A desktop stand's desktop and wallpaper daemon (stopped before the buses).
@@ -738,7 +773,7 @@ struct Stand {
     wrap: Vec<String>,
     notes: Vec<String>,
     /// `daemon.log` of the output folder linked to the daemon output file of
-    /// a Rexon in the profile (`[stand] window`): a copy replaces the link
+    /// the application in the profile (`[stand] window`): a copy replaces the link
     /// before the profile goes.
     linked_logs: Vec<(PathBuf, PathBuf)>,
 }
@@ -779,14 +814,14 @@ impl Stand {
         }
 
         // A temporary profile. Short path in the temp dir: XDG_RUNTIME_DIR holds sockets.
-        let profile = std::env::temp_dir().join(format!("rexon-a11y-{}", std::process::id()));
+        let profile = std::env::temp_dir().join(format!("brighella-{}", std::process::id()));
         for d in ["home", "config", "data", "cache", "state", "runtime", "bin"] {
             std::fs::create_dir_all(profile.join(d)).map_err(|e| format!("profile: {e}"))?;
         }
         // XDG_RUNTIME_DIR holds sockets (108-byte limit, GTK helpers on the bus
         // fail with "Socket name too long" under a deep TMPDIR): a short path
         // in /tmp when possible, otherwise inside the profile.
-        let short_runtime = PathBuf::from(format!("/tmp/rxa11y-{}", std::process::id()));
+        let short_runtime = PathBuf::from(format!("/tmp/bra11y-{}", std::process::id()));
         let runtime = if std::fs::create_dir(&short_runtime).is_ok() {
             short_runtime
         } else {
@@ -797,28 +832,19 @@ impl Stand {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .map_err(|e| format!("profile: {e}"))?;
-        let rexon_cfg = profile.join("config").join("rexon");
-        std::fs::create_dir_all(&rexon_cfg).map_err(|e| format!("profile: {e}"))?;
-        let mut settings = serde_json::Map::new();
-        settings.insert(
-            rexon_core::onboarding::KEY_ENABLED.to_string(),
-            serde_json::Value::Bool(false),
-        );
-        let settings = serde_json::Value::Object(settings);
-        std::fs::write(rexon_cfg.join("settings.json"), settings.to_string())
-            .map_err(|e| format!("profile: {e}"))?;
         let mut notes = Vec::new();
+        // The application's own preparation first: the scenario's files may
+        // then replace any of it.
+        app().seed_profile(&stand_dirs(&profile), config, &mut notes)?;
         seed_profile(&profile, config, &mut notes)?;
 
         // Stubs: a call that would ask for a password (or build from the AUR)
         // is written down and refused.
         let blocked_log = runtime.join("blocked.log");
-        let stub = profile.join("bin").join("rexon-robot-blocked");
+        let stub = profile.join("bin").join("brighella-blocked");
         let mut replies = Vec::new();
         for (i, r) in config.privileged.iter().enumerate() {
-            let file = profile
-                .join("bin")
-                .join(format!("rexon-robot-reply-{i}.txt"));
+            let file = profile.join("bin").join(format!("brighella-reply-{i}.txt"));
             std::fs::write(&file, &r.output).map_err(|e| format!("stub: {e}"))?;
             replies.push((
                 r.contains.clone(),
@@ -845,7 +871,7 @@ impl Stand {
         for c in &config.commands {
             let real = profile
                 .join("bin")
-                .join(format!("rexon-robot-command-{}", c.name));
+                .join(format!("brighella-command-{}", c.name));
             let path = profile.join("bin").join(&c.name);
             let write = |p: &Path, text: &str| -> Result<(), String> {
                 std::fs::write(p, text).map_err(|e| format!("stand command {}: {e}", c.name))?;
@@ -871,7 +897,7 @@ impl Stand {
 
         let p = |d: &str| profile.join(d).to_string_lossy().into_owned();
         let path = format!("{}:{}", p("bin"), std::env::var("PATH").unwrap_or_default());
-        let mut env: Vec<(String, String)> = rexon_core::utils::env_vars_utf8()
+        let mut env: Vec<(String, String)> = env_vars_utf8()
             .into_iter()
             .filter(|(k, _)| inherit_var(k))
             .collect();
@@ -936,11 +962,11 @@ impl Stand {
             ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON".into(), "1".into()),
             ("QT_ACCESSIBILITY".into(), "1".into()),
             ("LIBGL_ALWAYS_SOFTWARE".into(), "1".into()),
-            (
-                rexon_core::installer::FIRST_RUN_ENV.into(),
-                rexon_core::installer::FIRST_RUN_NEVER.into(),
-            ),
         ]);
+        for (k, v) in app().stand_env() {
+            env.retain(|(ek, _)| *ek != k);
+            env.push((k, v));
+        }
         if !env.iter().any(|(k, _)| k == "XDG_SESSION_TYPE") {
             env.push(("XDG_SESSION_TYPE".into(), "x11".into()));
         }
@@ -1094,9 +1120,9 @@ impl Stand {
     }
 
     fn launch(&mut self, window: &Path, out: &Path) -> Result<u32, String> {
-        // `REXON_A11Y_STAND_WM=marco` (or another window manager) on the
+        // `BRIGHELLA_A11Y_STAND_WM=marco` (or another window manager) on the
         // stand's own display: frames, reparenting and focus as on a desktop.
-        if let Ok(wm) = std::env::var("REXON_A11Y_STAND_WM") {
+        if let Some(wm) = env_var("A11Y_STAND_WM") {
             if !wm.is_empty() && self.wm.is_none() {
                 let child = Command::new(&wm)
                     .env_clear()
@@ -1156,7 +1182,7 @@ impl Stand {
     /// mode, no manifest from the stand), the window manager, the file
     /// manager's desktop, the wallpaper daemon `daemon`; then tells the daemon
     /// to find the stand's library and show the wallpaper. With `[stand]
-    /// window` the daemon is left to Rexon (it starts it, as for a person) and
+    /// window` the daemon is left to the application (it starts it, as for a person) and
     /// its output file is linked as `daemon.log`. Every step goes into
     /// `notes`. Returns the process id of the desktop.
     fn start_desktop(
@@ -1203,7 +1229,7 @@ impl Stand {
                 ));
             }
             None => self.notes.push(
-                "display client: packaged — no manifest from the stand, the daemon picks what the packages (and Rexon) give it".into(),
+                format!("display client: packaged — no manifest from the stand, the daemon picks what the packages (and {}) give it", app().name()),
             ),
         }
 
@@ -1258,19 +1284,23 @@ impl Stand {
         ));
 
         if config.window {
-            // Rexon starts the daemon itself; its output goes next to rexon.log.
-            let rexon_log = rexon_core::utils::log_dir_xdg(
-                Some(&self.profile.join("state").to_string_lossy()),
-                &self.profile.join("home").to_string_lossy(),
-            );
-            let target = PathBuf::from(rexon_core::we_client::daemon_output_log_path(&rexon_log));
+            // The application starts the daemon itself; it names its output.
+            let target = app()
+                .window_daemon_log(&stand_dirs(&self.profile))
+                .ok_or_else(|| {
+                    format!(
+                        "[stand] window: {} does not say where its wallpaper daemon writes",
+                        app().name()
+                    )
+                })?;
             let link = out.join("daemon.log");
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&target, &link)
                 .map_err(|e| format!("daemon.log link: {e}"))?;
             self.linked_logs.push((link, target.clone()));
             self.notes.push(format!(
-                "wallpaper daemon: left to Rexon (its output: {}, linked as daemon.log)",
+                "wallpaper daemon: left to {} (its output: {}, linked as daemon.log)",
+                app().name(),
                 target.display()
             ));
             return Ok(owner);
@@ -1284,8 +1314,11 @@ impl Stand {
             "--ws-port".into(),
             port.to_string(),
         ];
-        let engine = Path::new(rexon_core::we_client::ENGINE_DIR);
-        if engine.join("plugins").is_dir() {
+        if let Some(engine) = app()
+            .wallpaper_engine()
+            .engine_dir
+            .filter(|e| e.join("plugins").is_dir())
+        {
             argv.extend(["--plugin".into(), engine.to_string_lossy().into_owned()]);
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -1351,13 +1384,22 @@ fn free_port() -> Result<u16, String> {
 /// `wallpaper` (a source id) on every display — the apply is repeated until
 /// the scan has found it and the display client has registered (60 s).
 fn show_wallpaper(port: u16, wallpaper: &str) -> Result<String, String> {
+    let request = |r: DaemonRequest, id: u64| {
+        app().daemon_request(&r, id).ok_or_else(|| {
+            format!(
+                "{} gives no wallpaper daemon protocol (App::daemon_request)",
+                app().name()
+            )
+        })
+    };
     let mut ws = DaemonControl::connect(port)?;
-    ws.call(1, &ds::library_auto_detect(1))?;
-    ws.call(2, &ds::wallpaper_scan(2))?;
+    ws.call(1, &request(DaemonRequest::LibraryAutoDetect, 1)?)?;
+    ws.call(2, &request(DaemonRequest::WallpaperScan, 2)?)?;
     let t = Instant::now();
     let mut id = 3;
     loop {
-        match ws.call(id, &ds::wallpaper_apply(id, wallpaper)) {
+        let apply = request(DaemonRequest::WallpaperApply(wallpaper.to_string()), id)?;
+        match ws.call(id, &apply) {
             Ok(m) => return Ok(m),
             Err(e) if t.elapsed() > Duration::from_secs(60) => {
                 return Err(format!(
@@ -1424,7 +1466,7 @@ impl DaemonControl {
                 match frame.opcode {
                     8 => return Err("the daemon closed the control connection".into()),
                     2 => {
-                        if let Some(r) = ds::response_of(&frame.payload, id) {
+                        if let Some(r) = app().daemon_response(&frame.payload, id) {
                             return r;
                         }
                     }
@@ -1620,9 +1662,10 @@ fn find_desktop(
 /// The waywallen daemon a desktop stand runs: the system package's, else
 /// the first in PATH.
 fn wallpaper_daemon() -> Option<PathBuf> {
-    let sys = Path::new(rexon_core::we_client::SYSTEM_DAEMON);
-    if sys.is_file() {
-        return Some(sys.to_path_buf());
+    if let Some(sys) = app().wallpaper_engine().system_daemon {
+        if sys.is_file() {
+            return Some(sys);
+        }
     }
     which("waywallen")
 }
@@ -1654,8 +1697,8 @@ fn default_display_client(daemon: &Path) -> Option<PathBuf> {
 
 /// There is no window manager on the stand, so nothing keeps a desktop
 /// window (`_NET_WM_WINDOW_TYPE_DESKTOP`: the wallpaper engine's
-/// "waywallen screen", mapped over the whole screen after the Rexon window)
-/// under the other windows: it covers Rexon, and every screenshot is black.
+/// "waywallen screen", mapped over the whole screen after the app window)
+/// under the other windows: it covers the application, and every screenshot is black.
 /// Lowers such windows on the stand's own display, as any window manager
 /// keeps them. Returns the windows lowered now that were not lowered before
 /// (id and name, for the journal).
@@ -1729,14 +1772,7 @@ fn seed_profile(
     config: &sc::StandConfig,
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
-    let p = |d: &str| profile.join(d).to_string_lossy().into_owned();
-    let dirs = sc::StandDirs {
-        home: p("home"),
-        config: p("config"),
-        data: p("data"),
-        cache: p("cache"),
-        state: p("state"),
-    };
+    let dirs = stand_dirs(profile);
     for f in &config.files {
         let target = dirs
             .resolve(&f.path)
@@ -1768,23 +1804,6 @@ fn seed_profile(
                 .unwrap_or_default(),
             if f.exec { " (executable)" } else { "" }
         ));
-    }
-    if !config.store_items.is_empty() {
-        let dir = rexon_core::appearance_cache::cache_dir_in(Some(dirs.cache.as_str()), &dirs.home);
-        let mut cache = rexon_core::appearance_cache::LiveCache::open_dir(&dir);
-        let pages = sc::store_seed_pages(&config.store_items);
-        for (key, items) in &pages {
-            cache.put_list(key, items, items.len() as i64);
-            for it in items {
-                cache.put_item(it);
-            }
-        }
-        for it in &config.store_items {
-            notes.push(format!(
-                "store item {} «{}» in the {} section's catalog cache",
-                it.id, it.name, it.section
-            ));
-        }
     }
     Ok(())
 }
@@ -1965,9 +1984,9 @@ fn bwrap_args(
     // (not root), so the window takes its old path — one `pkexec` with the
     // log file in its arguments (`privilege::run`, rule Z5).
     if !config.privileged.is_empty() {
-        let fake = profile.join("bin").join("rexon-robot-not-a-helper");
+        let fake = profile.join("bin").join("brighella-not-a-helper");
         std::fs::write(&fake, "#!/bin/sh\nexit 126\n").map_err(|e| format!("stand: {e}"))?;
-        for p in rexon_core::privilege::client::helper_candidates() {
+        for p in app().privilege_helpers() {
             if p.is_file() {
                 a.extend(["--ro-bind".into(), s(&fake), s(&p)]);
                 notes.push(format!(
@@ -2162,16 +2181,16 @@ impl LiveA11y {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// The Rexon application on the bus
+// The application on the bus
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A top-level window of Rexon or of a process it started.
+/// A top-level window of the application or of a process it started.
 #[derive(Clone, Debug)]
 struct Win {
     obj: ObjRef,
     title: String,
     main: bool,
-    /// Of a process Rexon started (the full-screen show).
+    /// Of a process the application started (the full-screen show).
     child: bool,
     active: bool,
 }
@@ -2215,19 +2234,19 @@ impl Placement {
     }
 }
 
-/// Where the robot acts: the accessibility bus and the Rexon process on it.
+/// Where the robot acts: the accessibility bus and the app process on it.
 struct Session {
     at: Atspi,
-    /// The bus name of Rexon's accessibility application.
+    /// The bus name of the application's accessibility application.
     app_bus: String,
-    rexon_pid: u32,
+    app_pid: u32,
     main: ObjRef,
 }
 
-/// Finds the Rexon window: the application that runs the window binary and
+/// Finds the app window: the application that runs the window binary and
 /// whose process is `owner` or its descendant (the stand: bubblewrap is the
 /// child of the robot); live — the process of `exe`, or any window binary.
-fn find_rexon(
+fn find_app(
     at: &Atspi,
     owner: Option<u32>,
     exe: Option<&Path>,
@@ -2241,9 +2260,9 @@ fn find_rexon(
                 continue;
             };
             let ok = match (owner, &want) {
-                (Some(o), _) => is_descendant(pid, o) && exe_name(pid) == WINDOW_EXE,
+                (Some(o), _) => is_descendant(pid, o) && exe_name(pid) == window_exe(),
                 (None, Some(w)) => exe_of(pid).as_ref() == Some(w),
-                (None, None) => exe_name(pid) == WINDOW_EXE,
+                (None, None) => exe_name(pid) == window_exe(),
             };
             if !ok {
                 continue;
@@ -2262,7 +2281,7 @@ fn find_rexon(
                 .collect();
             if let Some((w, _)) = shown
                 .iter()
-                .find(|(_, n)| n.contains("Rexon"))
+                .find(|(_, n)| n.contains(crate::app::app().name()))
                 .or(shown.first())
             {
                 return Some((app.0.clone(), pid, w.clone()));
@@ -2276,7 +2295,7 @@ fn find_rexon(
 }
 
 impl Session {
-    /// The showing top-level windows of Rexon and of the processes it started.
+    /// The showing top-level windows of the application and of the processes it started.
     fn windows(&self) -> Vec<Win> {
         let mut out = Vec::new();
         for app in self.at.apps() {
@@ -2285,7 +2304,7 @@ impl Session {
                 && self
                     .at
                     .pid_of(&app.0)
-                    .is_some_and(|p| p != self.rexon_pid && is_descendant(p, self.rexon_pid));
+                    .is_some_and(|p| p != self.app_pid && is_descendant(p, self.app_pid));
             if !own && !child {
                 continue;
             }
@@ -2309,24 +2328,24 @@ impl Session {
         out
     }
 
-    /// Is a window of Rexon — the main one, a dialog or a window of a process
-    /// Rexon started (the full-screen show) — the active one? On X11 the
+    /// Is a window of the application — the main one, a dialog or a window of a process
+    /// the application started (the full-screen show) — the active one? On X11 the
     /// window manager's answer (`_NET_ACTIVE_WINDOW` and its process) is
     /// taken first: a toolkit does not always report "active" over AT-SPI.
-    fn rexon_active(&self) -> bool {
+    fn app_active(&self) -> bool {
         if let Some(pid) = x11_active_pid() {
-            return is_descendant(pid, self.rexon_pid);
+            return is_descendant(pid, self.app_pid);
         }
         self.windows().iter().any(|w| w.active)
     }
 
-    /// The pids of Rexon and of the processes it started.
+    /// The pids of the application and of the processes it started.
     fn family(&self) -> Vec<u32> {
-        let mut pids = vec![self.rexon_pid];
+        let mut pids = vec![self.app_pid];
         if let Ok(rd) = std::fs::read_dir("/proc") {
             for e in rd.flatten() {
                 if let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() {
-                    if p != self.rexon_pid && is_descendant(p, self.rexon_pid) {
+                    if p != self.app_pid && is_descendant(p, self.app_pid) {
                         pids.push(p);
                     }
                 }
@@ -2335,12 +2354,12 @@ impl Session {
         pids
     }
 
-    /// Live, X11: make a Rexon window the active one before a click or a key
+    /// Live, X11: make an application window the active one before a click or a key
     /// — the window of a child process first (the show the last action
-    /// opened), then a dialog, then the main window. Only windows of Rexon's
+    /// opened), then a dialog, then the main window. Only windows of the application's
     /// own processes are touched.
     fn activate(&self) -> Result<String, String> {
-        let xdotool = which("xdotool").ok_or("no xdotool: the Rexon window cannot be activated")?;
+        let xdotool = which("xdotool").ok_or("no xdotool: the app window cannot be activated")?;
         let wins = self.windows();
         let want = wins
             .iter()
@@ -2366,7 +2385,7 @@ impl Session {
                     .output()
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .unwrap_or_default();
-                if fallback.is_none() && pid == self.rexon_pid {
+                if fallback.is_none() && pid == self.app_pid {
                     fallback = Some((id.clone(), name.clone()));
                 }
                 if !title.is_empty() && name == title {
@@ -2383,7 +2402,7 @@ impl Session {
                 }
             }
         }
-        let (id, name) = fallback.ok_or("no X window of Rexon found")?;
+        let (id, name) = fallback.ok_or("no X window of the app found")?;
         let st = Command::new(&xdotool)
             .args(["windowactivate", "--sync", &id])
             .status()
@@ -2396,28 +2415,27 @@ impl Session {
         }
     }
 
-    /// Live: a click or a key may go only to a Rexon window — activate one
+    /// Live: a click or a key may go only to an application window — activate one
     /// when another program is in front.
     fn ensure_active(&self) -> Result<Option<String>, String> {
-        if self.rexon_active() {
+        if self.app_active() {
             return Ok(None);
         }
         if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("x11") {
             return Err(
-                "the Rexon window is not active, and outside X11 the robot cannot activate it"
-                    .into(),
+                "the app window is not active, and outside X11 the robot cannot activate it".into(),
             );
         }
         let how = self.activate()?;
-        if self.rexon_active() {
+        if self.app_active() {
             Ok(Some(how))
         } else {
-            Err(format!("{how}, but the Rexon window is still not active"))
+            Err(format!("{how}, but the app window is still not active"))
         }
     }
 
     /// What a key would land on: the deepest focused element and the default
-    /// buttons of the active Rexon window (of every Rexon window when none
+    /// buttons of the active application window (of every app window when none
     /// says it is active), each with the title of its window (empty for the
     /// main one).
     fn key_targets(&self) -> (Vec<(Node, String)>, Vec<(Node, String)>) {
@@ -2666,13 +2684,13 @@ struct Driver<'a> {
 }
 
 impl Driver<'_> {
-    /// Live, the robot acts only on Rexon's own elements; on the stand also
-    /// on the windows of processes Rexon started (everything there is ours).
+    /// Live, the robot acts only on the application's own elements; on the stand also
+    /// on the windows of processes the application started (everything there is ours).
     fn own(&self, node: &Node) -> Result<(), String> {
         match &node.obj {
             Some(o) if o.0 == self.s.app_bus => Ok(()),
             Some(_) if !self.live => Ok(()),
-            _ => Err("not an element of the Rexon window".into()),
+            _ => Err("not an element of the app window".into()),
         }
     }
 
@@ -2737,7 +2755,7 @@ impl Driver<'_> {
             .extents(node)
             .ok_or("the element has no action and no screen position")?;
         let (cx, cy) = (x + w / 2, y + h / 2);
-        // The point must lie inside a Rexon window: a stale or hidden
+        // The point must lie inside an application window: a stale or hidden
         // element may report a place another program now shows.
         let inside = self.s.windows().iter().any(|win| {
             self.s
@@ -2752,7 +2770,7 @@ impl Driver<'_> {
         });
         if !inside {
             return Err(format!(
-                "the click point {cx},{cy} is outside every Rexon window"
+                "the click point {cx},{cy} is outside every app window"
             ));
         }
         let mut how = String::new();
@@ -2798,7 +2816,7 @@ impl Driver<'_> {
         res
     }
 
-    /// Send a key to the active Rexon window. A key that activates something
+    /// Send a key to the active application window. A key that activates something
     /// (Return, Space…) goes through the door like a press of what it lands
     /// on: the focused element and, for Return, the default buttons
     /// (`sc::key_allowed`). `expected` — the element the robot has just
@@ -2902,7 +2920,7 @@ struct Args {
     /// maximized it): checks scrolling to what is below the fold.
     keep_size: bool,
     /// `compare` steps write the actual picture as the golden one
-    /// (`--update-golden` or `REXON_UPDATE_GOLDEN=1`).
+    /// (`--update-golden` or `BRIGHELLA_UPDATE_GOLDEN=1`).
     update_golden: bool,
     /// A desktop stand's display client (`--display-client`), over the
     /// scenario's `[stand] display_client`.
@@ -2916,8 +2934,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         .unwrap_or_default();
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let mut a = Args {
-        out: PathBuf::from(home).join(".cache/rexon/a11y"),
-        window: exe_dir.join(WINDOW_EXE),
+        out: PathBuf::from(home).join(format!(".cache/{}/a11y", app().id())),
+        window: exe_dir.join(window_exe()),
         window_given: false,
         sections: Vec::new(),
         query: "girl".into(),
@@ -2928,9 +2946,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         all: None,
         live: false,
         keep_size: false,
-        update_golden: visual_compare::update_from_env(
-            std::env::var("REXON_UPDATE_GOLDEN").ok().as_deref(),
-        ),
+        update_golden: visual_compare::update_from_env(env_var("UPDATE_GOLDEN").as_deref()),
         display_client: None,
     };
     let mut confirmed = false;
@@ -3056,25 +3072,23 @@ fn run_audit(a: &Args) -> Result<String, String> {
     clean_out(&a.out)?;
     if !a.window.exists() {
         return Err(format!(
-            "window not found: {} (cargo build-app)",
+            "window not found: {} (build it first)",
             a.window.display()
         ));
     }
     let mut stand = Stand::start(&a.out, &sc::StandConfig::default(), a.language.as_deref())?;
     let at = stand.atspi(&a.out)?;
     let owner = stand.launch(&a.window, &a.out)?;
-    let (app_bus, rexon_pid, win) = find_rexon(&at, Some(owner), None, Duration::from_secs(60))
-        .ok_or(
-            "the Rexon window did not appear on the accessibility bus in 60 s (see window.log)",
-        )?;
+    let (app_bus, app_pid, win) = find_app(&at, Some(owner), None, Duration::from_secs(60))
+        .ok_or("the app window did not appear on the accessibility bus in 60 s (see window.log)")?;
     if !a.keep_size {
-        let resized = stand.maximize(rexon_pid);
+        let resized = stand.maximize(app_pid);
         stand.notes.push(resized);
     }
     let session = Session {
         at,
         app_bus,
-        rexon_pid,
+        app_pid,
         main: win.clone(),
     };
     let mut drv = Driver {
@@ -3090,10 +3104,7 @@ fn run_audit(a: &Args) -> Result<String, String> {
     let mut totals = Audit::default();
     // A window in another language is also checked for English nobody
     // translated (the `untranslated` step of the scenarios, every section).
-    let language = a
-        .language
-        .clone()
-        .unwrap_or_else(rexon_core::utils::env_locale);
+    let language = a.language.clone().unwrap_or_else(env_locale);
     let translate = sc::language_needs_translation(&language);
     let mut allow = sc::EnglishAllow::default();
     if let Some(p) = std::env::current_dir()
@@ -3111,10 +3122,15 @@ fn run_audit(a: &Args) -> Result<String, String> {
         }
     }
     let mut untranslated_total = 0usize;
-    let _ = writeln!(r, "Rexon accessibility robot (AT-SPI2, rexon-a11y-robot)");
     let _ = writeln!(
         r,
-        "window: {} (pid {rexon_pid}), search query: \"{}\"",
+        "{} accessibility robot (AT-SPI2, Brighella, {})",
+        app().name(),
+        app().tool_name()
+    );
+    let _ = writeln!(
+        r,
+        "window: {} (pid {app_pid}), search query: \"{}\"",
         a.window.display(),
         a.query
     );
@@ -3451,8 +3467,8 @@ struct Run<'a> {
     /// A desktop stand: its window manager keeps the desktop windows in
     /// order, and the robot must not lower them.
     desktop_stand: bool,
-    /// The Rexon window's pid on a desktop stand with `[stand] window`.
-    rexon_window: Option<u32>,
+    /// The application window's pid on a desktop stand with `[stand] window`.
+    app_window: Option<u32>,
     /// Its X windows a `minimize` step hid (for `restore`).
     minimized: Vec<String>,
     /// What `remember` steps kept: the area, its picture, and where each log
@@ -3499,7 +3515,7 @@ macro_rules! found_or {
 }
 
 impl Run<'_> {
-    /// The stand only: keeps desktop windows under the Rexon windows (no
+    /// The stand only: keeps desktop windows under the app windows (no
     /// window manager does it there); a window lowered for the first time
     /// goes into the actions list.
     fn keep_desktop_below(&mut self) {
@@ -3525,7 +3541,7 @@ impl Run<'_> {
 
     /// A password prompt anywhere: a stub call on the stand, a window of a
     /// polkit agent (or titled like one) in the session, a password field in
-    /// a Rexon window.
+    /// an application window.
     fn password_prompt(&mut self) -> Option<String> {
         if let Some(p) = &self.blocked_log {
             let text = std::fs::read_to_string(p).unwrap_or_default();
@@ -3585,7 +3601,7 @@ impl Run<'_> {
                     .any(|n| n.role == "password text" && n.on_screen())
             {
                 return Some(format!(
-                    "a password field in the Rexon window \"{}\"",
+                    "a password field in the app window \"{}\"",
                     w.title
                 ));
             }
@@ -3597,7 +3613,7 @@ impl Run<'_> {
     /// sure it moved: its own action first; when the bar's value did not
     /// change — the value set over AT-SPI; when that did not move it either
     /// — the mouse wheel over the scrolled area (left of the bar, inside a
-    /// Rexon window; live: the window activated first). `mode` remembers the
+    /// application window; live: the window activated first). `mode` remembers the
     /// way that worked (0 action, 1 value, 2 wheel). Returns the journal line.
     fn scroll_step(&mut self, bar: &Node, dir: &str, mode: &mut u8) -> String {
         let Some(obj) = bar.obj.clone() else {
@@ -3682,7 +3698,7 @@ impl Run<'_> {
                                 if up { "up" } else { "down" }
                             ));
                         }
-                        _ => tried.push("wheel: no point inside an active Rexon window".into()),
+                        _ => tried.push("wheel: no point inside an active app window".into()),
                     }
                 }
             }
@@ -3728,13 +3744,13 @@ impl Run<'_> {
     /// the element read before goes stale ("Could not find accessible").
     /// Every step is written into the actions list with the bar's value.
     /// The mouse wheel over the scrolled area of `bar` (left of the bar,
-    /// inside a Rexon window; live — the window activated first).
+    /// inside an application window; live — the window activated first).
     fn wheel(&self, bar: &Node, up: bool, notches: u32) -> Result<String, String> {
         let (bx, by, _, bh) = self.s.at.extents(bar).ok_or("the bar has no place")?;
         self.wheel_at((bx - 60, by + bh / 2), up, notches)
     }
 
-    /// The mouse wheel at a point of a Rexon window (live — the window
+    /// The mouse wheel at a point of an application window (live — the window
     /// activated first).
     fn wheel_at(&self, (px, py): (i32, i32), up: bool, notches: u32) -> Result<String, String> {
         let inside = self.s.windows().iter().any(|w| {
@@ -3750,7 +3766,7 @@ impl Run<'_> {
         });
         if !inside {
             return Err(format!(
-                "the wheel point {px},{py} is outside every Rexon window"
+                "the wheel point {px},{py} is outside every app window"
             ));
         }
         if self.live {
@@ -3849,7 +3865,7 @@ impl Run<'_> {
         let mut cur = place.clone();
         let mut per_unit: Option<f64> = None; // pixels the target moves per unit of value
         let mut last_dir_up: bool;
-        let mut wheel_ok = std::env::var("REXON_A11Y_SCROLL_FROM").as_deref() != Ok("1");
+        let mut wheel_ok = env_var("A11Y_SCROLL_FROM").as_deref() != Some("1");
         let mut value_ok = true;
         // Steps after which the target stood where it was: the bar may scroll
         // another area (Qt Quick flattens the tree, so the bar of the page
@@ -4291,19 +4307,19 @@ impl Run<'_> {
             }
             return Ok(());
         }
-        // Live: only the windows of Rexon and of its children, never the screen.
+        // Live: only the windows of the application and of its children, never the screen.
         if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("x11") {
             return Err(
                 "no screenshots outside X11 (the robot does not capture a Wayland screen)".into(),
             );
         }
         let xdotool = which("xdotool")
-            .ok_or("no `xdotool`: the Rexon windows cannot be found for a screenshot")?;
-        let mut pids = vec![self.s.rexon_pid];
+            .ok_or("no `xdotool`: the app windows cannot be found for a screenshot")?;
+        let mut pids = vec![self.s.app_pid];
         if let Ok(rd) = std::fs::read_dir("/proc") {
             for e in rd.flatten() {
                 if let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() {
-                    if p != self.s.rexon_pid && is_descendant(p, self.s.rexon_pid) {
+                    if p != self.s.app_pid && is_descendant(p, self.s.app_pid) {
                         pids.push(p);
                     }
                 }
@@ -4457,7 +4473,7 @@ impl Run<'_> {
             visual_compare::GoldenPlan::Missing => {
                 let f = keep("actual", &pic);
                 Outcome::Fail(format!(
-                    "{what}; no golden {} — look at {f}, and if it is right, run again with --update-golden (or REXON_UPDATE_GOLDEN=1)",
+                    "{what}; no golden {} — look at {f}, and if it is right, run again with --update-golden (or BRIGHELLA_UPDATE_GOLDEN=1)",
                     path.display()
                 ))
             }
@@ -4759,8 +4775,8 @@ impl Run<'_> {
                 }
             }
             Action::Minimize { restore } => {
-                let (Some(d), Some(pid)) = (self.display.clone(), self.rexon_window) else {
-                    return Outcome::Fail("no Rexon window on this desktop stand".into());
+                let (Some(d), Some(pid)) = (self.display.clone(), self.app_window) else {
+                    return Outcome::Fail("no app window on this desktop stand".into());
                 };
                 let Some(xdotool) = which("xdotool") else {
                     return Outcome::Fail("no xdotool: the robot cannot minimize".into());
@@ -4779,14 +4795,14 @@ impl Run<'_> {
                     // not "visible" for a search).
                     let ids = std::mem::take(&mut self.minimized);
                     if ids.is_empty() {
-                        return Outcome::Fail("no Rexon window was minimized before".into());
+                        return Outcome::Fail("no app window was minimized before".into());
                     }
                     for id in &ids {
                         xdo(&["windowmap", id]);
                         xdo(&["windowactivate", id]);
                     }
                     self.drv.log(format!(
-                        "stand: restored the Rexon window(s) {}",
+                        "stand: restored the app window(s) {}",
                         ids.join(", ")
                     ));
                     std::thread::sleep(settle);
@@ -4797,13 +4813,13 @@ impl Run<'_> {
                     .map(str::to_string)
                     .collect();
                 if ids.is_empty() {
-                    return Outcome::Fail(format!("no shown window of the Rexon process {pid}"));
+                    return Outcome::Fail(format!("no shown window of the app process {pid}"));
                 }
                 for id in &ids {
                     xdo(&["windowminimize", id]);
                 }
                 self.drv.log(format!(
-                    "stand: minimized the Rexon window(s) {}",
+                    "stand: minimized the app window(s) {}",
                     ids.join(", ")
                 ));
                 self.minimized = ids.clone();
@@ -5056,8 +5072,8 @@ impl Run<'_> {
     /// picture is enlarged three times and made grey: light text on the
     /// dark theme reads best inverted (the button labels on a tinted
     /// background were missed at 2× without the raised contrast). Languages: English and the window's own
-    /// (`sc::ocr_languages`); `REXON_TESSDATA_DIR` or
-    /// `~/.cache/rexon/tessdata` (a Russian model fetched by hand) wins over
+    /// (`sc::ocr_languages`); `BRIGHELLA_TESSDATA_DIR` or
+    /// `~/.cache/<app id>/tessdata` (a Russian model fetched by hand) wins over
     /// the system models.
     ///
     /// `attempt` picks the enlargement: tesseract is deterministic, so on an
@@ -5088,13 +5104,10 @@ impl Run<'_> {
             return Err(format!("`import` failed ({st})"));
         }
         let home = std::env::var("HOME").unwrap_or_default();
-        let dir = std::env::var("REXON_TESSDATA_DIR")
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| {
-                let p = Path::new(&home).join(".cache/rexon/tessdata");
-                p.join("eng.traineddata").exists().then_some(p)
-            });
+        let dir = env_var("TESSDATA_DIR").map(PathBuf::from).or_else(|| {
+            let p = Path::new(&home).join(format!(".cache/{}/tessdata", app().id()));
+            p.join("eng.traineddata").exists().then_some(p)
+        });
         let installed: Vec<String> = std::fs::read_dir(
             dir.clone()
                 .unwrap_or_else(|| PathBuf::from("/usr/share/tessdata")),
@@ -5376,7 +5389,7 @@ impl Run<'_> {
     /// the string, the role, the path in the tree — in the report and in
     /// `NN-untranslated.txt`; the step's screenshot shows the page.
     /// `do = "journal"`: the text of every text area of the window, judged by
-    /// [`rexon_core::journal_lint`] in the window's language. The text is read
+    /// the application's journal lint ([`crate::app::App::lint_journal`]) in the window's language. The text is read
     /// until it holds still (two looks a second apart, within the step's
     /// timeout); each area goes into `NN-<step>-journal-K.txt`.
     fn journal(&mut self, s: &Step, window: WindowSel) -> Outcome {
@@ -5394,12 +5407,6 @@ impl Run<'_> {
         if texts.is_empty() {
             return Outcome::Fail("no text area with text on screen".to_string());
         }
-        // The product's counting messages in the window's language: the
-        // core's catalog switched for the time of building them.
-        let before = rexon_core::i18n::current_language();
-        rexon_core::i18n::set_language(Some(&self.language));
-        let vocab = rexon_core::journal_lint::JournalVocab::current(&self.language);
-        rexon_core::i18n::set_language(Some(&before));
         let mut findings: Vec<String> = Vec::new();
         let mut files = Vec::new();
         for (k, (where_, text)) in texts.iter().enumerate() {
@@ -5410,8 +5417,8 @@ impl Run<'_> {
             );
             let _ = std::fs::write(self.out.join(&file), text);
             files.push(format!("{file} ({where_}, {} lines)", text.lines().count()));
-            for f in rexon_core::journal_lint::lint(text, &vocab) {
-                findings.push(format!("{file}: {}", f.describe()));
+            for f in app().lint_journal(&self.language, text) {
+                findings.push(format!("{file}: {f}"));
             }
         }
         if findings.is_empty() {
@@ -5577,7 +5584,7 @@ fn untranslated_list(found: &[(Node, sc::UntranslatedFinding)]) -> String {
     out
 }
 
-/// Live: attaches to the running Rexon window, or starts `--window` in the
+/// Live: attaches to the running application window, or starts `--window` in the
 /// session's own environment (left running afterwards — it is the person's
 /// window).
 fn attach_live(
@@ -5587,11 +5594,11 @@ fn attach_live(
     journal: &mut Journal,
 ) -> Result<Session, String> {
     let want = a.window_given.then_some(a.window.as_path());
-    let found = match find_rexon(&at, None, want, Duration::from_secs(3)) {
+    let found = match find_app(&at, None, want, Duration::from_secs(3)) {
         Some(f) => f,
         None => {
             if !a.window_given {
-                return Err("no Rexon window with accessibility on the session bus; start it or pass --window".into());
+                return Err("no app window with accessibility on the session bus; start it or pass --window".into());
             }
             let mut cmd = Command::new(&a.window);
             cmd.env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")
@@ -5612,14 +5619,15 @@ fn attach_live(
                 a.window.display(),
                 child.id()
             ));
-            find_rexon(&at, Some(child.id()), None, Duration::from_secs(60)).ok_or(
-                "the started Rexon window did not appear on the accessibility bus in 60 s \
-                 (another Rexon running without accessibility takes the start over: close it)",
+            find_app(&at, Some(child.id()), None, Duration::from_secs(60)).ok_or(
+                "the started app window did not appear on the accessibility bus in 60 s \
+                 (another copy running without accessibility takes the start over: close it)",
             )?
         }
     };
     journal.line(&format!(
-        "Rexon window: pid {} ({})",
+        "{} window: pid {} ({})",
+        app().name(),
         found.1,
         exe_of(found.1)
             .map(|p| p.display().to_string())
@@ -5628,7 +5636,7 @@ fn attach_live(
     Ok(Session {
         at,
         app_bus: found.0,
-        rexon_pid: found.1,
+        app_pid: found.1,
         main: found.2,
     })
 }
@@ -5660,8 +5668,8 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     if desktop.is_some() && a.live {
         return Err("a desktop scenario runs on the stand only (it raises its own desktop)".into());
     }
-    // The Rexon window of a desktop stand with `[stand] window` (its pid).
-    let mut rexon_window: Option<u32> = None;
+    // The application window of a desktop stand with `[stand] window` (its pid).
+    let mut app_window: Option<u32> = None;
     let session = if let Some(kind) = desktop.as_deref() {
         // What the desktop needs; without it the scenario is skipped, not failed.
         let mut lacking = ds::missing(&ds::programs(kind), &|p| which(p).is_some());
@@ -5678,20 +5686,24 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             lacking.push(a.window.display().to_string());
         }
         let (client, packaged_note) = if packaged {
-            // As a person has it: the package's client, or Rexon's own output.
+            // As a person has it: the package's client, or the application's own output.
             let x11 = Path::new(ds::PACKAGED_X11_CLIENT)
                 .is_file()
                 .then_some(ds::PACKAGED_X11_CLIENT);
-            let host =
-                Path::new("/usr/bin").join(rexon_core::wallpaper_engine::WALLPAPER_HOST_BINARY);
-            let host = host.is_file().then(|| host.to_string_lossy().into_owned());
-            match ds::packaged_client(x11, host.as_deref(), scen.stand.window) {
+            let host = app()
+                .wallpaper_engine()
+                .host_binary
+                .map(|b| Path::new("/usr/bin").join(b))
+                .filter(|h| h.is_file())
+                .map(|h| h.to_string_lossy().into_owned());
+            match ds::packaged_client(app().name(), x11, host.as_deref(), scen.stand.window) {
                 Ok(note) => (None, Some(note)),
                 Err(why) if lacking.is_empty() => {
                     let why = format!("FAIL: {why}");
                     journal.line(&why);
                     let r = format!(
-                        "Rexon accessibility robot — scenario \"{}\"\nfile: {}\n\n== Summary ==\n  {why}\n",
+                        "{} accessibility robot — scenario \"{}\"\nfile: {}\n\n== Summary ==\n  {why}\n",
+                        app().name(),
                         scen.name,
                         path.display()
                     );
@@ -5715,7 +5727,8 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             );
             journal.line(&why);
             let r = format!(
-                "Rexon accessibility robot — scenario \"{}\"\nfile: {}\n\n== Summary ==\n  {why}\n",
+                "{} accessibility robot — scenario \"{}\"\nfile: {}\n\n== Summary ==\n  {why}\n",
+                app().name(),
                 scen.name,
                 path.display()
             );
@@ -5758,21 +5771,22 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         )?;
         if scen.stand.window {
             let w = st.launch(&a.window, &a.out)?;
-            let (_, rpid, _) = find_rexon(&at, Some(w), None, Duration::from_secs(60)).ok_or(
-                "the Rexon window did not appear on the accessibility bus in 60 s (see window.log)",
+            let (_, rpid, _) = find_app(&at, Some(w), None, Duration::from_secs(60)).ok_or(
+                "the app window did not appear on the accessibility bus in 60 s (see window.log)",
             )?;
             journal.line(&format!(
-                "stand: Rexon window {} on the desktop, {}",
+                "stand: {} window {} on the desktop, {}",
+                app().name(),
                 a.window.display(),
                 st.maximize(rpid)
             ));
-            rexon_window = Some(rpid);
+            app_window = Some(rpid);
         }
         stand = Some(st);
         Session {
             at,
             app_bus: bus,
-            rexon_pid: pid,
+            app_pid: pid,
             main: win,
         }
     } else if a.live {
@@ -5786,7 +5800,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     } else {
         if !a.window.exists() {
             return Err(format!(
-                "window not found: {} (cargo build-app)",
+                "window not found: {} (build it first)",
                 a.window.display()
             ));
         }
@@ -5802,8 +5816,8 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             a.window.display(),
             language.as_deref().unwrap_or("as the session")
         ));
-        let (bus, pid, win) = find_rexon(&at, Some(owner), None, Duration::from_secs(60)).ok_or(
-            "the Rexon window did not appear on the accessibility bus in 60 s (see window.log)",
+        let (bus, pid, win) = find_app(&at, Some(owner), None, Duration::from_secs(60)).ok_or(
+            "the app window did not appear on the accessibility bus in 60 s (see window.log)",
         )?;
         if !a.keep_size {
             journal.line(&format!("stand: {}", st.maximize(pid)));
@@ -5812,7 +5826,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         Session {
             at,
             app_bus: bus,
-            rexon_pid: pid,
+            app_pid: pid,
             main: win,
         }
     };
@@ -5839,11 +5853,9 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         scenario: path.to_path_buf(),
         update_golden: a.update_golden,
         step_no: 0,
-        language: language
-            .clone()
-            .unwrap_or_else(rexon_core::utils::env_locale),
+        language: language.clone().unwrap_or_else(env_locale),
         desktop_stand: desktop.is_some(),
-        rexon_window,
+        app_window,
         minimized: Vec::new(),
         marks: BTreeMap::new(),
     };
@@ -5950,7 +5962,12 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         .filter(|r| matches!(r.2, Outcome::Skipped(_)))
         .count();
     let mut r = String::new();
-    let _ = writeln!(r, "Rexon accessibility robot — scenario \"{}\"", scen.name);
+    let _ = writeln!(
+        r,
+        "{} accessibility robot — scenario \"{}\"",
+        app().name(),
+        scen.name
+    );
     if !scen.description.is_empty() {
         let _ = writeln!(r, "{}", scen.description.trim());
     }
@@ -5964,10 +5981,10 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             "stand (Xvfb, own buses and HOME)"
         }
     );
-    let exe = exe_of(session.rexon_pid)
+    let exe = exe_of(session.app_pid)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| a.window.display().to_string());
-    let _ = writeln!(r, "window: pid {} {exe}", session.rexon_pid);
+    let _ = writeln!(r, "window: pid {} {exe}", session.app_pid);
     if let Some(b) = &scen.branch {
         let _ = writeln!(r, "written for: {b}");
     }
@@ -6102,7 +6119,7 @@ fn run_all(a: &Args, dir: &Path, args: &[String]) -> i32 {
             _ => pass.push(k.clone()),
         }
     }
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rexon-a11y-robot"));
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(app().tool_name()));
     let mut results = Vec::new();
     for (i, file) in names.iter().enumerate() {
         let name = file.trim_end_matches(".toml").to_string();
@@ -6142,7 +6159,10 @@ fn run_all(a: &Args, dir: &Path, args: &[String]) -> i32 {
     code
 }
 
-fn main() {
+/// Runs the robot for `app` with the process's arguments and exits with the
+/// robot's exit code (see the module documentation).
+pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
+    crate::app::install(app_facts);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a = match parse_args(&args) {
         Ok(a) => a,
@@ -6150,8 +6170,9 @@ fn main() {
             if !e.is_empty() {
                 eprintln!("robot: {e}");
             }
+            let r = app().tool_name();
             eprintln!(
-                "usage: rexon-a11y-robot [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       rexon-a11y-robot --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--live {}]\n       rexon-a11y-robot --all[=DIR] [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH]",
+                "usage: {r} [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       {r} --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--live {}]\n       {r} --all[=DIR] [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH]",
                 sc::LIVE_CONFIRM_FLAG
             );
             std::process::exit(2);

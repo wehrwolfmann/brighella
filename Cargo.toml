@@ -1,0 +1,34 @@
+[package]
+name = "brighella"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Drives a desktop application from outside through the accessibility tree (AT-SPI2): scenarios, stands, screenshots, picture comparison."
+repository = "https://github.com/wehrwolfmann/brighella"
+readme = "README.md"
+keywords = ["accessibility", "at-spi", "testing", "gui", "robot"]
+categories = ["development-tools::testing", "accessibility"]
+rust-version = "1.85"
+
+# The engine is a library: a project with facts of its own (see `App`)
+# builds a small binary of its own around `brighella::run`. The `brighella`
+# binary drives any application that needs no such facts.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "brighella"
+path = "src/bin/brighella.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+# The accessibility bus (AT-SPI2 over D-Bus): the blocking API on the small
+# built-in executor, no async runtime.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+# libX11 through dlopen at call time (the desktop stand's icon window):
+# no link-time dependency on X.
+x11-dl = "2.21"
+# Screenshots and golden pictures are PNG.
+image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"

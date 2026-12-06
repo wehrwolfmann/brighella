@@ -1,7 +1,7 @@
 //! Scenarios and the safety door of the accessibility robot
-//! (`src/bin/rexon-a11y-robot.rs`, `docs/testing.md`).
+//! (`robot.rs`, `docs/scenarios.md`).
 //!
-//! The robot drives the Rexon window from outside, through the accessibility
+//! The robot drives the application window from outside, through the accessibility
 //! tree (AT-SPI2). Without a scenario it only does what cannot change
 //! anything: section tabs, search fields, search buttons. A scenario is a
 //! TOML file (`tools/robot-scenarios/*.toml`) — a list of steps (open a
@@ -11,7 +11,7 @@
 //! scenario names it there.
 //!
 //! Everything that decides lives here, without D-Bus, so it is tested by
-//! `cargo test-core`: the scenario format and its checks, [`action_allowed`],
+//! `cargo test`: the scenario format and its checks, [`action_allowed`],
 //! how an element is matched by role and name ([`Target::matches`]), how the
 //! element of one card is picked ([`pick`]), when a run is a live one
 //! ([`live_gate`]) and what looks like a password window
@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::models::ThemeItem;
+use crate::app::app;
 
 /// Words that mark a search control (English and Russian UI).
 // i18n-exempt-begin: recognition data, words looked for in the names the window publishes
@@ -680,7 +680,7 @@ pub fn blocked_stub_script(blocked_log: &str, replies: &[(String, String, i32)])
         q(blocked_log)
     );
     if replies.is_empty() {
-        out.push_str("echo \"rexon-a11y-robot: $0 is blocked on the stand\" >&2\nexit 126\n");
+        out.push_str("echo \"brighella: $0 is blocked on the stand\" >&2\nexit 126\n");
         return out;
     }
     out.push_str("reply=\ncode=126\ncase \"$*\" in\n");
@@ -694,7 +694,7 @@ pub fn blocked_stub_script(blocked_log: &str, replies: &[(String, String, i32)])
     out.push_str(
         "esac\n\
          if [ -z \"$reply\" ]; then\n\
-         \x20 echo \"rexon-a11y-robot: $0 is blocked on the stand\" >&2\n\
+         \x20 echo \"brighella: $0 is blocked on the stand\" >&2\n\
          \x20 exit 126\n\
          fi\n\
          set -f\n\
@@ -733,12 +733,12 @@ pub fn stand_command_guard(name: &str, script: &str) -> String {
         .collect();
     format!(
         "#!/bin/sh\n\
-         if [ -n \"${{REXON_STAND_IN_{var}:-}}\" ]; then\n\
-         \x20 echo \"rexon-a11y-robot: the stand's {name} called itself\" >&2\n\
+         if [ -n \"${{BRIGHELLA_STAND_IN_{var}:-}}\" ]; then\n\
+         \x20 echo \"brighella: the stand's {name} called itself\" >&2\n\
          \x20 exit 125\n\
          fi\n\
-         REXON_STAND_IN_{var}=1\n\
-         export REXON_STAND_IN_{var}\n\
+         BRIGHELLA_STAND_IN_{var}=1\n\
+         export BRIGHELLA_STAND_IN_{var}\n\
          exec '{}' \"$@\"\n",
         script.replace('\'', "'\\''")
     )
@@ -746,6 +746,12 @@ pub fn stand_command_guard(name: &str, script: &str) -> String {
 
 /// The checks of `[[stand.command]]` and `[[stand.privileged]]`.
 fn check_stand_fakes(stand: &StandConfig) -> Result<(), String> {
+    check_stand_fakes_of(stand, app().own_command_prefix(), app().name())
+}
+
+/// [`check_stand_fakes`] for an application whose own programs start with
+/// `own` (named `app` in the message).
+fn check_stand_fakes_of(stand: &StandConfig, own: Option<&str>, app: &str) -> Result<(), String> {
     for c in &stand.commands {
         let plain = !c.name.is_empty()
             && c.name
@@ -758,9 +764,11 @@ fn check_stand_fakes(stand: &StandConfig) -> Result<(), String> {
                 c.name
             ));
         }
-        if STAND_BLOCKED_COMMANDS.contains(&c.name.as_str()) || c.name.starts_with("rexon") {
+        if STAND_BLOCKED_COMMANDS.contains(&c.name.as_str())
+            || own.is_some_and(|own| c.name.starts_with(own))
+        {
             return Err(format!(
-                "scenario: [[stand.command]] cannot replace \"{}\" (a blocked command or Rexon's own)",
+                "scenario: [[stand.command]] cannot replace \"{}\" (a blocked command or {app}'s own)",
                 c.name
             ));
         }
@@ -841,49 +849,6 @@ fn plain_relative(rel: &str) -> bool {
         && !rel
             .split('/')
             .any(|p| p == ".." || p.is_empty() || p == ".")
-}
-
-/// The OCS category number of an Appearance section key.
-fn store_category(section: &str) -> Option<i64> {
-    crate::categories::DE_SECTIONS
-        .iter()
-        .chain(crate::categories::KDE_INSTALLED_SECTIONS)
-        .find(|(_, key)| *key == section)
-        .map(|(id, _)| *id)
-}
-
-/// The catalog cache pages that show `items` with no network: per section,
-/// the first page of every sort order with an empty search (the keys the
-/// store page asks for, [`crate::ocs::list_key`]), the items in file order.
-pub fn store_seed_pages(items: &[StandStoreItem]) -> Vec<(String, Vec<ThemeItem>)> {
-    let mut by_category: Vec<(i64, Vec<ThemeItem>)> = Vec::new();
-    for it in items {
-        let Some(category) = store_category(&it.section) else {
-            continue;
-        };
-        let item = ThemeItem {
-            id: it.id.clone(),
-            name: it.name.clone(),
-            author: it.author.clone(),
-            description: it.description.clone(),
-            category_id: category,
-            ..ThemeItem::default()
-        };
-        match by_category.iter_mut().find(|(c, _)| *c == category) {
-            Some((_, list)) => list.push(item),
-            None => by_category.push((category, vec![item])),
-        }
-    }
-    let mut out = Vec::new();
-    for (category, list) in by_category {
-        for sort in crate::ocs::SORT_MODES.iter().copied().chain(["updated"]) {
-            out.push((
-                crate::ocs::list_key(&category.to_string(), 0, sort, ""),
-                list.clone(),
-            ));
-        }
-    }
-    out
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1420,19 +1385,25 @@ fn secs(v: f64, what: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs_f64(v))
 }
 
-/// `{rexon_version}` in a name or text: the version this robot was built
-/// with — the tree's, so a release scenario checks the About window without
-/// being edited for every release.
-pub fn with_version(list: Vec<String>) -> Vec<String> {
+/// The application's placeholders ([`crate::app::App::placeholders`], such
+/// as `{rexon_version}`: the version of the tree the robot was built from, so
+/// a release scenario checks the About window without being edited for every
+/// release) filled in a name or text.
+pub fn with_placeholders(list: Vec<String>) -> Vec<String> {
+    let marks = app().placeholders();
     list.into_iter()
-        .map(|s| s.replace("{rexon_version}", env!("CARGO_PKG_VERSION")))
+        .map(|s| {
+            marks
+                .iter()
+                .fold(s, |s, (mark, value)| s.replace(mark.as_str(), value))
+        })
         .collect()
 }
 
 fn target_of(raw: &RawStep, n: usize) -> Result<Target, String> {
     Ok(Target {
-        name: with_version(raw.name.list()),
-        contains: with_version(raw.contains.list()),
+        name: with_placeholders(raw.name.list()),
+        contains: with_placeholders(raw.contains.list()),
         role: raw.role.list(),
         inside: raw.inside.list(),
         window: window_of(raw.window.as_deref(), n)?,
@@ -1568,14 +1539,15 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         }
     }
     for it in &raw.stand.store_items {
-        if store_category(&it.section).is_none() {
-            return Err(format!(
-                "scenario: [[stand.store_item]] section \"{}\" is not an Appearance section with a store",
-                it.section
-            ));
-        }
         if it.id.trim().is_empty() || it.name.trim().is_empty() {
             return Err("scenario: [[stand.store_item]] needs id and name".to_string());
+        }
+        if !app().store_section_ok(&it.section) {
+            return Err(format!(
+                "scenario: [[stand.store_item]] section \"{}\" is not a section with a store in {}",
+                it.section,
+                app().name()
+            ));
         }
     }
     check_stand_fakes(&raw.stand)?;
@@ -1595,20 +1567,19 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 .is_none_or(|w| w.trim().is_empty())
         {
             return Err(
-                "scenario: [stand] desktop needs wallpaper (the source id the daemon shows) or window = true (Rexon picks it)"
-                    .to_string(),
+                format!("scenario: [stand] desktop needs wallpaper (the source id the daemon shows) or window = true ({} picks it)", app().name()),
             );
         }
         if raw.stand.window && raw.stand.wallpaper.is_some() {
             return Err(
-                "scenario: [stand] window = true: the wallpaper is picked in Rexon, not by the stand (no wallpaper)"
-                    .to_string(),
+                format!("scenario: [stand] window = true: the wallpaper is picked in {}, not by the stand (no wallpaper)", app().name()),
             );
         }
         if !raw.stand.store_items.is_empty() || !raw.stand.share.is_empty() {
-            return Err(
-                "scenario: [stand] desktop has no Rexon window: no store_item or share".to_string(),
-            );
+            return Err(format!(
+                "scenario: [stand] desktop has no {} window: no store_item or share",
+                app().name()
+            ));
         }
     } else if raw.stand.wallpaper.is_some()
         || raw.stand.display_client.is_some()
@@ -1842,8 +1813,9 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             )
         {
             return Err(format!(
-                "step {n} ({}): a desktop stand has no Rexon window",
-                r.kind
+                "step {n} ({}): a desktop stand has no {} window",
+                r.kind,
+                app().name()
             ));
         }
         let click = matches!(action, Action::ClickAt { .. });
@@ -2101,8 +2073,8 @@ fn default_label(a: &Action) -> String {
             "the area {}x{} at {},{} is #{:02x}{:02x}{:02x}",
             area.w, area.h, area.x, area.y, rgb[0], rgb[1], rgb[2]
         ),
-        Action::Minimize { restore: false } => "minimize the Rexon window".to_string(),
-        Action::Minimize { restore: true } => "restore the Rexon window".to_string(),
+        Action::Minimize { restore: false } => format!("minimize the {} window", app().name()),
+        Action::Minimize { restore: true } => format!("restore the {} window", app().name()),
     }
 }
 
@@ -3392,6 +3364,16 @@ mod tests {
     // i18n-exempt-begin: recognition data, Russian interface names the safety door judges
     use super::*;
 
+    const TSV: &str = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext
+1\t1\t0\t0\t0\t0\t0\t0\t5760\t3600\t-1\t
+4\t1\t1\t1\t1\t0\t290\t138\t383\t41\t-1\t
+5\t1\t1\t1\t1\t1\t300\t150\t150\t30\t95.5\tEnable
+5\t1\t1\t1\t1\t2\t480\t150\t120\t36\t91.0\taudio
+5\t1\t2\t1\t1\t1\t900\t600\t300\t30\t97.0\tСкорость
+5\t1\t2\t1\t1\t2\t1230\t600\t420\t30\t96.0\tвоспроизведения
+5\t1\t3\t1\t1\t1\t30\t30\t60\t30\t20.0\tSettings
+";
+
     #[test]
     fn language_mismatch_names_an_english_window_in_a_russian_scenario() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
@@ -3825,28 +3807,6 @@ message = "window borders are returned separately"
     }
 
     #[test]
-    fn the_repository_scenarios_parse() {
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/robot-scenarios");
-        let mut n = 0;
-        for e in std::fs::read_dir(&dir).unwrap().flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("toml") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&p).unwrap();
-            let s = parse(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-            assert_eq!(
-                Some(s.name.as_str()),
-                p.file_stem().and_then(|x| x.to_str()),
-                "the name is the file name"
-            );
-            n += 1;
-        }
-        assert!(n >= 3, "scenarios not found in {}", dir.display());
-    }
-
-    #[test]
     fn all_scenarios_summary_and_code() {
         let r = |name: &str, code: i32| (name.to_string(), code, format!("{name}/report.txt"));
         let (text, code) = all_summary(&[r("a", 0), r("b", 0)]);
@@ -3864,8 +3824,12 @@ message = "window borders are returned separately"
             scenario_files(["b.toml", "a.toml", "x.md", ".h.toml"].map(String::from)),
             ["a.toml", "b.toml"]
         );
-        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        assert!(scenario_dir_from(here).is_some_and(|d| d.ends_with("tools/robot-scenarios")));
+        let tree = std::env::temp_dir().join(format!("brighella-dir-{}", std::process::id()));
+        std::fs::create_dir_all(tree.join("tools/robot-scenarios")).unwrap();
+        std::fs::create_dir_all(tree.join("src/deep")).unwrap();
+        assert!(scenario_dir_from(&tree.join("src/deep"))
+            .is_some_and(|d| d.ends_with("tools/robot-scenarios")));
+        std::fs::remove_dir_all(&tree).unwrap();
     }
 
     fn dirs() -> StandDirs {
@@ -3978,11 +3942,13 @@ message = "window borders are returned separately"
 
     #[test]
     fn golden_files_are_found_from_the_tree_root() {
-        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let scen = here.join("../../tools/robot-scenarios/release-0.1.3-mate.toml");
+        let here = std::env::temp_dir().join(format!("brighella-golden-{}", std::process::id()));
+        std::fs::create_dir_all(here.join("tools/robot-scenarios")).unwrap();
+        let scen = here.join("tools/robot-scenarios/release.toml");
         let g = golden_file(&scen, "tools/robot-scenarios/golden/x.png");
         assert!(g.ends_with("tools/robot-scenarios/golden/x.png"));
-        assert!(g.starts_with(here.join("../..")));
+        assert!(g.starts_with(&here));
+        std::fs::remove_dir_all(&here).unwrap();
         // Outside a tree: from the scenario's own folder.
         let g = golden_file(std::path::Path::new("/nowhere/s.toml"), "g/x.png");
         assert_eq!(g, std::path::Path::new("/nowhere/g/x.png"));
@@ -4034,7 +4000,6 @@ message = "window borders are returned separately"
         let s = parse(
             "name = \"x\"\n[stand]\noffline = true\n\
              [[stand.file]]\npath = \"~/.config/conky/W/conky.conf\"\ntext = \"conky.text = [[x]]\"\n\
-             [[stand.store_item]]\nsection = \"conky\"\nid = \"9000001\"\nname = \"W\"\n\
              [[step]]\ndo = \"shot\"\n",
         )
         .unwrap();
@@ -4050,7 +4015,6 @@ message = "window borders are returned separately"
         )
         .unwrap();
         assert!(stub.stand.files[0].exec);
-        assert_eq!(s.stand.store_items[0].id, "9000001");
         let bad = |stand: &str| {
             parse(&format!(
                 "name = \"x\"\n[stand]\n{stand}\n[[step]]\ndo = \"shot\"\n"
@@ -4058,43 +4022,16 @@ message = "window borders are returned separately"
             .unwrap_err()
         };
         assert!(bad("[[stand.file]]\npath = \"/etc/x\"\n").contains("plain path"));
+        // An application without a store catalog refuses every section
+        // (the sections an application accepts are tested in its own tree).
         assert!(
-            bad("[[stand.store_item]]\nsection = \"nope\"\nid = \"1\"\nname = \"n\"\n")
+            bad("[[stand.store_item]]\nsection = \"conky\"\nid = \"1\"\nname = \"n\"\n")
                 .contains("section")
         );
         assert!(
             bad("[[stand.store_item]]\nsection = \"conky\"\nid = \"\"\nname = \"n\"\n")
                 .contains("needs id")
         );
-    }
-
-    /// The seeded pages are exactly the keys the store page asks for: the
-    /// first page of each sort with an empty search, in the section's category.
-    #[test]
-    fn store_seed_covers_every_sort_of_the_first_page() {
-        let item = |section: &str, id: &str| StandStoreItem {
-            section: section.into(),
-            id: id.into(),
-            name: format!("n{id}"),
-            ..StandStoreItem::default()
-        };
-        let pages = store_seed_pages(&[item("conky", "1"), item("conky", "2"), item("icons", "3")]);
-        let conky = crate::categories::CONKY_SECTION_ID.to_string();
-        for sort in ["new", "down", "high", "alpha", "updated", ""] {
-            let key = crate::ocs::list_key(&conky, 0, sort, "");
-            let (_, list) = pages
-                .iter()
-                .find(|(k, _)| *k == key)
-                .unwrap_or_else(|| panic!("{key}"));
-            let ids: Vec<&str> = list.iter().map(|i| i.id.as_str()).collect();
-            assert_eq!(ids, ["1", "2"], "{key}");
-            assert!(list
-                .iter()
-                .all(|i| i.category_id == crate::categories::CONKY_SECTION_ID));
-        }
-        assert!(pages
-            .iter()
-            .any(|(k, l)| k.starts_with("cat132:") && l[0].id == "3"));
     }
 
     #[test]
@@ -4602,12 +4539,6 @@ message = "window borders are returned separately"
     }
 
     #[test]
-    fn version_placeholder_is_the_crate_version() {
-        let v = with_version(vec!["Rexon {rexon_version}".into()]);
-        assert_eq!(v, vec![format!("Rexon {}", env!("CARGO_PKG_VERSION"))]);
-    }
-
-    #[test]
     fn align_step_parses() {
         let s = parse(
             r#"
@@ -4782,27 +4713,6 @@ except = ["Restore"]
     }
 
     #[test]
-    fn shared_english_allow_file_parses() {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools/robot-scenarios")
-            .join(ENGLISH_ALLOW_FILE);
-        let a = EnglishAllow::parse_file(&std::fs::read_to_string(&p).unwrap());
-        assert!(a.allows("Wallpaper Engine"));
-        // The file lets brands through, never the labels the check exists for.
-        assert!(!a.allows("Enable audio"));
-    }
-
-    const TSV: &str = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext
-1\t1\t0\t0\t0\t0\t0\t0\t5760\t3600\t-1\t
-4\t1\t1\t1\t1\t0\t290\t138\t383\t41\t-1\t
-5\t1\t1\t1\t1\t1\t300\t150\t150\t30\t95.5\tEnable
-5\t1\t1\t1\t1\t2\t480\t150\t120\t36\t91.0\taudio
-5\t1\t2\t1\t1\t1\t900\t600\t300\t30\t97.0\tСкорость
-5\t1\t2\t1\t1\t2\t1230\t600\t420\t30\t96.0\tвоспроизведения
-5\t1\t3\t1\t1\t1\t30\t30\t60\t30\t20.0\tSettings
-";
-
-    #[test]
     fn ocr_tsv_becomes_lines_in_screen_pixels() {
         let lines = parse_ocr_tsv(TSV, 3.0);
         assert_eq!(lines.len(), 3);
@@ -4892,7 +4802,7 @@ except = ["Restore"]
         assert!(e.contains("desktop stand"), "{e}");
         // No Rexon window there: no section to open, no window to compare.
         let e = desk("[[step]]\ndo = \"open\"\nsection = \"Steam\"\n").unwrap_err();
-        assert!(e.contains("no Rexon window"), "{e}");
+        assert!(e.contains(&format!("no {} window", app().name())), "{e}");
     }
 
     #[test]
@@ -5048,7 +4958,7 @@ except = ["Restore"]
         let _ = std::fs::remove_dir_all(&tree);
         for (text, word) in [
             // The stand applies nothing when Rexon picks the wallpaper.
-            ("name = \"d\"\n[stand]\ndesktop = \"mate\"\nwindow = true\nwallpaper = \"1\"\n[[step]]\ndo = \"shot\"\n", "picked in Rexon"),
+            ("name = \"d\"\n[stand]\ndesktop = \"mate\"\nwindow = true\nwallpaper = \"1\"\n[[step]]\ndo = \"shot\"\n", "picked in "),
             ("name = \"d\"\n[stand]\nwindow = true\n[[step]]\ndo = \"shot\"\n", "desktop stand"),
             (&format!("{DESK}[[step]]\ndo = \"minimize\"\n"), "window = true"),
             (&format!("{DESK}[[step]]\ndo = \"restore\"\n"), "window = true"),
@@ -5095,7 +5005,6 @@ except = ["Restore"]
         for bad in [
             "[[stand.command]]\nname = \"pkexec\"\ntext = \"#!/bin/sh\"\n",
             "[[stand.command]]\nname = \"../x\"\ntext = \"#!/bin/sh\"\n",
-            "[[stand.command]]\nname = \"rexon-de-helper\"\ntext = \"#!/bin/sh\"\n",
             "[[stand.command]]\nname = \"pacman\"\ntext = \"echo\"\n",
             // An answer of a blocked command needs expect_blocked.
             "[[stand.privileged]]\ncontains = \"x\"\n",
@@ -5104,6 +5013,14 @@ except = ["Restore"]
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }
+        // The application's own programs are never replaced.
+        let own = parse(&format!(
+            "{base}[[stand.command]]\nname = \"rexon-de-helper\"\ntext = \"#!/bin/sh\"\n"
+        ))
+        .unwrap();
+        let e = check_stand_fakes_of(&own.stand, Some("rexon"), "Rexon").unwrap_err();
+        assert!(e.contains("Rexon's own"), "{e}");
+        assert!(check_stand_fakes_of(&own.stand, None, "x").is_ok());
     }
 
     #[test]
