@@ -1,41 +1,68 @@
+<img src="assets/icon-512.png" width="96" align="right" alt="">
+
 # Brighella
 
-Brighella drives a desktop application from the outside, through the
-accessibility tree (AT-SPI2 over D-Bus). It sees the same tree a screen reader
-(Orca) sees, and it acts the way a person does: it switches tabs, presses
-buttons, chooses in windows, types, scrolls, waits, checks what is on screen,
-and takes and compares screenshots. It runs on an invisible stand of its own
-(Xvfb, private session and accessibility buses, a throwaway HOME) or on the
-live session.
+**English** · [Русский](README.ru.md)
 
-It is shared by [Rexon](https://github.com/wehrwolfmann/rexon),
-[Arlecchino](https://github.com/wehrwolfmann/arlecchino) and the game ports.
+**Brighella walks through programs with a graphical interface.** It opens the
+program's window and goes through it the way a person would: it switches
+tabs, presses buttons, ticks check boxes, types, scrolls and looks at what
+happened. When something breaks, it notices and shows exactly where.
 
-## One source of truth
+## Why
 
-**Every ability of the robot lives here and only here.** That covers AT-SPI
-access, clicks and keys, scrolling, screenshots, picture comparison, stands
-(plain and desktop), the scenario format, safety rules, reports and `--all`.
-A project that uses Brighella keeps:
+A large program can't be rechecked by hand after every change: there are
+hundreds of buttons, and any of them can quietly stop working. Brighella does
+that work instead of a person. Every fix and every new feature gets its own
+scenario, and Brighella runs all of them before a release. A broken button
+is found right away, not in a user's report.
 
-* its scenarios (`tools/robot-scenarios/*.toml`, with their golden pictures
-  and media);
-* if it needs them, a few *facts* about itself in an implementation of
-  [`App`](src/app.rs): the window binary, how to prepare a fresh profile,
-  how to read its journals, its own protocols.
+There is a second benefit. Brighella sees the window the same way the Orca
+screen reader does, the one blind people use. If Brighella can't find a
+button, neither can Orca. So every check also makes sure the program can be
+used without sight and without a mouse.
 
-A project never keeps a copy of the engine, and it never teaches the robot a
-new trick in its own tree. When a scenario needs something the robot cannot
-do yet (a new step, a new check, a new kind of stand), add it here, with
-tests. Then move the project's pin forward, and every project gets the new
-ability at the same time. See [CONTRIBUTING.md](CONTRIBUTING.md).
+## How it works
+
+Brighella doesn't look into the program's code. It looks at the program from
+the outside, through the accessibility tree (AT-SPI): it sees the same
+buttons and labels a person sees and presses them the same way. That's why it
+doesn't matter what the program is written with: Qt, GTK or egui.
+
+Checks are written as scenarios: short files like "open the tab, press the
+button, make sure the label appeared". A scenario can also take a screenshot:
+Brighella compares it with a reference picture and shows the differences.
+
+Usually everything happens on an invisible stand: a separate screen with a
+separate, temporary home folder. Brighella doesn't get in the way of your
+work and doesn't touch your settings. It can also run in the live session
+when needed.
+
+## Where it came from
+
+Brighella appeared on 24 November 2026 inside
+[Rexon](https://github.com/wehrwolfmann/rexon), a desktop customization
+manager for Linux, and within two weeks learned to check almost all of its
+window. When other projects needed it too,
+[Arlecchino](https://github.com/wehrwolfmann/arlecchino) and the game ports,
+it became a project of its own on 6 December 2026.
+
+The name comes from the Italian commedia dell'arte: Brighella is
+Arlecchino's companion. Arlecchino ports games, and Brighella checks them.
+
+## One place for every ability
+
+Everything Brighella can do lives here and only here. The projects that use
+it keep just their own scenarios and a few facts about themselves: which
+program to start and how to prepare a clean profile for it. When a scenario
+needs something Brighella can't do yet, the new ability is added here, with
+tests, and every project gets it at once. More in
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Using it
 
-### With facts of its own (Rexon)
-
-Add Brighella as a git dependency pinned to a commit, implement `App` and
-build a small binary:
+**If the program needs facts of its own** (like Rexon), use Brighella as a
+library pinned to a commit:
 
 ```toml
 [dependencies]
@@ -47,35 +74,31 @@ struct MyApp;
 impl brighella::App for MyApp {
     fn name(&self) -> &str { "MyApp" }
     fn window_exe(&self) -> &str { "myapp" }
-    // other hooks only when a scenario needs them
 }
 fn main() { brighella::run(Box::new(MyApp)) }
 ```
 
-### Without any (Arlecchino, game ports)
-
-Install the binary and point it at the window:
+**If it doesn't** (like Arlecchino), the ready-made program is enough:
 
 ```bash
 cargo install --git https://github.com/wehrwolfmann/brighella --rev <commit> brighella
-brighella --window target/release/myapp                      # audit
+brighella --window target/release/myapp                      # walk the window
 brighella --window target/release/myapp --scenario tools/robot-scenarios/x.toml
 brighella --window target/release/myapp --all                # every scenario
 ```
 
-## Requirements
+## What the system needs
 
-Brighella looks up the programs it needs in PATH and installs nothing:
-`Xvfb`, `dbus-daemon`, and at-spi2-core (`at-spi2-registryd`) for the stand.
-It also uses `bwrap` to make the live HOME read-only, `import` (ImageMagick)
-for screenshots, and `xdotool` for live runs. A desktop stand also needs the
-desktop's programs (Marco, Caja) and waywallen.
+Brighella installs nothing itself and takes the programs it needs from the
+system: `Xvfb`, `dbus-daemon` and at-spi2-core for the stand, `bwrap` to keep
+your home folder untouched, ImageMagick for screenshots and `xdotool` for the
+live session.
 
 ## Documentation
 
-[docs/robot.md](docs/robot.md) explains how to run the robot, its output and
-exit codes, the scenario format, stands, visual comparison, `--all`, and the
-safety rules.
+Everything in detail is in [docs/robot.md](docs/robot.md): how to run it, how
+to write scenarios, how stands and picture comparison work, and what the exit
+codes mean.
 
 ## License
 

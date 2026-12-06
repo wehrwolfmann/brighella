@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="38%" r="70%">
+      <stop offset="0" stop-color="#2a2433"/>
+      <stop offset="1" stop-color="#110e17"/>
+    </radialGradient>
+    <linearGradient id="mask" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a9b45a"/>
+      <stop offset="0.55" stop-color="#7d8a35"/>
+      <stop offset="1" stop-color="#55601f"/>
+    </linearGradient>
+    <linearGradient id="nose" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#b8c36a"/>
+      <stop offset="1" stop-color="#5f6b24"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f3d58a"/>
+      <stop offset="1" stop-color="#c8963c"/>
+    </linearGradient>
+    <linearGradient id="chk" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5fd38a"/>
+      <stop offset="1" stop-color="#2f9e5c"/>
+    </linearGradient>
+    <linearGradient id="hair" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5a4330"/>
+      <stop offset="1" stop-color="#2a1e14"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="496" height="496" rx="108" fill="url(#bg)"/>
+  <rect x="26" y="26" width="460" height="460" rx="92" fill="none" stroke="#6b5a3a" stroke-opacity="0.55" stroke-width="5"/>
+  <!-- half mask -->
+  <path d="M96 196 C 110 140, 180 112, 256 116 C 332 112, 402 140, 416 196
+           C 424 236, 404 284, 366 300 C 330 314, 296 300, 276 316
+           L 256 330 L 236 316 C 216 300, 182 314, 146 300 C 108 284, 88 236, 96 196 Z"
+        fill="url(#mask)" stroke="#2e3510" stroke-width="6" stroke-linejoin="round"/>
+  <!-- brow ridges -->
+  <path d="M132 186 C 160 160, 206 158, 236 180" fill="none" stroke="#3b4314" stroke-width="12" stroke-linecap="round"/>
+  <path d="M380 186 C 352 160, 306 158, 276 180" fill="none" stroke="#3b4314" stroke-width="12" stroke-linecap="round"/>
+  <!-- eye holes (slanted, sly) -->
+  <path d="M146 222 C 164 200, 212 200, 230 228 C 206 244, 166 244, 146 222 Z" fill="#0d0b10"/>
+  <path d="M366 222 C 348 200, 300 200, 282 228 C 306 244, 346 244, 366 222 Z" fill="#0d0b10"/>
+  <!-- hooked nose -->
+  <path d="M246 186 C 244 230, 236 268, 228 296 C 240 314, 268 318, 284 300 C 270 288, 268 262, 266 186 Z"
+        fill="url(#nose)" stroke="#2e3510" stroke-width="5" stroke-linejoin="round"/>
+  <!-- gold trim on forehead -->
+  <path d="M176 138 C 216 126, 296 126, 336 138" fill="none" stroke="url(#gold)" stroke-width="7" stroke-linecap="round"/>
+  <circle cx="256" cy="134" r="11" fill="url(#gold)" stroke="#7a5a1e" stroke-width="3"/>
+  <!-- moustache -->
+  <g transform="translate(0,-18)">
+  <path d="M256 334 C 232 318, 196 322, 170 344 C 150 362, 128 360, 116 346
+           C 128 378, 172 384, 206 366 C 226 356, 244 350, 256 352
+           C 268 350, 286 356, 306 366 C 340 384, 384 378, 396 346
+           C 384 360, 362 362, 342 344 C 316 322, 280 318, 256 334 Z"
+        fill="url(#hair)" stroke="#0a0806" stroke-width="3" stroke-linejoin="round"/>
+  <!-- goatee -->
+  <path d="M236 378 C 240 410, 248 432, 256 444 C 264 432, 272 410, 276 378 C 264 386, 248 386, 236 378 Z"
+        fill="url(#hair)" stroke="#0a0806" stroke-width="3" stroke-linejoin="round"/>
+  </g>
+  <!-- check badge -->
+  <circle cx="410" cy="410" r="56" fill="url(#chk)" stroke="#110e17" stroke-width="10"/>
+  <path d="M383 411 L 403 431 L 438 392" fill="none" stroke="#ffffff" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
