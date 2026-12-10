@@ -15,7 +15,7 @@
 //! stand, a new check) is never a hook: it goes into Brighella itself, so
 //! every project gets it at once.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::scenario::{StandConfig, StandDirs};
@@ -36,11 +36,34 @@ pub enum DaemonRequest {
 pub struct WallpaperEngine {
     /// The daemon of the system package, tried before `waywallen` in PATH.
     pub system_daemon: Option<PathBuf>,
+    /// Daemons tried after `waywallen` in PATH, in this order (the launcher
+    /// of a Flatpak app, per-user before system-wide): the first that is a
+    /// file runs.
+    pub fallback_daemons: Vec<PathBuf>,
     /// A bundled engine folder; its `plugins/` is passed to the daemon.
     pub engine_dir: Option<PathBuf>,
     /// The application's own display client in `/usr/bin` (the "packaged"
     /// display client, when the system has no `waywallen-x11`).
     pub host_binary: Option<String>,
+}
+
+/// A wallpaper host of the application showing a web page: started as
+/// `binary args… PAGE` (see [`App::web_page_host`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WebPageHost {
+    pub binary: PathBuf,
+    /// The arguments before the page (`--mode web`).
+    pub args: Vec<String>,
+}
+
+impl WebPageHost {
+    /// The full command line for `page`.
+    pub fn argv(&self, page: &str) -> Vec<String> {
+        std::iter::once(self.binary.to_string_lossy().into_owned())
+            .chain(self.args.iter().cloned())
+            .chain(std::iter::once(page.to_string()))
+            .collect()
+    }
 }
 
 /// The facts about one application. See the module documentation.
@@ -111,6 +134,15 @@ pub trait App: Sync + Send {
     /// The application's wallpaper engine (desktop stands).
     fn wallpaper_engine(&self) -> WallpaperEngine {
         WallpaperEngine::default()
+    }
+
+    /// The application's own wallpaper host that shows a web page on the
+    /// desktop (`[stand] web_page`). `window` is the window binary of the
+    /// run: a host built next to it is the one to use. A missing binary
+    /// skips the scenario; `None` — the application has no such host (the
+    /// scenario fails).
+    fn web_page_host(&self, _window: &Path) -> Option<WebPageHost> {
+        None
     }
 
     /// Where the window writes the output of the wallpaper daemon it starts

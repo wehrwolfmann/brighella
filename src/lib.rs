@@ -22,10 +22,14 @@
 //! (`brighella --window PATH ...`).
 
 pub mod app;
+pub mod desktop_entry;
 pub mod desktop_stand;
 mod robot;
 pub mod scenario;
+pub mod stand_system;
+pub mod tray;
 pub mod visual_compare;
+pub mod window_log;
 
-pub use app::{App, DaemonRequest, Generic, WallpaperEngine};
+pub use app::{App, DaemonRequest, Generic, WallpaperEngine, WebPageHost};
 pub use robot::run;

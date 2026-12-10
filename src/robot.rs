@@ -73,7 +73,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::app::{app, env_var, DaemonRequest};
+use crate::app::{app, env_var, DaemonRequest, WebPageHost};
 use crate::desktop_stand as ds;
 use crate::scenario::{
     self as sc, action_allowed, Action, ClickPoint, Intent, NodeView, Only, Policy, Scenario, Step,
@@ -955,6 +955,67 @@ struct Stand {
     /// the application in the profile (`[stand] window`): a copy replaces the link
     /// before the profile goes.
     linked_logs: Vec<(PathBuf, PathBuf)>,
+    /// `[[stand.hold_lock]]` held now, each released by a timer once its
+    /// countdown starts ([`Stand::start_lock_clocks`]).
+    locks: Vec<HeldLock>,
+    /// Presence locks (`kind = "file"`): `(path, flag)` — the shell that starts
+    /// the window creates each file and removes it when the flag appears.
+    presence: Vec<(String, String)>,
+    /// When each lock was released (epoch seconds), by path.
+    released: LockReleases,
+    /// `[stand] tray`: the watcher served on the stand's session bus and
+    /// the items registered with it.
+    tray: Option<(Connection, crate::tray::Registered)>,
+}
+
+/// Release times of the stand's locks (epoch seconds) by path, written by
+/// the timer threads.
+type LockReleases = std::sync::Arc<std::sync::Mutex<BTreeMap<String, f64>>>;
+
+/// One `[[stand.hold_lock]]` of a running stand.
+struct HeldLock {
+    path: String,
+    kind: crate::stand_system::LockKind,
+    seconds: u64,
+    after: Option<String>,
+    /// What holds it until the countdown starts (taken by the timer).
+    hold: Option<LockHold>,
+}
+
+enum LockHold {
+    /// The open lock file: an fcntl or flock lock of this process.
+    Fd(std::fs::File),
+    /// The flag file whose creation releases a presence lock.
+    Flag(PathBuf),
+}
+
+/// Now in epoch seconds.
+fn epoch_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Takes an exclusive lock on `file`: a POSIX record lock on the whole file
+/// (`fcntl`) or a BSD one (`flock`), without waiting.
+fn take_lock(file: &std::fs::File, kind: crate::stand_system::LockKind) -> Result<(), String> {
+    use crate::stand_system::LockKind;
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    let r = match kind {
+        LockKind::Flock => unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) },
+        _ => {
+            let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+            fl.l_type = libc::F_WRLCK as _;
+            fl.l_whence = libc::SEEK_SET as _;
+            unsafe { libc::fcntl(fd, libc::F_SETLK, &fl) }
+        }
+    };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
 }
 
 impl Stand {
@@ -1092,6 +1153,11 @@ impl Stand {
         // regression. A scenario's `[stand] env` may still set it.
         env.retain(|(k, _)| k != "QSG_DISTANCEFIELD_ANTIALIASING");
         env.push(("QSG_DISTANCEFIELD_ANTIALIASING".into(), "gray".into()));
+        // Qt's own messages into the window's output (`window.log`), not the
+        // system journal it picks when stderr is not a terminal: `no_warnings`
+        // and `[stand] warnings` read them there.
+        env.retain(|(k, _)| k != "QT_FORCE_STDERR_LOGGING");
+        env.push(("QT_FORCE_STDERR_LOGGING".into(), "1".into()));
         // AppImages the window starts (the bundled waywallen daemon of the deb
         // and rpm packages, /usr/lib/rexon/engine/waywallen.AppImage) cannot
         // mount themselves on the stand: under bubblewrap (no_new_privs) the
@@ -1162,8 +1228,66 @@ impl Stand {
             env.push(("XDG_SESSION_TYPE".into(), "x11".into()));
         }
 
+        // `[[stand.hold_lock]]`: taken now, before the window exists; a
+        // timer releases each once its countdown starts.
+        let mut locks = Vec::new();
+        let mut presence = Vec::new();
+        let mut lock_views = Vec::new();
+        for (i, l) in config.hold_locks.iter().enumerate() {
+            use crate::stand_system::{LockKind, SystemView};
+            let dir = profile.join("locks");
+            std::fs::create_dir_all(&dir).map_err(|e| format!("stand lock: {e}"))?;
+            let kind = l.kind();
+            let hold = match kind {
+                LockKind::File => {
+                    let flag = dir.join(format!("release-{i}"));
+                    presence.push((l.path.clone(), flag.to_string_lossy().into_owned()));
+                    lock_views.push((l.path.clone(), SystemView::Creatable));
+                    LockHold::Flag(flag)
+                }
+                LockKind::Fcntl | LockKind::Flock => {
+                    let file_path = dir.join(format!("lock-{i}"));
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(&file_path)
+                        .map_err(|e| format!("stand lock {}: {e}", l.path))?;
+                    take_lock(&file, kind).map_err(|e| format!("stand lock {}: {e}", l.path))?;
+                    lock_views.push((
+                        l.path.clone(),
+                        SystemView::Bind {
+                            src: file_path.to_string_lossy().into_owned(),
+                            rw: true,
+                        },
+                    ));
+                    LockHold::Fd(file)
+                }
+            };
+            notes.push(format!(
+                "lock {} ({}) held by the stand, released {} s after {}",
+                l.path,
+                kind.word(),
+                l.seconds,
+                l.after
+                    .as_deref()
+                    .map(|a| format!("the step \"{a}\""))
+                    .unwrap_or_else(|| "the window starts".into())
+            ));
+            locks.push(HeldLock {
+                path: l.path.clone(),
+                kind,
+                seconds: l.seconds,
+                after: l.after.clone(),
+                hold: Some(hold),
+            });
+        }
+
         let wrap = match which("bwrap") {
-            Some(bwrap) => bwrap_args(&bwrap, &profile, &runtime, &stub, config, &mut notes)?,
+            Some(bwrap) => bwrap_args(
+                &bwrap, &profile, &runtime, &stub, config, lock_views, &mut notes,
+            )?,
             None => {
                 if !config.share.is_empty() {
                     return Err(
@@ -1173,6 +1297,12 @@ impl Stand {
                 if !config.privileged.is_empty() {
                     return Err(
                         "[[stand.privileged]] needs bubblewrap (bwrap), it is not installed".into(),
+                    );
+                }
+                if config.changes_system() {
+                    return Err(
+                        "[stand] distro, os_release, system_file and hold_lock need bubblewrap (bwrap), it is not installed"
+                            .into(),
                     );
                 }
                 // The seeded store cache is read before the network anyway:
@@ -1206,7 +1336,17 @@ impl Stand {
         if addr.is_empty() {
             return Err("dbus-daemon printed no address".into());
         }
-        env.push(("DBUS_SESSION_BUS_ADDRESS".into(), addr));
+        env.push(("DBUS_SESSION_BUS_ADDRESS".into(), addr.clone()));
+        let tray = if config.tray {
+            let t = crate::tray::serve_watcher(&addr)?;
+            notes.push(
+                "tray: a StatusNotifierWatcher on the stand's session bus (the robot is its host)"
+                    .into(),
+            );
+            Some(t)
+        } else {
+            None
+        };
         Ok(Stand {
             display: format!(":{display}"),
             xvfb,
@@ -1223,7 +1363,51 @@ impl Stand {
             wrap,
             notes,
             linked_logs: Vec::new(),
+            locks,
+            presence,
+            released: Default::default(),
+            tray,
         })
+    }
+
+    /// Starts the countdown of every lock whose `after` is `after` (`None`:
+    /// the locks counted from the window's start); returns a line for the
+    /// journal per lock.
+    fn start_lock_clocks(&mut self, after: Option<&str>) -> Vec<String> {
+        let mut lines = Vec::new();
+        for l in self.locks.iter_mut() {
+            if l.after.as_deref() != after {
+                continue;
+            }
+            let Some(hold) = l.hold.take() else { continue };
+            let (path, secs, released) = (l.path.clone(), l.seconds, self.released.clone());
+            let kind = l.kind;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(secs));
+                match hold {
+                    LockHold::Fd(file) => {
+                        if kind == crate::stand_system::LockKind::Flock {
+                            use std::os::fd::AsRawFd;
+                            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                        }
+                        // Closing the file drops an fcntl lock of this process.
+                        drop(file);
+                    }
+                    LockHold::Flag(flag) => {
+                        let _ = std::fs::write(&flag, "");
+                    }
+                }
+                if let Ok(mut m) = released.lock() {
+                    m.insert(path, epoch_now());
+                }
+            });
+            lines.push(format!(
+                "stand: lock {} ({}) is released in {secs} s",
+                l.path,
+                l.kind.word()
+            ));
+        }
+        lines
     }
 
     /// Starts the stand's own accessibility bus and returns a connection to it.
@@ -1346,6 +1530,16 @@ impl Stand {
         }
         let mut cmd = if self.wrap.is_empty() {
             Command::new(window)
+        } else if !self.presence.is_empty() {
+            // Presence locks live in the sandbox's own overlay: a shell inside
+            // creates and removes them, then becomes the window.
+            let mut c = Command::new(&self.wrap[0]);
+            c.args(&self.wrap[1..])
+                .args(["--", "/bin/sh", "-c"])
+                .arg(crate::stand_system::presence_lock_script(&self.presence))
+                .arg("brighella-locks")
+                .arg(window);
+            c
         } else {
             let mut c = Command::new(&self.wrap[0]);
             c.args(&self.wrap[1..]).arg("--").arg(window);
@@ -1390,13 +1584,14 @@ impl Stand {
     /// to find the stand's library and show the wallpaper. With `[stand]
     /// window` the daemon is left to the application (it starts it, as for a person) and
     /// its output file is linked as `daemon.log`. Every step goes into
-    /// `notes`. Returns the process id of the desktop.
+    /// `notes`. With `[stand] web_page` the application's wallpaper host
+    /// shows the page instead of the daemon (`host.log`). Returns the
+    /// process id of the desktop.
     fn start_desktop(
         &mut self,
         out: &Path,
         config: &sc::StandConfig,
-        client: Option<&Path>,
-        daemon: &Path,
+        shows: Shows,
     ) -> Result<u32, String> {
         let kind = config.desktop.as_deref().ok_or("not a desktop stand")?;
         for (schema, key, value) in ds::settings(kind) {
@@ -1420,8 +1615,12 @@ impl Stand {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
-        match client {
-            Some(client) => {
+        match shows {
+            Shows::Host(_) => {}
+            Shows::Daemon {
+                client: Some(client),
+                ..
+            } => {
                 let displays = self.profile.join("data").join("waywallen").join("displays");
                 std::fs::create_dir_all(&displays).map_err(|e| format!("displays: {e}"))?;
                 std::fs::write(
@@ -1434,7 +1633,7 @@ impl Stand {
                     client.display()
                 ));
             }
-            None => self.notes.push(
+            Shows::Daemon { client: None, .. } => self.notes.push(
                 format!("display client: packaged — no manifest from the stand, the daemon picks what the packages (and {}) give it", app().name()),
             ),
         }
@@ -1489,6 +1688,26 @@ impl Stand {
             ds::DESKTOP_DATA_LIMIT >> 20
         ));
 
+        if let (Shows::Host(host), Some(page)) = (shows, config.web_page.as_deref()) {
+            let page = stand_dirs(&self.profile)
+                .resolve(page)
+                .ok_or_else(|| format!("web_page {page}: not a stand path"))?;
+            let argv = host.argv(&page);
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let child = self
+                .command(&refs)
+                .stdout(log_file(out, "host.log")?)
+                .stderr(log_file(out, "host.log")?)
+                .spawn()
+                .map_err(|e| format!("{}: {e}", host.binary.display()))?;
+            self.desktop.push(child);
+            self.notes
+                .push(format!("wallpaper host: {}", argv.join(" ")));
+            return Ok(owner);
+        }
+        let Shows::Daemon { daemon, .. } = shows else {
+            return Err("the wallpaper host needs [stand] web_page".into());
+        };
         if config.window {
             // The application starts the daemon itself; it names its output.
             let target = app()
@@ -1520,10 +1739,13 @@ impl Stand {
             "--ws-port".into(),
             port.to_string(),
         ];
-        if let Some(engine) = app()
-            .wallpaper_engine()
+        let engine = app().wallpaper_engine();
+        // A fallback daemon (a Flatpak app) runs in a sandbox that does not
+        // see the engine folder: it gets no --plugin.
+        if let Some(engine) = engine
             .engine_dir
             .filter(|e| e.join("plugins").is_dir())
+            .filter(|_| !engine.fallback_daemons.iter().any(|f| f == daemon))
         {
             argv.extend(["--plugin".into(), engine.to_string_lossy().into_owned()]);
         }
@@ -1551,6 +1773,18 @@ impl Stand {
         self.notes.push(format!("wallpaper {wallpaper}: {shown}"));
         Ok(owner)
     }
+}
+
+/// What shows the wallpaper of a desktop stand.
+#[derive(Clone, Copy)]
+enum Shows<'a> {
+    /// The waywallen daemon through the display client (`None`: packaged).
+    Daemon {
+        client: Option<&'a Path>,
+        daemon: &'a Path,
+    },
+    /// The application's wallpaper host showing `[stand] web_page`.
+    Host(&'a WebPageHost),
 }
 
 /// The accessibility bus launcher's interface, as the stand serves it: the
@@ -1927,7 +2161,13 @@ fn wallpaper_daemon() -> Option<PathBuf> {
             return Some(sys);
         }
     }
-    which("waywallen")
+    which("waywallen").or_else(|| {
+        app()
+            .wallpaper_engine()
+            .fallback_daemons
+            .into_iter()
+            .find(|p| p.is_file())
+    })
 }
 
 /// A path of the scenario on the person's machine: `~/` is the real home
@@ -2183,43 +2423,27 @@ fn check_not_recursive(path: &Path, bin: &Path) -> Result<(), String> {
     }
 }
 
-/// The bubblewrap command line: the whole file system as it is, the live
-/// HOME read-only (the stand profile and its runtime folder stay writable),
-/// `[stand] share` bound read-only into the stand profile, and the
-/// [`BLOCKED_COMMANDS`] that exist replaced by the stub — even when called
-/// by absolute path.
-fn bwrap_args(
-    bwrap: &Path,
+/// `[stand] share` as read-only binds `(entry, live path, stand path)`:
+/// a `*` in the last part binds every matching file or folder of the live
+/// side, each on its own (the account number in a cache name). The second
+/// list names what the live side lacks — such a scenario cannot run on this
+/// machine and is skipped.
+fn share_expanded<'a>(
+    share: &'a [String],
+    home: &Path,
     profile: &Path,
-    runtime: &Path,
-    stub: &Path,
-    config: &sc::StandConfig,
-    notes: &mut Vec<String>,
-) -> Result<Vec<String>, String> {
-    let share = &config.share;
-    let s = |p: &Path| p.to_string_lossy().into_owned();
-    let mut a = vec![s(bwrap), "--dev-bind".into(), "/".into(), "/".into()];
-    if config.offline {
-        // X and both buses are reached through socket FILES, which a new
-        // network namespace keeps; only the network goes away.
-        a.push("--unshare-net".into());
-        notes.push("offline: the window has no network (bwrap --unshare-net)".into());
-    }
-    let home = PathBuf::from(std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?);
-    if home.is_dir() {
-        a.extend(["--ro-bind".into(), s(&home), s(&home)]);
-    }
-    for dir in [profile, runtime] {
-        a.extend(["--bind".into(), s(dir), s(dir)]);
-    }
+) -> (Vec<(&'a str, String, String)>, Vec<String>) {
     let live = sc::StandDirs::live(&home.to_string_lossy(), |k| std::env::var(k).ok());
     let binds = sc::share_binds(share, &live, &stand_dirs(profile));
-    // A `*` in the last part: every matching file or folder of the live
-    // side, each bound on its own (the account number in a cache name).
     let mut expanded = Vec::new();
+    let mut missing = Vec::new();
     for (sh, src, dst) in binds {
         let Some((dir, pat)) = src.rsplit_once('/').filter(|(_, p)| p.contains('*')) else {
-            expanded.push((sh, src, dst));
+            if Path::new(&src).exists() {
+                expanded.push((sh, src, dst));
+            } else {
+                missing.push(format!("share {sh}: {src} does not exist"));
+            }
             continue;
         };
         let dst_dir = dst
@@ -2236,17 +2460,51 @@ fn bwrap_args(
             .unwrap_or_default();
         names.sort();
         if names.is_empty() {
-            notes.push(format!("share {sh}: nothing matches in {dir}, skipped"));
+            missing.push(format!("share {sh}: nothing matches in {dir}"));
         }
         for n in names {
             expanded.push((sh, format!("{dir}/{n}"), format!("{dst_dir}/{n}")));
         }
     }
+    (expanded, missing)
+}
+
+/// The bubblewrap command line: the whole file system as it is, the live
+/// HOME read-only (the stand profile and its runtime folder stay writable),
+/// `[stand] share` bound read-only into the stand profile, and the
+/// [`BLOCKED_COMMANDS`] that exist replaced by the stub — even when called
+/// by absolute path.
+fn bwrap_args(
+    bwrap: &Path,
+    profile: &Path,
+    runtime: &Path,
+    stub: &Path,
+    config: &sc::StandConfig,
+    lock_views: Vec<(String, crate::stand_system::SystemView)>,
+    notes: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
+    let share = &config.share;
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let mut a = vec![s(bwrap), "--dev-bind".into(), "/".into(), "/".into()];
+    // The system the window believes it runs on: before every other bind,
+    // so an overlay of a folder never hides a bind made earlier.
+    a.extend(system_views(profile, config, lock_views, notes)?);
+    if config.offline {
+        // X and both buses are reached through socket FILES, which a new
+        // network namespace keeps; only the network goes away.
+        a.push("--unshare-net".into());
+        notes.push("offline: the window has no network (bwrap --unshare-net)".into());
+    }
+    let home = PathBuf::from(std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?);
+    if home.is_dir() {
+        a.extend(["--ro-bind".into(), s(&home), s(&home)]);
+    }
+    for dir in [profile, runtime] {
+        a.extend(["--bind".into(), s(dir), s(dir)]);
+    }
+    let (expanded, missing) = share_expanded(share, &home, profile);
+    notes.extend(missing.into_iter().map(|m| format!("{m}, skipped")));
     for (sh, src, dst) in expanded {
-        if !Path::new(&src).exists() {
-            notes.push(format!("share {sh}: {src} does not exist, skipped"));
-            continue;
-        }
         a.extend(["--ro-bind".into(), src, dst]);
         notes.push(format!("share {sh}: read-only in the stand profile"));
     }
@@ -2280,6 +2538,129 @@ fn bwrap_args(
     a.push("--die-with-parent".into());
     notes.push("bubblewrap: the live HOME is read-only for the window, pkexec/sudo/AUR helpers are stubs, no system bus".into());
     Ok(a)
+}
+
+/// `relaunch`: stops the stand window (its whole process group), wipes and
+/// seeds the profile again unless `keep_profile`, sets `language`, starts
+/// the window and points the session at the new one.
+fn relaunch(
+    st: &mut Stand,
+    session: &Session,
+    config: &sc::StandConfig,
+    language: Option<&str>,
+    keep_profile: bool,
+    a: &Args,
+) -> Result<String, String> {
+    let mut old = st.window.take().ok_or("no window to start again")?;
+    let old_pid = session.app_pid();
+    stop_group(&mut old);
+    if !keep_profile {
+        for d in ["home", "config", "data", "cache", "state"] {
+            let dir = st.profile.join(d);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).map_err(|e| format!("fresh profile: {e}"))?;
+        }
+        let mut notes = Vec::new();
+        app().seed_profile(&stand_dirs(&st.profile), config, &mut notes)?;
+        seed_profile(&st.profile, config, &mut notes)?;
+    }
+    if let Some(l) = language {
+        set_language(&mut st.env, l);
+    }
+    let owner = st.launch(&a.window, &a.out)?;
+    let (bus, pid, win) = find_app(&session.at, Some(owner), None, Duration::from_secs(60)).ok_or(
+        "the window started again did not appear on the accessibility bus in 60 s (see window.log)",
+    )?;
+    let size = if a.keep_size {
+        String::new()
+    } else {
+        format!(", {}", st.resize(pid, config.window_size))
+    };
+    session.replace(bus, pid, win);
+    Ok(format!(
+        "window pid {old_pid} stopped, pid {pid} started{}, {}{size}",
+        language.map(|l| format!(" in {l}")).unwrap_or_default(),
+        if keep_profile {
+            "with the profile it left"
+        } else {
+            "with a fresh profile"
+        }
+    ))
+}
+
+/// The toolkit's warnings in the stand window's output (`window.log` of
+/// `out`) from byte `from` on, but those `allow` excuses.
+fn window_warnings(
+    out: &Path,
+    from: u64,
+    allow: &[String],
+) -> Vec<crate::window_log::WarningFinding> {
+    let bytes = std::fs::read(stand_log(out, "window")).unwrap_or_default();
+    let tail = bytes.get(from as usize..).unwrap_or_default();
+    crate::window_log::find_warnings(&String::from_utf8_lossy(tail), allow)
+}
+
+/// `[stand] distro`/`os_release` and `[[stand.system_file]]` as bubblewrap
+/// arguments: each file written into the profile's `system/` folder and
+/// bound read-only over its system path (`stand_system::system_bind_args`).
+fn system_views(
+    profile: &Path,
+    config: &sc::StandConfig,
+    lock_views: Vec<(String, crate::stand_system::SystemView)>,
+    notes: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
+    use crate::stand_system as ss;
+    let dir = profile.join("system");
+    let mut views: Vec<(String, ss::SystemView)> = lock_views;
+    let write = |name: String, text: &str| -> Result<String, String> {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("stand system files: {e}"))?;
+        let p = dir.join(name);
+        std::fs::write(&p, text).map_err(|e| format!("stand system file: {e}"))?;
+        Ok(p.to_string_lossy().into_owned())
+    };
+    if let Some(text) = config.os_release_text() {
+        let src = write("os-release".into(), &text)?;
+        for p in ss::OS_RELEASE_PATHS {
+            if Path::new(p).exists() {
+                views.push((
+                    p.to_string(),
+                    ss::SystemView::Bind {
+                        src: src.clone(),
+                        rw: false,
+                    },
+                ));
+            }
+        }
+        let id = text
+            .lines()
+            .find_map(|l| l.strip_prefix("ID="))
+            .unwrap_or("?")
+            .trim_matches('"')
+            .to_string();
+        notes.push(format!(
+            "distro: the window reads the os-release of {} (ID={id}) at {}",
+            config.distro.as_deref().unwrap_or("the scenario"),
+            ss::OS_RELEASE_PATHS.join(" and ")
+        ));
+    }
+    for (i, f) in config.system_files.iter().enumerate() {
+        let src = write(format!("file-{i}"), &f.text)?;
+        views.push((f.path.clone(), ss::SystemView::Bind { src, rw: false }));
+        notes.push(format!(
+            "system file {} (read-only, the stand's own)",
+            f.path
+        ));
+    }
+    let args = ss::system_bind_args(&views, &|p| Path::new(p).exists())?;
+    for w in args.windows(2) {
+        if w[0] == "--overlay-src" {
+            notes.push(format!(
+                "{}: a throw-away overlay inside the sandbox (a path below it does not exist here)",
+                w[1]
+            ));
+        }
+    }
+    Ok(args)
 }
 
 impl Drop for Stand {
@@ -2519,9 +2900,11 @@ impl Placement {
 struct Session {
     at: Atspi,
     /// The bus name of the application's accessibility application.
-    app_bus: String,
-    app_pid: u32,
-    main: ObjRef,
+    /// The application's bus name, pid and main window change only when a
+    /// `relaunch` step starts the window again.
+    app_bus: std::cell::RefCell<String>,
+    app_pid: std::cell::Cell<u32>,
+    main: std::cell::RefCell<ObjRef>,
 }
 
 /// Finds the app window: the application that runs the window binary and
@@ -2576,16 +2959,44 @@ fn find_app(
 }
 
 impl Session {
+    fn new(at: Atspi, app_bus: String, app_pid: u32, main: ObjRef) -> Session {
+        Session {
+            at,
+            app_bus: std::cell::RefCell::new(app_bus),
+            app_pid: std::cell::Cell::new(app_pid),
+            main: std::cell::RefCell::new(main),
+        }
+    }
+
+    fn app_bus(&self) -> String {
+        self.app_bus.borrow().clone()
+    }
+
+    fn app_pid(&self) -> u32 {
+        self.app_pid.get()
+    }
+
+    fn main(&self) -> ObjRef {
+        self.main.borrow().clone()
+    }
+
+    /// The window started again (`relaunch`): its new application, pid and
+    /// main window.
+    fn replace(&self, app_bus: String, app_pid: u32, main: ObjRef) {
+        *self.app_bus.borrow_mut() = app_bus;
+        self.app_pid.set(app_pid);
+        *self.main.borrow_mut() = main;
+    }
     /// The showing top-level windows of the application and of the processes it started.
     fn windows(&self) -> Vec<Win> {
         let mut out = Vec::new();
         for app in self.at.apps() {
-            let own = app.0 == self.app_bus;
+            let own = app.0 == self.app_bus();
             let child = !own
                 && self
                     .at
                     .pid_of(&app.0)
-                    .is_some_and(|p| p != self.app_pid && is_descendant(p, self.app_pid));
+                    .is_some_and(|p| p != self.app_pid() && is_descendant(p, self.app_pid()));
             if !own && !child {
                 continue;
             }
@@ -2596,7 +3007,7 @@ impl Session {
                 }
                 let title = self.at.prop_string(&w, IFACE_ACCESSIBLE, "Name");
                 out.push(Win {
-                    main: own && w == self.main,
+                    main: own && w == self.main(),
                     child,
                     active: st & (1u64 << STATE_ACTIVE) != 0,
                     title,
@@ -2615,18 +3026,18 @@ impl Session {
     /// taken first: a toolkit does not always report "active" over AT-SPI.
     fn app_active(&self) -> bool {
         if let Some(pid) = x11_active_pid() {
-            return is_descendant(pid, self.app_pid);
+            return is_descendant(pid, self.app_pid());
         }
         self.windows().iter().any(|w| w.active)
     }
 
     /// The pids of the application and of the processes it started.
     fn family(&self) -> Vec<u32> {
-        let mut pids = vec![self.app_pid];
+        let mut pids = vec![self.app_pid()];
         if let Ok(rd) = std::fs::read_dir("/proc") {
             for e in rd.flatten() {
                 if let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() {
-                    if p != self.app_pid && is_descendant(p, self.app_pid) {
+                    if p != self.app_pid() && is_descendant(p, self.app_pid()) {
                         pids.push(p);
                     }
                 }
@@ -2666,7 +3077,7 @@ impl Session {
                     .output()
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .unwrap_or_default();
-                if fallback.is_none() && pid == self.app_pid {
+                if fallback.is_none() && pid == self.app_pid() {
                     fallback = Some((id.clone(), name.clone()));
                 }
                 if !title.is_empty() && name == title {
@@ -2984,7 +3395,7 @@ impl Driver<'_> {
     /// on the windows of processes the application started (everything there is ours).
     fn own(&self, node: &Node) -> Result<(), String> {
         match &node.obj {
-            Some(o) if o.0 == self.s.app_bus => Ok(()),
+            Some(o) if o.0 == self.s.app_bus() => Ok(()),
             Some(_) if !self.live => Ok(()),
             _ => Err("not an element of the app window".into()),
         }
@@ -3484,12 +3895,7 @@ fn run_audit(a: &Args) -> Result<String, String> {
         let resized = stand.maximize(app_pid);
         stand.notes.push(resized);
     }
-    let session = Session {
-        at,
-        app_bus,
-        app_pid,
-        main: win.clone(),
-    };
+    let session = Session::new(at, app_bus, app_pid, win.clone());
     let mut drv = Driver {
         s: &session,
         policy: Policy::safe(),
@@ -3885,6 +4291,17 @@ struct Run<'a> {
     /// What `remember` steps kept: the area, its picture, and where each log
     /// of the stand ended.
     marks: BTreeMap<String, Mark>,
+    /// When the step being run and the one before it began (`within_seconds`).
+    step_started: Option<Instant>,
+    prev_step_started: Option<Instant>,
+    /// When the stand's locks were released, and when the window started
+    /// (epoch seconds): `called … after_lock`.
+    lock_releases: Option<LockReleases>,
+    started_epoch: f64,
+    /// The stand's tray: the registered items and the session bus address.
+    tray: Option<(crate::tray::Registered, String)>,
+    /// The window's HOME and XDG folders (`file`, `desktop_entry` paths).
+    dirs: sc::StandDirs,
 }
 
 /// What a `remember` step kept.
@@ -3972,7 +4389,7 @@ impl Run<'_> {
             }
         }
         for app in self.s.at.apps() {
-            if app.0 == self.s.app_bus {
+            if app.0 == self.s.app_bus() {
                 continue;
             }
             let app_name = self.s.at.prop_string(&app, IFACE_ACCESSIBLE, "Name");
@@ -4733,11 +5150,11 @@ impl Run<'_> {
         }
         let xdotool = which("xdotool")
             .ok_or("no `xdotool`: the app windows cannot be found for a screenshot")?;
-        let mut pids = vec![self.s.app_pid];
+        let mut pids = vec![self.s.app_pid()];
         if let Ok(rd) = std::fs::read_dir("/proc") {
             for e in rd.flatten() {
                 if let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() {
-                    if p != self.s.app_pid && is_descendant(p, self.s.app_pid) {
+                    if p != self.s.app_pid() && is_descendant(p, self.s.app_pid()) {
                         pids.push(p);
                     }
                 }
@@ -4861,7 +5278,7 @@ impl Run<'_> {
         loop {
             let rect = match &node {
                 Some(n) => self.s.at.extents(n),
-                None => self.s.at.extents_of(&self.s.main),
+                None => self.s.at.extents_of(&self.s.main()),
             }
             .ok_or_else(|| Outcome::Fail("the toolkit gave no rectangle to compare".into()))?;
             self.keep_desktop_below();
@@ -4965,7 +5382,7 @@ impl Run<'_> {
     fn seen(&self, showing_only: bool) -> Vec<sc::Seen> {
         self.s
             .at
-            .walk(&self.s.main, showing_only)
+            .walk(&self.s.main(), showing_only)
             .iter()
             .map(|n| sc::Seen {
                 depth: n.depth,
@@ -5293,6 +5710,7 @@ impl Run<'_> {
                 rgb,
                 threshold,
                 share,
+                absent,
             } => {
                 let want = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
                 let t = Instant::now();
@@ -5304,18 +5722,27 @@ impl Run<'_> {
                     };
                     looks += 1;
                     let got = visual_compare::color_share(&now, *rgb, *threshold);
-                    if got >= *share || t.elapsed() >= s.timeout {
+                    // Present: poll until it is there. Absent: look until the
+                    // timeout, fail at the first look where it covers too much.
+                    let good = if *absent { got < *share } else { got >= *share };
+                    let done = if *absent {
+                        !good || t.elapsed() >= s.timeout
+                    } else {
+                        good || t.elapsed() >= s.timeout
+                    };
+                    if done {
                         let pic = self.keep(&slug, "area", &now);
                         let seen = format!(
-                            "{:.1} % of the area is {want} (±{threshold}; wanted {:.1} %), mostly {}; after {:.1} s, {looks} look(s); see {pic}",
+                            "{:.1} % of the area is {want} (±{threshold}; wanted {} {:.1} %), mostly {}; after {:.1} s, {looks} look(s); see {pic}",
                             got * 100.0,
+                            if *absent { "below" } else { "at least" },
                             share * 100.0,
                             visual_compare::dominant_color(&now)
                                 .map(|c| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
                                 .unwrap_or_else(|| "nothing".into()),
                             t.elapsed().as_secs_f64()
                         );
-                        return if got >= *share {
+                        return if good {
                             Outcome::Pass(seen)
                         } else {
                             Outcome::Fail(seen)
@@ -5492,6 +5919,7 @@ impl Run<'_> {
                 target,
                 gone: true,
                 hold,
+                ..
             } if !hold.is_zero() => {
                 // Gone, and staying gone for `hold`; a comeback starts the
                 // watch again, all within the step's timeout.
@@ -5525,6 +5953,46 @@ impl Run<'_> {
                             target.describe()
                         ));
                     }
+                }
+            }
+            Action::Wait {
+                target,
+                gone: false,
+                within: Some(within),
+                ..
+            } => {
+                // Counted from the start of the step before (the press that
+                // should bring the element at once), its settle included.
+                let since = self.prev_step_started.unwrap_or_else(Instant::now);
+                let left = within
+                    .saturating_sub(since.elapsed())
+                    .max(Duration::from_millis(300));
+                match self.wait_for(target, false, left) {
+                    Ok(Some((n, c))) => {
+                        let at = since.elapsed();
+                        if at > *within + Duration::from_millis(300) {
+                            Outcome::Fail(format!(
+                                "{} came {:.1} s after the previous step began, later than {:.1} s",
+                                n.short(),
+                                at.as_secs_f64(),
+                                within.as_secs_f64()
+                            ))
+                        } else {
+                            Outcome::Pass(format!(
+                                "{} {} — {:.1} s after the previous step began (at most {:.1} s)",
+                                n.short(),
+                                ctx(&c),
+                                at.as_secs_f64(),
+                                within.as_secs_f64()
+                            ))
+                        }
+                    }
+                    Ok(None) => Outcome::Fail("internal: the element was not returned".into()),
+                    Err(Outcome::Fail(m)) => Outcome::Fail(format!(
+                        "not within {:.1} s after the previous step began: {m}",
+                        within.as_secs_f64()
+                    )),
+                    Err(o) => o,
                 }
             }
             Action::Wait { target, gone, .. } => match self.wait_for(target, *gone, s.timeout) {
@@ -5624,7 +6092,7 @@ impl Run<'_> {
                 }
             }
             Action::Order { names, first } => {
-                let nodes = self.s.at.walk(&self.s.main, true);
+                let nodes = self.s.at.walk(&self.s.main(), true);
                 // Positions of the cards (list items): the grid publishes its
                 // delegates in creation order, not in the order shown.
                 let views: Vec<NodeView> = nodes
@@ -5652,7 +6120,7 @@ impl Run<'_> {
                 let placed: Vec<sc::Placed> = self
                     .s
                     .at
-                    .walk(&self.s.main, true)
+                    .walk(&self.s.main(), true)
                     .iter()
                     .filter_map(|n| {
                         let rect = self.s.at.extents(n)?;
@@ -5757,6 +6225,11 @@ impl Run<'_> {
                 min_colors,
                 max_share,
             } => self.not_blank(s, target, *min_colors, *max_share),
+            Action::FullText {
+                target,
+                min,
+                tooltip,
+            } => self.full_text(s, target, *min, *tooltip),
             Action::Shot => Outcome::Pass(String::new()),
             Action::Compare {
                 region,
@@ -5769,6 +6242,48 @@ impl Run<'_> {
             }
             Action::Note(m) => Outcome::Pass(format!("NOTE: {m}")),
             Action::Journal { window } => self.journal(s, *window),
+            Action::Called {
+                contains,
+                gone,
+                after_lock,
+            } => self.called(s, contains, *gone, after_lock.as_deref()),
+            Action::Relaunch { .. } => {
+                Outcome::Fail("internal: relaunch is run by the scenario loop".into())
+            }
+            Action::Tray { item, menu, names } => self.tray(s, item, menu, names, settle),
+            Action::File {
+                path,
+                contains,
+                gone,
+                min_count,
+            } => self.file_step(s, path, contains, *gone, *min_count),
+            Action::DesktopEntry {
+                path,
+                keys,
+                language,
+                except,
+            } => self.desktop_entry(s, path, keys, language.as_deref(), except),
+            Action::NoWarnings { allow, since } => {
+                let from = since
+                    .as_ref()
+                    .and_then(|m| self.marks.get(m))
+                    .and_then(|m| m.logs.get("window").copied())
+                    .unwrap_or(0);
+                let found = window_warnings(&self.out, from, allow);
+                if found.is_empty() {
+                    return Outcome::Pass("none".into());
+                }
+                let file = format!("{}-warnings.txt", sc::file_slug(self.step_no, &s.label));
+                let _ = std::fs::write(
+                    self.out.join(&file),
+                    crate::window_log::describe(&found) + "\n",
+                );
+                Outcome::Fail(format!(
+                    "{} warning(s), see {file}: {}",
+                    found.len(),
+                    short(&found[0].line, 200)
+                ))
+            }
             Action::HomePaths { window } => self.home_paths(s, *window),
             Action::Untranslated { window, allow } => self.untranslated(s, *window, allow),
             Action::Fits {
@@ -5782,7 +6297,7 @@ impl Run<'_> {
                 // may report no rectangle at all).
                 let mut seen = Vec::new();
                 let mut moving = Vec::new();
-                for n in self.s.at.walk(&self.s.main, true) {
+                for n in self.s.at.walk(&self.s.main(), true) {
                     if n.role != "scroll bar" || !n.actions.iter().any(|a| a == "Increase") {
                         continue;
                     }
@@ -5829,7 +6344,7 @@ impl Run<'_> {
                     .s
                     .at
                     .extents(&Node {
-                        obj: Some(self.s.main.clone()),
+                        obj: Some(self.s.main()),
                         ..Default::default()
                     })
                     .map(|(_, _, w, h)| format!(" ({w}×{h})"))
@@ -5878,6 +6393,452 @@ impl Run<'_> {
         }
     }
 
+    /// The real path of a step's `path` (the window's folders) and the files
+    /// that match it now (a `*` in the last part: every match, sorted).
+    fn step_files(&self, path: &str) -> (String, Vec<PathBuf>) {
+        let real = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            // Checked by the parse; a `*` resolves like any character.
+            self.dirs.resolve(path).unwrap_or_else(|| path.to_string())
+        };
+        let found = match real.rsplit_once('/') {
+            Some((dir, pat)) if pat.contains('*') => {
+                let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+                    .map(|rd| {
+                        rd.flatten()
+                            .filter(|e| sc::name_matches(pat, &e.file_name().to_string_lossy()))
+                            .map(|e| e.path())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                v.sort();
+                v
+            }
+            _ => {
+                let p = PathBuf::from(&real);
+                if p.symlink_metadata().is_ok() {
+                    vec![p]
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        (real, found)
+    }
+
+    /// `file`: see [`Action::File`].
+    fn file_step(
+        &mut self,
+        s: &Step,
+        path: &str,
+        contains: &[String],
+        gone: bool,
+        min_count: Option<usize>,
+    ) -> Outcome {
+        let want = min_count.unwrap_or(1);
+        let t0 = Instant::now();
+        loop {
+            let (real, found) = self.step_files(path);
+            let names = || {
+                found
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if gone {
+                if found.is_empty() {
+                    return Outcome::Pass(format!("{real}: not there"));
+                }
+            } else {
+                let good: Vec<&PathBuf> = found
+                    .iter()
+                    .filter(|p| {
+                        contains.is_empty() || {
+                            let text = std::fs::read(p)
+                                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                .unwrap_or_default();
+                            contains.iter().all(|c| text.contains(c.as_str()))
+                        }
+                    })
+                    .collect();
+                if good.len() >= want {
+                    return Outcome::Pass(format!(
+                        "{} file(s): {}",
+                        good.len(),
+                        good.iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
+            if t0.elapsed() >= s.timeout {
+                return Outcome::Fail(if gone {
+                    format!(
+                        "still there after {:.0} s: {}",
+                        s.timeout.as_secs_f64(),
+                        names()
+                    )
+                } else if found.is_empty() {
+                    format!("{real}: no such file in {:.0} s", s.timeout.as_secs_f64())
+                } else if !contains.is_empty() {
+                    format!(
+                        "{} file(s) but fewer than {want} with \"{}\": {}",
+                        found.len(),
+                        contains.join("\" + \""),
+                        names()
+                    )
+                } else {
+                    format!("{} file(s), {want} wanted: {}", found.len(), names())
+                });
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// `desktop_entry`: see [`Action::DesktopEntry`].
+    fn desktop_entry(
+        &mut self,
+        s: &Step,
+        path: &str,
+        keys: &[String],
+        language: Option<&str>,
+        except: &[String],
+    ) -> Outcome {
+        use crate::desktop_entry as de;
+        let t0 = Instant::now();
+        let (real, found) = loop {
+            let (real, found) = self.step_files(path);
+            if !found.is_empty() || t0.elapsed() >= s.timeout {
+                break (real, found);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        if found.is_empty() {
+            return Outcome::Fail(format!("{real}: no such file"));
+        }
+        let runs = |p: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let exec = |q: &Path| {
+                q.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            };
+            if p.contains('/') {
+                exec(Path::new(&self.dirs.expand(p)))
+            } else {
+                which(p).is_some_and(|q| exec(&q))
+            }
+        };
+        let validator = which("desktop-file-validate");
+        let mut bad = Vec::new();
+        let mut report = Vec::new();
+        for f in &found {
+            let text = match std::fs::read_to_string(f) {
+                Ok(t) => t,
+                Err(e) => {
+                    bad.push(format!("{}: {e}", f.display()));
+                    continue;
+                }
+            };
+            let mut issues = match de::parse(&text) {
+                Ok(entry) => de::problems(&entry, keys, language, &runs),
+                Err(e) => vec![e],
+            };
+            let mut excused = Vec::new();
+            let mut warnings = Vec::new();
+            if let Some(v) = &validator {
+                if let Ok(o) = Command::new(v).arg(f).output() {
+                    let (errors, warns) = de::validate_output(&format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    ));
+                    issues.extend(errors);
+                    warnings = warns;
+                }
+            }
+            issues.retain(|i| {
+                let known = except.iter().any(|e| i.contains(e.as_str()));
+                if known {
+                    excused.push(i.clone());
+                }
+                !known
+            });
+            report.push(format!(
+                "{}: {}{}{}",
+                f.display(),
+                if issues.is_empty() {
+                    "ok".to_string()
+                } else {
+                    issues.join("; ")
+                },
+                if warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (validator warnings: {})", warnings.join("; "))
+                },
+                if excused.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (excused: {})", excused.join("; "))
+                }
+            ));
+            if !issues.is_empty() {
+                bad.push(format!("{}: {}", f.display(), issues.join("; ")));
+            }
+        }
+        let file = format!("{}-desktop.txt", sc::file_slug(self.step_no, &s.label));
+        let _ = std::fs::write(self.out.join(&file), report.join("\n") + "\n");
+        let checked = format!(
+            "{} shortcut(s){}",
+            found.len(),
+            if validator.is_some() {
+                ", desktop-file-validate"
+            } else {
+                ", no desktop-file-validate here"
+            }
+        );
+        if bad.is_empty() {
+            Outcome::Pass(format!("{checked}: ok ({file})"))
+        } else {
+            Outcome::Fail(format!("{checked}: {}", bad.join(" | ")))
+        }
+    }
+
+    /// `tray`: finds the window's item in the stand's tray (waiting up to the
+    /// step's timeout for it to register), writes it and its menu into
+    /// `NN-<step>-tray.txt`, then clicks the menu entry `menu`, checks the
+    /// entries `names`, or activates the item.
+    fn tray(
+        &mut self,
+        s: &Step,
+        item: &[String],
+        menu: &[String],
+        names: &[String],
+        settle: Duration,
+    ) -> Outcome {
+        use crate::tray as tr;
+        let Some((reg, addr)) = self.tray.clone() else {
+            return Outcome::Fail("no tray on the stand ([stand] tray = true)".into());
+        };
+        let conn = match zbus::blocking::connection::Builder::address(addr.as_str())
+            .and_then(|b| b.build())
+        {
+            Ok(c) => c,
+            Err(e) => return Outcome::Fail(format!("the stand's session bus: {e}")),
+        };
+        let t0 = Instant::now();
+        let (found, seen) = loop {
+            let keys = reg.lock().map(|k| k.clone()).unwrap_or_default();
+            let items: Vec<tr::Item> = keys.iter().map(|k| tr::read_item(&conn, k)).collect();
+            if let Some(it) = items.iter().find(|i| i.matches(item)) {
+                break (Some(it.clone()), items);
+            }
+            if t0.elapsed() >= s.timeout {
+                break (None, items);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        };
+        let Some(it) = found else {
+            return Outcome::Fail(if seen.is_empty() {
+                format!(
+                    "no icon registered in the tray in {:.0} s",
+                    s.timeout.as_secs_f64()
+                )
+            } else {
+                format!(
+                    "no tray icon {}; there: {}",
+                    item.join(" | "),
+                    seen.iter()
+                        .map(tr::Item::describe)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            });
+        };
+        let entries = if it.menu.is_some() {
+            tr::read_menu(&conn, &it)
+        } else {
+            Err("the item has no menu".to_string())
+        };
+        let file = format!("{}-tray.txt", sc::file_slug(self.step_no, &s.label));
+        let _ = std::fs::write(
+            self.out.join(&file),
+            format!(
+                "{}\n\nmenu:\n{}",
+                it.describe(),
+                match &entries {
+                    Ok(es) => tr::describe_menu(es),
+                    Err(e) => format!("({e})\n"),
+                }
+            ),
+        );
+        if !menu.is_empty() {
+            let es = match entries {
+                Ok(es) => es,
+                Err(e) => return Outcome::Fail(format!("{}: {e}", it.describe())),
+            };
+            // Open the submenus on the way, as a person's pointer does.
+            let mut level = es.as_slice();
+            for (i, label) in menu.iter().enumerate() {
+                let Some(e) = tr::find_entry(level, std::slice::from_ref(label)) else {
+                    return Outcome::Fail(format!(
+                        "no entry \"{}\" in the tray menu (see {file})",
+                        menu[..=i].join(" → ")
+                    ));
+                };
+                if i + 1 < menu.len() {
+                    tr::about_to_show(&conn, &it, e.id);
+                    level = &e.children;
+                    continue;
+                }
+                if !e.enabled {
+                    return Outcome::Fail(format!(
+                        "the tray menu entry \"{}\" is disabled",
+                        menu.join(" → ")
+                    ));
+                }
+                if let Err(why) = sc::action_allowed(
+                    "menu item",
+                    &e.label,
+                    "tray",
+                    sc::Intent::Action,
+                    "Press",
+                    &self.drv.policy,
+                ) {
+                    return Outcome::Fail(format!("refused: tray menu \"{}\": {why}", e.label));
+                }
+                if let Err(err) = tr::click(&conn, &it, e.id) {
+                    return Outcome::Fail(err);
+                }
+                self.drv.log(format!(
+                    "tray: clicked the menu entry \"{}\" of {}",
+                    menu.join(" → "),
+                    it.describe()
+                ));
+                std::thread::sleep(settle);
+                return Outcome::Pass(format!("clicked \"{}\" ({file})", menu.join(" → ")));
+            }
+            unreachable!("menu is not empty");
+        }
+        if !names.is_empty() {
+            let es = match entries {
+                Ok(es) => es,
+                Err(e) => return Outcome::Fail(format!("{}: {e}", it.describe())),
+            };
+            fn anywhere(es: &[tr::MenuEntry], n: &str) -> bool {
+                es.iter().any(|e| {
+                    (e.visible && !e.separator && sc::same_name(&e.label, n))
+                        || anywhere(&e.children, n)
+                })
+            }
+            let missing: Vec<&String> = names.iter().filter(|n| !anywhere(&es, n)).collect();
+            return if missing.is_empty() {
+                Outcome::Pass(format!("the menu has {} ({file})", names.join(", ")))
+            } else {
+                Outcome::Fail(format!(
+                    "the tray menu lacks {} (see {file})",
+                    missing
+                        .iter()
+                        .map(|m| format!("\"{m}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            };
+        }
+        if let Err(e) = tr::poke(&conn, &it, "Activate", (STAND_W as i32 - 16, 16)) {
+            return Outcome::Fail(format!("{}: {e}", it.describe()));
+        }
+        self.drv
+            .log(format!("tray: activated {} (a left click)", it.describe()));
+        std::thread::sleep(settle);
+        Outcome::Pass(format!("activated {} ({file})", it.describe()))
+    }
+
+    /// `called`: a blocked call with every word of `contains` (or none, with
+    /// `gone`) in the stand's journal of blocked calls; with `after_lock`,
+    /// made after that lock was released.
+    fn called(
+        &mut self,
+        s: &Step,
+        contains: &[String],
+        gone: bool,
+        after_lock: Option<&str>,
+    ) -> Outcome {
+        let Some(log) = self.blocked_log.clone() else {
+            return Outcome::Fail("no stand: blocked calls exist only there".into());
+        };
+        let t0 = self.started_epoch;
+        let rel = |t: Option<f64>| {
+            t.map(|t| format!("+{:.1} s", t - t0))
+                .unwrap_or_else(|| "at an unknown time".into())
+        };
+        let start = Instant::now();
+        loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let found = crate::stand_system::calls_with(&text, contains);
+            let all = text.lines().filter(|l| !l.trim().is_empty()).count();
+            if gone {
+                return if found.is_empty() {
+                    Outcome::Pass(format!("none of the {all} blocked call(s) has it"))
+                } else {
+                    Outcome::Fail(format!(
+                        "called: {}",
+                        found
+                            .iter()
+                            .map(|(t, l)| format!("{} {}", rel(*t), short(l, 160)))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ))
+                };
+            }
+            if let Some((t, line)) = found.first() {
+                let what = format!("{} {}", rel(*t), short(line, 200));
+                let Some(path) = after_lock else {
+                    return Outcome::Pass(what);
+                };
+                let released = self
+                    .lock_releases
+                    .as_ref()
+                    .and_then(|m| m.lock().ok().and_then(|m| m.get(path).copied()));
+                return match (released, t) {
+                    (None, _) => Outcome::Fail(format!(
+                        "{what} — while {path} was still held (not released yet)"
+                    )),
+                    (Some(_), None) => {
+                        Outcome::Fail(format!("{what} — the call has no time to compare"))
+                    }
+                    (Some(r), Some(t)) if *t + 0.05 < r => Outcome::Fail(format!(
+                        "{what} — before {path} was released ({})",
+                        rel(Some(r))
+                    )),
+                    (Some(r), Some(_)) => Outcome::Pass(format!(
+                        "{what} — after {path} was released ({})",
+                        rel(Some(r))
+                    )),
+                };
+            }
+            if start.elapsed() >= s.timeout {
+                return Outcome::Fail(format!(
+                    "no blocked call with \"{}\" in {:.0} s ({all} call(s) in all{})",
+                    contains.join("\" + \""),
+                    s.timeout.as_secs_f64(),
+                    if all == 0 {
+                        String::new()
+                    } else {
+                        format!(": {}", short(text.lines().last().unwrap_or_default(), 160))
+                    }
+                ));
+            }
+            // A call the window makes while it waits is still seen by the
+            // password door (written into the actions list).
+            let _ = self.password_prompt();
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
     /// The stand's screen read with tesseract (see `sc::parse_ocr_tsv`). The
     /// picture is enlarged three times and made grey: light text on the
     /// dark theme reads best inverted (the button labels on a tinted
@@ -5901,7 +6862,7 @@ impl Run<'_> {
             .ok_or("OCR reads the stand's screen only")?;
         let import = which("import").ok_or("no `import` (ImageMagick): nothing to read")?;
         let magick = which("magick").ok_or("no `magick` (ImageMagick): nothing to read")?;
-        let tesseract = which("tesseract").ok_or("no `tesseract`: OCR steps cannot run")?;
+        let (tesseract, dir, languages) = self.tesseract()?;
         let raw = self.out.join(".ocr-screen.png");
         let prepared = self.out.join(".ocr-prepared.png");
         let st = Command::new(&import)
@@ -5913,27 +6874,6 @@ impl Run<'_> {
         if !st.success() {
             return Err(format!("`import` failed ({st})"));
         }
-        let home = std::env::var("HOME").unwrap_or_default();
-        let dir = env_var("TESSDATA_DIR").map(PathBuf::from).or_else(|| {
-            let p = Path::new(&home).join(format!(".cache/{}/tessdata", app().id()));
-            p.join("eng.traineddata").exists().then_some(p)
-        });
-        let installed: Vec<String> = std::fs::read_dir(
-            dir.clone()
-                .unwrap_or_else(|| PathBuf::from("/usr/share/tessdata")),
-        )
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .strip_suffix(".traineddata")
-                        .map(str::to_string)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-        let languages = sc::ocr_languages(&self.language, &installed);
         // Three reads, merged: the inverted grey picture with raised contrast
         // reads text on the plain background, a hard threshold reads the
         // captions over wallpaper previews (measured on the stand: each
@@ -5981,6 +6921,322 @@ impl Run<'_> {
         }
         let _ = std::fs::remove_file(&raw);
         Ok(lines)
+    }
+
+    /// tesseract, its model folder (`None`: the system one) and the
+    /// languages to read in (the window's language and English).
+    fn tesseract(&self) -> Result<(PathBuf, Option<PathBuf>, String), String> {
+        let tesseract = which("tesseract").ok_or("no `tesseract`: OCR steps cannot run")?;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let dir = env_var("TESSDATA_DIR").map(PathBuf::from).or_else(|| {
+            let p = Path::new(&home).join(format!(".cache/{}/tessdata", app().id()));
+            p.join("eng.traineddata").exists().then_some(p)
+        });
+        let installed: Vec<String> = std::fs::read_dir(
+            dir.clone()
+                .unwrap_or_else(|| PathBuf::from("/usr/share/tessdata")),
+        )
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .strip_suffix(".traineddata")
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+        let languages = sc::ocr_languages(&self.language, &installed);
+        Ok((tesseract, dir, languages))
+    }
+
+    /// The text of a small picture (one element's rectangle) read with
+    /// tesseract as a block of lines, once per preparation of the picture
+    /// (see `ocr_read`: inverted grey, a hard threshold, plain grey), each
+    /// read with its lines joined by a space.
+    fn ocr_picture(&self, pic: &visual_compare::Rgba, slug: &str) -> Result<Vec<String>, String> {
+        let magick = which("magick").ok_or("no `magick` (ImageMagick): nothing to read")?;
+        let (tesseract, dir, languages) = self.tesseract()?;
+        let raw = self.out.join(format!(".{slug}-ocr.png"));
+        let prepared = self.out.join(format!(".{slug}-ocr-prepared.png"));
+        visual_compare::save(pic, &raw)?;
+        let mut reads = Vec::new();
+        for filter in [
+            &["-negate", "-level", "20%,80%"][..],
+            &["-threshold", "70%", "-negate"][..],
+            &["-level", "20%,80%"][..],
+        ] {
+            // Four times larger, with a margin of the corner colour: tesseract
+            // reads small interface text poorly and wants room around it.
+            let st = Command::new(&magick)
+                .arg(&raw)
+                .args(["-colorspace", "Gray", "-resize", "400%"])
+                .args(filter)
+                .args(["-bordercolor", "%[pixel:p{0,0}]", "-border", "24"])
+                .arg(&prepared)
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !st.success() {
+                let _ = std::fs::remove_file(&raw);
+                return Err(format!("`magick` failed ({st})"));
+            }
+            let mut cmd = Command::new(&tesseract);
+            cmd.arg(&prepared).arg("-");
+            if let Some(dir) = &dir {
+                cmd.arg("--tessdata-dir").arg(dir);
+            }
+            let o = cmd
+                .args(["-l", &languages, "--psm", "6"])
+                .stderr(Stdio::null())
+                .output()
+                .map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(&prepared);
+            if o.status.success() {
+                let text = String::from_utf8_lossy(&o.stdout);
+                reads.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+        }
+        let _ = std::fs::remove_file(&raw);
+        Ok(reads)
+    }
+
+    /// A `full_text` step: every element `target` selects is brought wholly
+    /// into view (a card below the fold is scrolled to, as a press does —
+    /// each of the names in turn), cropped from the stand's screen by its
+    /// rectangle and read; the reads are judged by [`sc::judge_reading`],
+    /// again within the timeout while the page is still being laid out. With
+    /// `tooltip`, an element still cut at the end is hovered: a tool tip with
+    /// its whole name lets it pass. The pictures of the cut ones are kept.
+    fn full_text(&mut self, s: &Step, target: &Target, min: usize, tooltip: bool) -> Outcome {
+        let slug = sc::file_slug(self.step_no, &s.label);
+        let t0 = Instant::now();
+        loop {
+            let last = t0.elapsed() >= s.timeout;
+            let (whole, cut, missing) = match self.read_targets(target, &slug) {
+                Ok(r) => r,
+                Err(e) => return Outcome::Fail(e),
+            };
+            let seen = whole.len() + cut.len();
+            let short = seen < min || !missing.is_empty();
+            if !short && cut.is_empty() {
+                return Outcome::Pass(format!("{seen} whole on screen: {}", whole.join(", ")));
+            }
+            if !last {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+            if short {
+                return Outcome::Fail(format!(
+                    "{seen} on screen, at least {min} wanted{}: {}",
+                    if missing.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (none of \"{}\")", missing.join("\", \""))
+                    },
+                    target.describe()
+                ));
+            }
+            let mut bad = Vec::new();
+            let mut helped = Vec::new();
+            for (k, (node, said, pic)) in cut.iter().enumerate() {
+                let f = self.keep(&slug, &format!("cut-{k}"), pic);
+                self.drv.log(format!("{}: {said}; {f}", node.short()));
+                let verdict = if tooltip {
+                    match self.tooltip_of(node) {
+                        Ok(true) => {
+                            helped.push(format!(
+                                "\"{}\" ({said}; the tool tip says it whole)",
+                                node.name
+                            ));
+                            continue;
+                        }
+                        Ok(false) => format!("{said}, and no tool tip with the whole name"),
+                        Err(e) => format!("{said}; the tool tip not checked: {e}"),
+                    }
+                } else {
+                    said.clone()
+                };
+                bad.push(format!("\"{}\": {verdict}; see {f}", node.name));
+            }
+            return if bad.is_empty() {
+                Outcome::Pass(format!(
+                    "{} whole on screen ({}); cut, with a tool tip: {}",
+                    whole.len(),
+                    whole.join(", "),
+                    helped.join(", ")
+                ))
+            } else {
+                Outcome::Fail(format!(
+                    "{} of {seen} not whole on screen: {}",
+                    bad.len(),
+                    bad.join("; ")
+                ))
+            };
+        }
+    }
+
+    /// One look of `full_text`: the elements `target` selects, each of its
+    /// names first waited for and scrolled to; every match brought wholly
+    /// into view, then read. Returns the whole ones (described), the cut
+    /// ones (what was read, the picture) and the names not found at all.
+    #[allow(clippy::type_complexity)]
+    fn read_targets(
+        &mut self,
+        target: &Target,
+        slug: &str,
+    ) -> Result<
+        (
+            Vec<String>,
+            Vec<(Node, String, visual_compare::Rgba)>,
+            Vec<String>,
+        ),
+        String,
+    > {
+        let tmp = self.out.join(format!("{slug}-screen.png"));
+        let parts: Vec<Target> = if target.name.len() > 1 {
+            target
+                .name
+                .iter()
+                .map(|n| Target {
+                    name: vec![n.clone()],
+                    ..target.clone()
+                })
+                .collect()
+        } else {
+            vec![target.clone()]
+        };
+        let (mut whole, mut cut) = (Vec::new(), Vec::new());
+        // Read once each, by the element itself: scrolling moves rectangles.
+        let mut done: Vec<ObjRef> = Vec::new();
+        let mut places: Vec<(String, (i32, i32, i32, i32))> = Vec::new();
+        let mut seen = vec![false; parts.len()];
+        // Scrolling to one name may bring another's card into view (its
+        // first match was the large title above the grid): look again
+        // while a pass finds something new.
+        for _pass in 0..3 {
+            let before = done.len();
+            for (i, part) in parts.iter().enumerate() {
+                if !matches!(
+                    self.wait_for(part, false, Duration::from_secs(3)),
+                    Ok(Some(_))
+                ) {
+                    continue;
+                }
+                seen[i] = true;
+                for (node, ctx) in self.s.find(part) {
+                    let Some(obj) = node.obj.clone() else {
+                        continue;
+                    };
+                    if done.contains(&obj) {
+                        continue;
+                    }
+                    let node = self.wholly_in_view(part, node, &ctx);
+                    self.keep_desktop_below();
+                    let Some((x, y, w, h)) = self.s.at.extents(&node) else {
+                        continue;
+                    };
+                    // The same element may come back under another reference
+                    // in a later pass: its name and place tell it too.
+                    if w <= 0 || h <= 0 || places.contains(&(node.name.clone(), (x, y, w, h))) {
+                        continue;
+                    }
+                    places.push((node.name.clone(), (x, y, w, h)));
+                    done.push(obj);
+                    let screen = self.capture_screen(&tmp)?;
+                    // Two pixels around: the antialiased edges of the letters.
+                    let r = visual_compare::Rect {
+                        x: x as i64 - 2,
+                        y: y as i64 - 2,
+                        w: w as i64 + 4,
+                        h: h as i64 + 4,
+                    };
+                    let pic = visual_compare::crop(&screen, r)
+                        .map_err(|e| format!("{}: {e}", node.short()))?;
+                    let reads = self.ocr_picture(&pic, &format!("{slug}-{}", done.len()))?;
+                    let judged: Vec<sc::Reading> = reads
+                        .iter()
+                        .map(|r| sc::judge_reading(&node.name, r))
+                        .collect();
+                    if judged.contains(&sc::Reading::Whole) {
+                        whole.push(format!("\"{}\" {w}x{h}", node.name));
+                        continue;
+                    }
+                    let said = match judged.iter().position(|j| *j == sc::Reading::Cut) {
+                        Some(i) => format!("cut: reads \"{}\"", reads[i]),
+                        None => format!(
+                            "not read: {}",
+                            reads
+                                .iter()
+                                .map(|r| format!("\"{r}\""))
+                                .collect::<Vec<_>>()
+                                .join(" / ")
+                        ),
+                    };
+                    cut.push((node.clone(), format!("{said} in {w}x{h} at {x},{y}"), pic));
+                }
+            }
+            if done.len() == before {
+                break;
+            }
+        }
+        let missing = parts
+            .iter()
+            .zip(&seen)
+            .filter(|(_, s)| !**s)
+            .map(|(p, _)| p.name.first().cloned().unwrap_or_else(|| p.describe()))
+            .collect();
+        let _ = std::fs::remove_file(&tmp);
+        Ok((whole, cut, missing))
+    }
+
+    /// Hovers the middle of `node` on the stand and waits up to 3 s for a
+    /// tool tip whose name is the node's own; the pointer is then moved to
+    /// the screen's corner.
+    fn tooltip_of(&mut self, node: &Node) -> Result<bool, String> {
+        let d = self.display.clone().ok_or("the stand only")?;
+        let xdotool = which("xdotool").ok_or("no xdotool: the robot cannot hover")?;
+        let (x, y, w, h) = self.s.at.extents(node).ok_or("no rectangle")?;
+        let hover = |px: i32, py: i32| {
+            Command::new(&xdotool)
+                .args(["mousemove", &px.to_string(), &py.to_string()])
+                .env("DISPLAY", &d)
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        // From outside first: a hover handler wants the pointer to come in.
+        if !hover(0, 0) || !hover(x + w / 2, y + h / 2) {
+            return Err("xdotool mousemove failed".into());
+        }
+        let tip = Target {
+            name: vec![node.name.clone()],
+            role: vec!["tool tip".into()],
+            window: WindowSel::Any,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let mut seen = false;
+        while t0.elapsed() < Duration::from_secs(3) {
+            if !self.s.find(&tip).is_empty() {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.drv.log(format!(
+            "stand: hover {},{} over {}: {}",
+            x + w / 2,
+            y + h / 2,
+            node.short(),
+            if seen {
+                "the tool tip with its name"
+            } else {
+                "no such tool tip"
+            }
+        ));
+        hover(0, 0);
+        Ok(seen)
     }
 
     /// A step with `ocr = true`: the same verbs, but the target is a line of
@@ -6342,7 +7598,7 @@ impl Run<'_> {
     fn laid(&self) -> Vec<sc::Laid> {
         self.s
             .at
-            .walk(&self.s.main, true)
+            .walk(&self.s.main(), true)
             .iter()
             .map(|n| sc::Laid {
                 depth: n.depth,
@@ -6429,7 +7685,7 @@ impl Run<'_> {
                 None => None,
             };
             let win = if within_window {
-                match self.s.at.extents_of(&self.s.main) {
+                match self.s.at.extents_of(&self.s.main()) {
                     Some(r) => Some(r),
                     None => return Outcome::Fail("the main window has no place on screen".into()),
                 }
@@ -6894,12 +8150,7 @@ fn attach_live(
             .map(|p| p.display().to_string())
             .unwrap_or_default()
     ));
-    Ok(Session {
-        at,
-        app_bus: found.0,
-        app_pid: found.1,
-        main: found.2,
-    })
+    Ok(Session::new(at, found.0, found.1, found.2))
 }
 
 fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
@@ -6922,6 +8173,28 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         journal.line(&format!("written for: {b}"));
     }
 
+    // A scenario on this machine's live folders (`[stand] share`) cannot
+    // run where they are not: skipped, as a desktop stand without its
+    // programs.
+    if !a.live && !scen.stand.share.is_empty() {
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let (_, missing) = share_expanded(&scen.stand.share, &home, &a.out);
+        if !missing.is_empty() {
+            let why = format!(
+                "SKIPPED: this machine lacks the live folders the scenario shares: {}",
+                missing.join("; ")
+            );
+            journal.line(&why);
+            let r = format!(
+                "{} accessibility robot — scenario \"{}\"\nfile: {}\n\n== Summary ==\n  {why}\n",
+                app().name(),
+                scen.name,
+                path.display()
+            );
+            return Ok((r, sc::SKIPPED_CODE));
+        }
+    }
+
     // Either the stand or the live session; both end up as a Session.
     let mut stand: Option<Stand> = None;
     let mut live_a11y: Option<LiveA11y> = None;
@@ -6931,12 +8204,29 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     }
     // The application window of a desktop stand with `[stand] window` (its pid).
     let mut app_window: Option<u32> = None;
+    // When the window started (epoch seconds): times of blocked calls.
+    let mut window_epoch = epoch_now();
     let session = if let Some(kind) = desktop.as_deref() {
         // What the desktop needs; without it the scenario is skipped, not failed.
         let mut lacking = ds::missing(&ds::programs(kind), &|p| which(p).is_some());
-        let daemon = wallpaper_daemon();
-        if daemon.is_none() {
-            lacking.push("waywallen".into());
+        // A web page is shown by the application's wallpaper host; a
+        // Wallpaper Engine wallpaper — by the waywallen daemon.
+        let web_host = match &scen.stand.web_page {
+            Some(_) => Some(app().web_page_host(&a.window).ok_or_else(|| {
+                format!("[stand] web_page: {} has no wallpaper host", app().name())
+            })?),
+            None => None,
+        };
+        let daemon = if web_host.is_some() {
+            None
+        } else {
+            wallpaper_daemon()
+        };
+        match &web_host {
+            Some(h) if !h.binary.is_file() => lacking.push(h.binary.display().to_string()),
+            Some(_) => {}
+            None if daemon.is_none() => lacking.push("waywallen".into()),
+            None => {}
         }
         let wanted = a
             .display_client
@@ -6972,6 +8262,8 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
                 }
                 Err(_) => (None, None),
             }
+        } else if web_host.is_some() {
+            (None, None)
         } else {
             let client = wanted.or_else(|| daemon.as_deref().and_then(default_display_client));
             match &client {
@@ -7013,18 +8305,26 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             st.notes.push(n);
         }
         let at = st.atspi(&a.out)?;
-        let started = st.start_desktop(&a.out, &scen.stand, client.as_deref(), &daemon);
+        let shows = match &web_host {
+            Some(host) => Shows::Host(host),
+            None => Shows::Daemon {
+                client: client.as_deref(),
+                daemon: &daemon,
+            },
+        };
+        let started = st.start_desktop(&a.out, &scen.stand, shows);
         for n in &st.notes {
             journal.line(&format!("stand: {n}"));
         }
         let owner = started?;
         journal.line(&format!(
-            "stand {}: {kind} desktop, display client {}",
+            "stand {}: {kind} desktop, {}",
             st.display,
-            client
-                .as_deref()
-                .map(|c| c.display().to_string())
-                .unwrap_or_else(|| ds::PACKAGED.to_string())
+            match (&web_host, client.as_deref()) {
+                (Some(h), _) => format!("wallpaper host {}", h.binary.display()),
+                (None, Some(c)) => format!("display client {}", c.display()),
+                (None, None) => format!("display client {}", ds::PACKAGED),
+            }
         ));
         let exe = ds::desktop_exe(kind);
         let (bus, pid, win) = find_desktop(&at, owner, exe, Duration::from_secs(60)).ok_or(
@@ -7044,12 +8344,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             app_window = Some(rpid);
         }
         stand = Some(st);
-        Session {
-            at,
-            app_bus: bus,
-            app_pid: pid,
-            main: win,
-        }
+        Session::new(at, bus, pid, win)
     } else if a.live {
         let (guard, at) = LiveA11y::connect()?;
         if guard.switched_on() {
@@ -7071,6 +8366,10 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         }
         let at = st.atspi(&a.out)?;
         let owner = st.launch(&a.window, &a.out)?;
+        window_epoch = epoch_now();
+        for l in st.start_lock_clocks(None) {
+            journal.line(&l);
+        }
         journal.line(&format!(
             "stand {}: {} (language {})",
             st.display,
@@ -7087,12 +8386,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             ));
         }
         stand = Some(st);
-        Session {
-            at,
-            app_bus: bus,
-            app_pid: pid,
-            main: win,
-        }
+        Session::new(at, bus, pid, win)
     };
     std::thread::sleep(scen.settle.max(Duration::from_secs(2)));
     // Live, the robot attaches to the window that runs: the person's own,
@@ -7141,6 +8435,27 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         app_window,
         minimized: Vec::new(),
         marks: BTreeMap::new(),
+        step_started: None,
+        prev_step_started: None,
+        lock_releases: stand.as_ref().map(|s| s.released.clone()),
+        started_epoch: window_epoch,
+        dirs: match &stand {
+            Some(st) => stand_dirs(&st.profile),
+            None => sc::StandDirs::live(&std::env::var("HOME").unwrap_or_default(), |k| {
+                std::env::var(k).ok()
+            }),
+        },
+        tray: stand.as_ref().and_then(|st| {
+            let reg = st.tray.as_ref()?.1.clone();
+            let addr = st
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "DBUS_SESSION_BUS_ADDRESS")?
+                .1
+                .clone();
+            Some((reg, addr))
+        }),
     };
     let mut results: Vec<(usize, String, Outcome, bool)> = Vec::new();
     let mut stop: Option<(bool, String)> = None;
@@ -7156,8 +8471,43 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             None => {
                 journal.line(&format!("step {n}: {}", s.label));
                 run.step_no = n;
+                run.prev_step_started = run.step_started.replace(Instant::now());
                 run.keep_desktop_below();
-                run.step(s)
+                let o = match &s.action {
+                    // The window itself is replaced: the stand and the
+                    // session, not the run, do it.
+                    Action::Relaunch {
+                        language: lang,
+                        keep_profile,
+                    } => match stand.as_mut() {
+                        Some(st) => match relaunch(
+                            st,
+                            &session,
+                            &scen.stand,
+                            lang.as_deref(),
+                            *keep_profile,
+                            a,
+                        ) {
+                            Ok(m) => {
+                                if let Some(l) = lang {
+                                    run.language = l.clone();
+                                }
+                                std::thread::sleep(scen.settle.max(Duration::from_secs(2)));
+                                Outcome::Pass(m)
+                            }
+                            Err(e) => Outcome::Fail(e),
+                        },
+                        None => Outcome::Fail("relaunch needs the stand".into()),
+                    },
+                    _ => run.step(s),
+                };
+                // A lock counted from this step's end starts its countdown.
+                if let Some(st) = stand.as_mut() {
+                    for l in st.start_lock_clocks(Some(&s.label)) {
+                        journal.line(&l);
+                    }
+                }
+                o
             }
         };
         let shot = (s.shot && !matches!(outcome, Outcome::Skipped(_)))
@@ -7231,6 +8581,29 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     }
     // A blocked call after the last step is reported too.
     let late = run.password_prompt();
+    // `[stand] warnings`: the window's whole output, judged once at the end.
+    let mut warnings_line = None;
+    if let (Some(mode), false) = (scen.stand.warnings.as_deref(), a.live || stand.is_none()) {
+        let found = window_warnings(&a.out, 0, &scen.stand.warnings_allow);
+        if found.is_empty() {
+            warnings_line = Some("window output: no toolkit warnings".to_string());
+        } else {
+            let _ = std::fs::write(
+                a.out.join("warnings.txt"),
+                crate::window_log::describe(&found) + "\n",
+            );
+            let what = format!(
+                "window output: {} toolkit warning(s) not in warnings_allow (warnings.txt): {}",
+                found.len(),
+                short(&found[0].line, 200)
+            );
+            journal.line(&what);
+            if mode == "fail" && stop.is_none() {
+                stop = Some((false, what.clone()));
+            }
+            warnings_line = Some(what);
+        }
+    }
 
     let passed = results
         .iter()
@@ -7264,10 +8637,10 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             "stand (Xvfb, own buses and HOME)"
         }
     );
-    let exe = exe_of(session.app_pid)
+    let exe = exe_of(session.app_pid())
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| a.window.display().to_string());
-    let _ = writeln!(r, "window: pid {} {exe}", session.app_pid);
+    let _ = writeln!(r, "window: pid {} {exe}", session.app_pid());
     if let Some(b) = &scen.branch {
         let _ = writeln!(r, "written for: {b}");
     }
@@ -7335,6 +8708,9 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     if let Some(l) = late {
         let _ = writeln!(r, "  after the last step: {l}");
     }
+    if let Some(w) = warnings_line {
+        let _ = writeln!(r, "  {w}");
+    }
     if let Some(st) = &stand {
         let blocked = std::fs::read_to_string(&st.blocked_log).unwrap_or_default();
         if !blocked.trim().is_empty() {
@@ -7368,17 +8744,37 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     Ok((r, code))
 }
 
-/// `--all`: every scenario of `dir` in turn, each by a child robot of its own
+/// The file names in `dir` and, as `sub/name`, in its folders one level
+/// down (a group of scenarios of their own, `brighella/`): what `--all`
+/// picks its scenarios from.
+fn names_in(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if e.file_type().is_ok_and(|t| t.is_dir()) && !name.starts_with('.') {
+            if let Ok(rd) = std::fs::read_dir(e.path()) {
+                v.extend(
+                    rd.flatten()
+                        .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+                        .map(|f| format!("{name}/{}", f.file_name().to_string_lossy())),
+                );
+            }
+        } else {
+            v.push(name);
+        }
+    }
+    Ok(v)
+}
+
+/// `--all`: every scenario of `dir` (and of its folders one level down) in
+/// turn, each by a child robot of its own
 /// (`--scenario FILE --out OUT/<name>` plus the other flags as given): its
 /// own stand and profile, and a crash of one does not end the rest. The
 /// summary goes to the screen and to `OUT/summary.txt`; the exit code is
 /// `a11y_scenario::all_summary`'s.
 fn run_all(a: &Args, dir: &Path, args: &[String]) -> i32 {
-    let names = match std::fs::read_dir(dir) {
-        Ok(rd) => sc::scenario_files(
-            rd.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned()),
-        ),
+    let names = match names_in(dir) {
+        Ok(v) => sc::scenario_files(v),
         Err(e) => {
             eprintln!("robot: {}: {e}", dir.display());
             return 2;

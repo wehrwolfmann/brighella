@@ -209,7 +209,13 @@ main window, nothing cut off below; both rectangles are read over AT-SPI and wri
 the report), `not_blank` (stand only: the element's picture on the stand's screen is drawn —
 at least `min_colors` distinct colours, default 64, and none covering more than `max_share`
 of it, default 0.9; a preview left empty, black or showing only a placeholder fails; the
-picture is kept as `NN-<step>-picture.png`), `script` (elements on screen — all, or those of
+picture is kept as `NN-<step>-picture.png`), `full_text` (stand only: every element that matches — usually
+`role = "label"` and the `name`s of card titles — shows its whole name: each name is waited for and
+scrolled wholly into view, its rectangle is cut from the screen and read with tesseract (see "OCR"
+below); the read must be the name, forgiving a misread letter in eight — a trailing "…" or only the
+beginning of the name is a cut text; `min_count` — at least that many such elements; `tooltip = true` —
+an element still cut passes when the pointer over it brings a `tool tip` with its whole name, the
+honest end of a card really too narrow; the picture of a cut one is kept as `NN-<step>-cut-K.png`), `script` (elements on screen — all, or those of
 `role`, `contains`, `in` = an ancestor of that name; default window `main` — whose name or
 description has a letter of `script = "cyrillic" | "latin" | "greek" | "cjk"`: at least
 `min_count` and at most `max_count` of them, polled within the timeout, the list in
@@ -485,6 +491,265 @@ on 0.1.3: raw table rows, "(k/N) Завершение установки…" run
 пакетов" for 2, "Проверка: 4 пакета" for 44 + 21, "4 пакетов". They turn green
 when the journal is fixed (plan 0.1.4).
 
+## Another distribution: `[stand] distro`, `[[stand.system_file]]`
+
+A defect that shows only on Debian, Mint or Fedora (a store source offered
+where it cannot work, a package name that exists only on Arch) is caught on
+any machine: the stand shows the window another distribution's
+`os-release`.
+
+```toml
+[stand]
+distro = "debian"                    # arch, debian, ubuntu, mint, lmde, fedora, opensuse, steamos
+# os_release = '''ID=void …'''          # or a text of the scenario's own (needs ID=)
+
+[[stand.system_file]]                # any other file at a system path, read-only
+path = "/etc/debian_version"
+text = "12.8"
+
+[[stand.command]]                    # the package manager the window looks for
+name = "apt-get"
+text = '''#!/bin/sh
+echo "apt-get (stand) $*" >> "$HOME/apt-calls.txt"'''
+```
+
+* the text (`stand_system::DISTROS`, a fresh install of that release) is
+  written into the stand profile and bound READ-ONLY over `/etc/os-release`
+  and `/usr/lib/os-release` inside the sandbox (bubblewrap is required); the
+  journal names the `ID`;
+* a `[[stand.system_file]]` path is absolute and under a system folder
+  (`/etc`, `/usr`, `/var/lib`, `/opt`…; never `/proc`, `/sys`, `/dev`, `/run`,
+  `/tmp`, homes). A path whose folder does not exist on this machine
+  (`/etc/apt/sources.list.d/x.list`, `/var/lib/dpkg/…` on Arch) is reached
+  through a throw-away overlay of the nearest folder that does
+  (`--overlay-src /etc --tmp-overlay /etc`): the window sees that folder as
+  it is plus the new file, and anything it writes there is gone with the
+  stand. bubblewrap 0.9 or newer;
+* only what the window READS changes: the host's own programs (pacman on
+  Arch) stay. A program that also looks for the package manager's binaries
+  gets them as `[[stand.command]]` fakes (first in PATH, never calling the
+  real program) — and what it would run as root goes to `[[stand.privileged]]`
+  (see the journal section above), checked with `called` (below);
+* a desktop stand refuses these keys: they are for the application window.
+
+## A busy package manager: `[[stand.hold_lock]]`, `called`, `within_seconds`
+
+"Another program holds the package database" is a state a person meets
+after every login (the update notifier), and one a robot never sees on its
+own. The stand holds the lock itself:
+
+```toml
+[stand]
+distro = "debian"
+expect_blocked = true
+
+[[stand.hold_lock]]
+path = "/var/lib/dpkg/lock-frontend"   # an absolute system path
+kind = "fcntl"                         # fcntl (default) | flock | file
+seconds = 20                           # held this long after the countdown starts…
+after = "Install"                      # …at the end of the step with this label
+                                       # (no after: from the window's start)
+
+[[stand.privileged]]
+contains = "conky-all"
+exit = 0
+
+[[step]]
+do = "press"
+name = "Install"
+label = "Install"
+
+[[step]]
+do = "wait"                            # the waiting message «at once»:
+contains = "waiting"                   # at most 5 s after the PREVIOUS step began
+within_seconds = 5                     # (its action and settle included)
+
+[[step]]
+do = "called"                          # a blocked call whose arguments hold every word
+contains = ["apt-get", "conky-all"]
+after_lock = "/var/lib/dpkg/lock-frontend"   # … made after the lock was released
+timeout = 60
+```
+
+* `fcntl` and `flock`: the stand opens a file of its profile, takes an
+  exclusive lock (a POSIX record lock on the whole file, or `flock`) BEFORE
+  the window starts and binds the file over `path` inside the sandbox (its
+  folder through a throw-away overlay when it does not exist here — see
+  `[[stand.system_file]]`). The window sees the same inode: a lock test
+  (`F_SETLK`, `flock -n`) fails, `/proc/locks` lists it. When the time is up,
+  the robot drops the lock;
+* `file`: the lock is the file's presence (pacman's `db.lck`). The file lives
+  in the sandbox's own overlay, so a shell started inside before the window
+  creates it and removes it when the robot drops a flag file;
+* every call of a blocked command (`pkexec`, `sudo`, AUR helpers — the
+  stubs) is written with its time (epoch seconds) into `blocked.log`;
+  `called` waits (the step's `timeout`) for one that holds every word of
+  `contains` and, with `after_lock`, fails a call made while that lock was
+  still held. `gone = true`: no such call (judged at once). The report shows
+  every time from the window's start (`+12.3 s`). Stand only;
+* `within_seconds` on `wait`: the element must be there at most that long
+  after the previous step BEGAN, so a message that comes only after the
+  press's settle, or ten seconds later, fails; the report gives the time.
+
+## Toolkit warnings in the window's output: `no_warnings`, `[stand] warnings`
+
+Qt and QML print a warning and go on: a binding loop, a value of the wrong
+type ("Unable to assign [undefined] to QColor"), a script error. Nothing shows
+on a screenshot, yet each is a defect a person meets somewhere — a page that
+flickers, a colour left at its default, a button that does nothing. The
+stand window's output is `window.log`; the robot reads it for the lines of
+`window_log::WARNING_PATTERNS`: "Binding loop detected", "Unable to assign",
+"ReferenceError", "TypeError", "is not a type", "Cannot read property".
+
+```toml
+[stand]
+warnings = "fail"                    # at the end: any warning not excused fails the run
+                                     # ("report": only listed in the report)
+warnings_allow = [                   # a part of the line; say why in a comment
+    # known: the empty-state column decides its visibility from its children
+    'AppearancePage.qml:3039:13: QML ColumnLayout: Binding loop detected for property "visible"',
+]
+
+[[step]]
+do = "remember"
+mark = "start"
+
+[[step]]
+do = "no_warnings"                   # the output since that remember (no mark: since the start)
+mark = "start"
+except = ["Card.qml:42"]             # excused here
+```
+
+* each distinct line counts once (`×N` in the list), without its time and
+  process prefix; the list goes to `NN-<step>-warnings.txt` (the step) or
+  `warnings.txt` (the end of the run), the report quotes the first;
+* the stand runs the window with `QT_FORCE_STDERR_LOGGING=1`, so Qt's own
+  messages reach `window.log` and not the system journal (a scenario's
+  `[stand] env` may override it); an application with its own message
+  handler (Rexon's `qt:` lines) is read the same way;
+* stand only. A scenario that walks every tab with `warnings = "fail"` is the
+  check of the whole window.
+
+## A second start: `relaunch`
+
+What one start of the window leaves behind — caches, settings, a database —
+is read by the next. A cache written in Russian and read by an English start
+is a defect no single run shows. `relaunch` closes the stand window and
+starts it again on the same stand:
+
+```toml
+language = "ru"                      # the first start
+
+[[step]]
+do = "open"                          # … the Russian start writes its caches …
+section = "Steam"
+sub = "Видеозаставка"
+
+[[step]]
+do = "relaunch"
+language = "en"                      # the next start's language (default: the same)
+keep_profile = true                  # the profile the first start left (default);
+                                     # false: a fresh one, seeded again
+
+[[step]]
+do = "script"                        # … and the English start shows no Russian
+script = "cyrillic"
+role = "list item"
+max_count = 0
+```
+
+* the window's whole process group is stopped (SIGTERM, then SIGKILL after
+  5 s), the new start runs with the same buses, display, sandbox and locks;
+  the robot finds its window on the accessibility bus (60 s), sizes it as
+  the first and goes on with it; the journal names both pids;
+* with `keep_profile = false` the stand HOME and XDG folders are emptied and
+  `[[stand.file]]`, `[[stand.store_item]]` and the application's own seeding
+  are done again;
+* `window.log` goes on (both starts, each line with its pid); stand only, not
+  on a desktop stand.
+
+## The tray icon: `[stand] tray`, `tray`
+
+A click on a tray icon that silently does nothing, a menu entry that leads
+nowhere — no window test sees them. The stand serves a system tray: a
+StatusNotifierWatcher (`org.kde.StatusNotifierWatcher`, the protocol of KDE,
+GNOME's AppIndicator extension, Cinnamon, XFCE and Qt's `QSystemTrayIcon`)
+on its session bus, started before the window, with the robot as its host.
+A toolkit puts its icon there only when such a watcher is present (Qt asks
+`IsStatusNotifierHostRegistered` first).
+
+```toml
+[stand]
+tray = true
+
+[[step]]
+do = "tray"                          # the item: name = its id, title or (a part of)
+name = "Rexon"                       # its tooltip; none — the first registered
+names = ["Open Rexon", "Quit"]       # its menu holds these entries (anywhere)
+
+[[step]]
+do = "tray"
+name = "Rexon"
+menu = ["Sections", "Steam"]         # click this entry: a submenu, then its entry
+
+[[step]]
+do = "tray"                          # neither: Activate, as a left click does
+name = "Rexon"
+```
+
+* the step waits up to its `timeout` for the item to register, then writes
+  the item (id, title, tooltip, bus and path) and its whole menu — toggles
+  as `[x]`/`[ ]`, disabled entries marked — into `NN-<step>-tray.txt`;
+* the menu is read over `com.canonical.dbusmenu` after `AboutToShow` (Qt
+  builds its menu just before it is shown); a click is the `clicked` event of
+  the entry, through the same safety door as a press (`Quit`, `Remove`… need
+  `allow`); a disabled entry fails the step instead of being clicked;
+* what the click did is checked by the next steps: a tab of the window
+  (`wait`), a file (`file`), a program a `[[stand.command]]` fake writes
+  its calls from;
+* stand only. Hiding the window to the tray needs a window manager's close
+  button, which the stand has only with `BRIGHELLA_A11Y_STAND_WM`.
+
+## Files after an action: `file`, `desktop_entry`
+
+What a button leaves on disk is half of what it did: "Install for everyone"
+that writes a shortcut starting a removed binary, "Remove" that leaves a
+file behind, a description only in English. Both steps poll within the
+step's `timeout`.
+
+```toml
+[[step]]
+do = "file"
+path = "$XDG_CONFIG_HOME/autostart/rexon*.desktop"   # ~/…, $XDG_{CONFIG,DATA,CACHE,STATE}_HOME/…
+contains = "Exec="                                  # or an absolute path; * in the last part
+min_count = 1                                       # matches holding every text (default 1)
+
+[[step]]
+do = "file"
+path = "/usr/share/applications/rexon.desktop"
+gone = true                                         # nothing matches the path
+
+[[step]]
+do = "desktop_entry"
+path = "~/.local/share/applications/rexon*.desktop"
+names = ["Name", "Comment", "Exec"]                 # the keys that must be there (default)
+language = "ru"                                     # and Name[ru], Comment[ru]… (or ru_RU)
+except = ["for key \"NotShowIn\""]                  # known findings: listed, not failed
+```
+
+* paths are the window's: on a stand, its own HOME and XDG folders; an
+  absolute path is read as the robot sees it (under `bwrap` the window sees
+  the same root, with `[[stand.system_file]]` views on top);
+* `desktop_entry` reads the `[Desktop Entry]` group of every match: each key
+  of `names` present and not empty; with `language`, a translation for the
+  translatable ones (`Name`, `GenericName`, `Comment`, `Keywords`); `Exec`
+  and `TryExec` start a program that exists and is executable (`env` and its
+  assignments skipped, `PATH` searched); `Type=Link` has no `Exec`;
+* `desktop-file-validate`, when installed, adds its errors (its warnings are
+  listed only); the whole verdict per file goes to `NN-<step>-desktop.txt`;
+* `except` excuses a finding that contains one of its texts — say why in a
+  comment.
+
 ## Visual comparison: `compare`
 
 `assert` measures a rectangle; `compare` looks at the pixels: the picture of an
@@ -618,6 +883,17 @@ own `$XDG_DATA_HOME/waywallen/displays/x11.toml`: `[stand] display_client`, or
 `--display-client PATH` on the command line (it wins; `--all` passes it on);
 default — `waywallen-x11` of the daemon's own installation.
 
+The daemon is the application's system package one (`WallpaperEngine::system_daemon`),
+else `waywallen` in PATH, else the first of `WallpaperEngine::fallback_daemons` that
+exists (the launcher of a Flatpak app; such a daemon gets no `--plugin`: its sandbox
+does not see the engine folder).
+
+`[stand] web_page = "~/…/index.html"` (a `[[stand.file]]` of the stand HOME) shows
+the page with the application's own wallpaper host instead of the daemon
+(`App::web_page_host`: the host built next to the window; without it the scenario
+is SKIPPED). No waywallen, no display client; the host's output is the `host` log
+(`log = "host"`).
+
 ```toml
 [stand]
 desktop = "mate"
@@ -642,7 +918,7 @@ tolerance = 0.05                     # pixel_threshold, mask: as in compare
 [[step]]
 do = "log"                           # a log of the stand has a line with `contains`
 log = "daemon"                       # daemon (with the display client's lines) | desktop | wm |
-contains = "pointer button"          # window | xvfb | dbus
+contains = "pointer button"          # host | window | xvfb | dbus
 mark = "a"                           # only what was written after that remember
 gone = true                          # … has NO such line
 ```
@@ -714,6 +990,22 @@ pixel_threshold = 48                 # per channel (default 40)
 share = 0.8                          # default 0.9; polled until the timeout
 ```
 
+The reverse, for "the desktop went black": `absent = true` — the colour must
+cover LESS than `share` (default 0.5) of the area at every look until the
+timeout, and the step fails at the first look where it does not. `not_black`
+is that for black (±12 per channel):
+
+```toml
+[[step]]
+do = "not_black"                     # = color "#000000", absent, share 0.5
+area = { x = 400, y = 200, w = 1400, h = 900 }
+timeout = 8                          # looked at every half second, all 8 s
+```
+
+It catches a window of ours painted black over the desktop's background (a
+DESKTOP-type window of a wallpaper or widget host) without knowing what the
+wallpaper looks like.
+
 `[[stand.file]] from = "tools/robot-scenarios/media/robot-green.mp4"` copies a file of
 the tree (a path from the tree root, as `golden`) instead of `text`.
 
@@ -741,14 +1033,16 @@ $R --all                                        # tools/robot-scenarios of this 
 $R --all=path/to/scenarios --out ~/robot-all --window path/to/rexon-main-window
 ```
 
-Every `*.toml` of the folder in name order, each by a child robot on a stand of its
+Every `*.toml` of the folder and of its folders one level down (`brighella/x.toml`)
+in name order, each by a child robot on a stand of its
 own (`--out DIR/<name>/`, the other flags passed on); one crashing does not stop the
 rest. At the end a summary (`PASS`/`FAIL`/`STOP (password prompt)`/`BAD SCENARIO`/
 `STAND FAILED` per scenario, with the path of its `report.txt`), also written to
 `DIR/summary.txt`. Exit code: 0 — every scenario passed; otherwise the most telling
 failure: 2 (a bad scenario, or none found), 1 (a stand did not start), 4 (a password
 prompt), 3 (a step failed); a scenario skipped for lack of its stand (5) does not
-fail it. `--all` never runs live.
+fail it — nor one whose `[stand] share` this machine lacks (no Steam account: a
+missing path or a `*` matching nothing skips the scenario). `--all` never runs live.
 
 ⭐ This is the step before merging ANY branch that changes the interface: build
 it (`cargo build-app`), run `--all` against its window, read the FAILs. The core

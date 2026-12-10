@@ -337,12 +337,15 @@ pub fn scenario_dir_from(start: &std::path::Path) -> Option<std::path::PathBuf> 
         .find(|d| d.is_dir())
 }
 
-/// The scenario files of a folder, `*.toml` by name, so every run goes in
-/// the same order.
+/// The scenario files of a folder, `*.toml` by name (`sub/x.toml` of a
+/// folder one level down too), so every run goes in the same order.
 pub fn scenario_files(names: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut v: Vec<String> = names
         .into_iter()
-        .filter(|n| n.ends_with(".toml") && !n.starts_with('.'))
+        .filter(|n| {
+            let file = n.rsplit('/').next().unwrap_or(n);
+            file.ends_with(".toml") && !file.starts_with('.')
+        })
         .collect();
     v.sort();
     v
@@ -565,6 +568,13 @@ pub struct StandConfig {
     /// `~/.steam/steam/steamapps/workshop/content/431960/`).
     #[serde(default)]
     pub wallpaper: Option<String>,
+    /// Desktop stand: the application's own wallpaper host shows this page
+    /// (a `~/` path of a `[[stand.file]]` in the stand HOME) instead of the
+    /// waywallen daemon — a web wallpaper that is not a Wallpaper Engine
+    /// package. The host's command line is a fact of the application
+    /// ([`crate::app::App::web_page_host`]); its output is the `host` log.
+    #[serde(default)]
+    pub web_page: Option<String>,
     /// Desktop stand: the display client the daemon starts (a path; default:
     /// `waywallen-x11` next to the daemon). `--display-client` overrides it.
     /// [`crate::desktop_stand::PACKAGED`] (`"packaged"`): as a person has it —
@@ -587,6 +597,63 @@ pub struct StandConfig {
     /// title bar. Checked with `do = "fits"`.
     #[serde(default)]
     pub window_size: Option<[u32; 2]>,
+    /// The distribution the window believes it runs on: a name of
+    /// [`crate::stand_system::DISTROS`] (`debian`, `lmde`, `fedora`…) whose
+    /// `os-release` is shown READ-ONLY at `/etc/os-release` and
+    /// `/usr/lib/os-release` inside the sandbox. The host's package manager
+    /// stays where it is: a scenario that needs `apt-get`/`dpkg` gives them
+    /// as `[[stand.command]]` fakes.
+    #[serde(default)]
+    pub distro: Option<String>,
+    /// An `os-release` text of the scenario's own instead of a known
+    /// [`StandConfig::distro`] (a release the table lacks).
+    #[serde(default)]
+    pub os_release: Option<String>,
+    /// Files at absolute system paths (`[[stand.system_file]]`), read-only
+    /// for the window: `/etc/debian_version`, `/etc/apt/sources.list`.
+    #[serde(default, rename = "system_file")]
+    pub system_files: Vec<crate::stand_system::SystemFile>,
+    /// Locks the stand holds as another program would
+    /// (`[[stand.hold_lock]]`): dpkg's `lock-frontend` taken by an update
+    /// in the background. See [`crate::stand_system::HoldLock`].
+    #[serde(default, rename = "hold_lock")]
+    pub hold_locks: Vec<crate::stand_system::HoldLock>,
+    /// The toolkit's warnings in the window's output
+    /// ([`crate::window_log::WARNING_PATTERNS`]) at the end of the run:
+    /// `"fail"` — any not in `warnings_allow` fails the scenario; `"report"`
+    /// — they are listed in the report only.
+    #[serde(default)]
+    pub warnings: Option<String>,
+    /// Parts of warning lines that are known and excused (each entry
+    /// excuses every line containing it).
+    #[serde(default)]
+    pub warnings_allow: Vec<String>,
+    /// A system tray on the stand: a StatusNotifierWatcher on its session
+    /// bus before the window starts, so the window puts its icon there
+    /// (`do = "tray"`). See [`crate::tray`].
+    #[serde(default)]
+    pub tray: bool,
+}
+
+impl StandConfig {
+    /// The `os-release` text the stand shows (`os_release`, else the
+    /// `distro`'s), `None`: the machine's own.
+    pub fn os_release_text(&self) -> Option<String> {
+        self.os_release.clone().or_else(|| {
+            self.distro
+                .as_deref()
+                .and_then(crate::stand_system::os_release_of)
+                .map(str::to_string)
+        })
+    }
+
+    /// Whether the stand changes what the window sees of the system (needs
+    /// bubblewrap).
+    pub fn changes_system(&self) -> bool {
+        self.os_release_text().is_some()
+            || !self.system_files.is_empty()
+            || !self.hold_locks.is_empty()
+    }
 }
 
 /// The stand's screen (Xvfb), `width × height`.
@@ -684,8 +751,10 @@ pub const STAND_BLOCKED_COMMANDS: &[&str] = &[
 /// stub never runs what it was given.
 pub fn blocked_stub_script(blocked_log: &str, replies: &[(String, String, i32)]) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    // Every call with its time (epoch seconds): `called … after_lock` tells
+    // a call made while a lock was held from one made after.
     let mut out = format!(
-        "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> {}\n",
+        "#!/bin/sh\nprintf '%s %s %s\\n' \"$(date +%s.%N)\" \"$0\" \"$*\" >> {}\n",
         q(blocked_log)
     );
     if replies.is_empty() {
@@ -808,6 +877,120 @@ fn check_stand_fakes_of(stand: &StandConfig, own: Option<&str>, app: &str) -> Re
         if !(0..=255).contains(&p.exit) {
             return Err("scenario: [[stand.privileged]] exit is 0…255".to_string());
         }
+    }
+    Ok(())
+}
+
+/// A `path` of `file`/`desktop_entry`: under `~/` or an XDG root of the
+/// window, or absolute; plain; a `*` only in the last part.
+fn check_step_path(path: &str) -> Result<(), String> {
+    let (dir, _) = path.rsplit_once('/').unwrap_or(("", path));
+    if dir.contains('*') {
+        return Err(format!("\"{path}\": a * only in the last part"));
+    }
+    if let Some(rel) = path.strip_prefix('/') {
+        return if plain_relative(rel) {
+            Ok(())
+        } else {
+            Err(format!("\"{path}\" is not a plain path"))
+        };
+    }
+    let probe = StandDirs {
+        home: "/h".into(),
+        config: "/c".into(),
+        data: "/d".into(),
+        cache: "/k".into(),
+        state: "/s".into(),
+    };
+    probe.resolve(path).map(|_| ()).ok_or_else(|| {
+        format!("\"{path}\" is not under ~/, $XDG_{{CONFIG,DATA,CACHE,STATE}}_HOME/ or absolute")
+    })
+}
+
+/// The checks of `[stand] distro`, `os_release` and `[[stand.system_file]]`.
+fn check_stand_system(stand: &StandConfig) -> Result<(), String> {
+    use crate::stand_system as ss;
+    if let Some(d) = &stand.distro {
+        if stand.os_release.is_some() {
+            return Err("scenario: [stand] distro or os_release, not both".to_string());
+        }
+        if ss::os_release_of(d).is_none() {
+            return Err(format!(
+                "scenario: [stand] distro = \"{d}\" ({})",
+                ss::distro_names()
+            ));
+        }
+    }
+    if let Some(t) = &stand.os_release {
+        if !t.lines().any(|l| l.trim_start().starts_with("ID=")) {
+            return Err("scenario: [stand] os_release has no ID= line".to_string());
+        }
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for f in &stand.system_files {
+        ss::check_system_path(&f.path)
+            .map_err(|e| format!("scenario: [[stand.system_file]] {e}"))?;
+        if stand.os_release_text().is_some() && ss::OS_RELEASE_PATHS.contains(&f.path.as_str()) {
+            return Err(format!(
+                "scenario: [[stand.system_file]] {}: given by [stand] distro/os_release",
+                f.path
+            ));
+        }
+        if seen.contains(&f.path.as_str()) {
+            return Err(format!("scenario: [[stand.system_file]] {} twice", f.path));
+        }
+        seen.push(&f.path);
+    }
+    let mut locked: Vec<&str> = Vec::new();
+    for l in &stand.hold_locks {
+        ss::check_system_path(&l.path).map_err(|e| format!("scenario: [[stand.hold_lock]] {e}"))?;
+        if let Some(k) = &l.kind {
+            if ss::LockKind::parse(k).is_none() {
+                return Err(format!(
+                    "scenario: [[stand.hold_lock]] {}: kind = \"{k}\" (fcntl, flock or file)",
+                    l.path
+                ));
+            }
+        }
+        if !(1..=3600).contains(&l.seconds) {
+            return Err(format!(
+                "scenario: [[stand.hold_lock]] {}: seconds is 1…3600",
+                l.path
+            ));
+        }
+        if locked.contains(&l.path.as_str())
+            || stand.system_files.iter().any(|f| f.path == l.path)
+            || ss::OS_RELEASE_PATHS.contains(&l.path.as_str())
+        {
+            return Err(format!(
+                "scenario: [[stand.hold_lock]] {}: the path is given twice",
+                l.path
+            ));
+        }
+        locked.push(&l.path);
+    }
+    match stand.warnings.as_deref() {
+        None | Some("fail") | Some("report") => {}
+        Some(o) => {
+            return Err(format!(
+                "scenario: [stand] warnings = \"{o}\" (fail or report)"
+            ))
+        }
+    }
+    if stand.warnings_allow.iter().any(|a| a.trim().is_empty()) {
+        return Err("scenario: an empty entry in [stand] warnings_allow".to_string());
+    }
+    if stand.warnings.is_none() && !stand.warnings_allow.is_empty() {
+        return Err(
+            "scenario: [stand] warnings_allow without warnings = \"fail\" or \"report\""
+                .to_string(),
+        );
+    }
+    if stand.desktop.is_some() && stand.changes_system() {
+        return Err(
+            "scenario: [stand] distro, os_release, system_file and hold_lock are for the application window, not a desktop stand"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -1013,6 +1196,10 @@ struct RawStep {
     tolerance: Option<f64>,
     #[serde(default)]
     pixel_threshold: Option<i64>,
+    /// `color`: the colour must NOT cover `share` of the area, at any look
+    /// during the step's timeout (`not_black` sets it).
+    #[serde(default)]
+    absent: bool,
     #[serde(default)]
     mask: Vec<RawMask>,
     /// `untranslated`: strings that may stay English on this page.
@@ -1107,6 +1294,33 @@ struct RawStep {
     /// `not_blank`: the largest share of the most common colour.
     #[serde(default)]
     max_share: Option<f64>,
+    /// `full_text`: a cut text passes when hovering it shows its whole name
+    /// in a tool tip.
+    #[serde(default)]
+    tooltip: bool,
+    /// `wait`: the element must appear at most this many seconds after the
+    /// PREVIOUS step began (its action and settle count): a message the
+    /// window must show "at once" after a press.
+    #[serde(default)]
+    within_seconds: Option<f64>,
+    /// `called`: the call came after this `[[stand.hold_lock]]` was released.
+    #[serde(default)]
+    after_lock: Option<String>,
+    /// `relaunch`: the interface language of the new start.
+    #[serde(default)]
+    language: Option<String>,
+    /// `relaunch`: keep the stand profile (default) or start from a fresh one.
+    #[serde(default)]
+    keep_profile: Option<bool>,
+    /// `tray`: the entry of the item's menu to click, from the top (a
+    /// submenu, then its entry).
+    #[serde(default)]
+    menu: OneOrMany,
+    /// `file`, `desktop_entry`: the file — `~/…`, `$XDG_{CONFIG,DATA,CACHE,
+    /// STATE}_HOME/…` (the window's own folders) or an absolute path; a `*`
+    /// in the last part matches any run of characters.
+    #[serde(default)]
+    path: Option<String>,
 }
 
 /// `area = { x = 600, y = 300, w = 400, h = 200 }`: screen pixels.
@@ -1383,6 +1597,8 @@ pub enum Action {
         target: Target,
         gone: bool,
         hold: Duration,
+        /// At most this long after the previous step began (`within_seconds`).
+        within: Option<Duration>,
     },
     /// The target is on screen now (or is not, with `gone`) and has the states.
     /// `min_count`: at least that many elements match on screen (every card
@@ -1502,6 +1718,16 @@ pub enum Action {
         min_colors: usize,
         max_share: f64,
     },
+    /// Every element `target` selects shows its whole name on the stand's
+    /// screen: the text read (OCR) inside its rectangle is the name, not its
+    /// beginning with an ellipsis ([`judge_reading`]). At least `min` such
+    /// elements. With `tooltip`, a cut one passes when hovering it brings a
+    /// tool tip with the whole name.
+    FullText {
+        target: Target,
+        min: usize,
+        tooltip: bool,
+    },
     /// Elements on screen (those `target` selects by role, a part of the
     /// name, an ancestor named `in`; empty — all) whose name or description
     /// has a letter of `script`: at least `min` and at most `max` of them.
@@ -1560,6 +1786,9 @@ pub enum Action {
         rgb: [u8; 3],
         threshold: u8,
         share: f64,
+        /// Reversed: less than `share` of the area is that colour, at every
+        /// look until the timeout (a black window over the wallpaper).
+        absent: bool,
     },
     /// Every card (`target`) on screen shows something: a stand-in named one
     /// of `waiting`, or a picture (the `part` of the card) that is not one
@@ -1582,6 +1811,63 @@ pub enum Action {
         /// Only cards of this size.
         size: SizeReq,
     },
+    /// A file the window wrote (or removed): it exists — every match of a
+    /// `*` counts, at least `min_count` (default 1) holding every text of
+    /// `contains` — or, with `gone`, nothing matches `path`. Polled within
+    /// the step's timeout.
+    File {
+        path: String,
+        contains: Vec<String>,
+        gone: bool,
+        min_count: Option<usize>,
+    },
+    /// A `.desktop` file as a menu reads it: every match of `path` has the
+    /// `keys` (and, with `language`, their translations), its `Exec` starts
+    /// a program that exists, and `desktop-file-validate` (when installed)
+    /// finds no error. See [`crate::desktop_entry`].
+    DesktopEntry {
+        path: String,
+        keys: Vec<String>,
+        language: Option<String>,
+        /// Findings containing one of these are excused (listed, not failed).
+        except: Vec<String>,
+    },
+    /// The window's icon in the stand's tray (`[stand] tray`): the item whose
+    /// id, title or tooltip is one of `item` (empty: the first). With `menu`,
+    /// the entry at that path of its menu is clicked; else with `names`, its
+    /// menu must hold those entries; else the item is activated as a left
+    /// click does.
+    Tray {
+        item: Vec<String>,
+        menu: Vec<String>,
+        names: Vec<String>,
+    },
+    /// The window is closed and started again on the same stand: with the
+    /// profile it wrote (`keep_profile`, default) or a fresh one, in
+    /// `language` (default: the one it had). What one start left in its
+    /// caches is then read by the next — a cache written in one language
+    /// and shown in another.
+    Relaunch {
+        language: Option<String>,
+        keep_profile: bool,
+    },
+    /// No warning of the toolkit in the window's output (`window.log`) —
+    /// since the `remember` step `since`, else since the window started —
+    /// but those containing an entry of `allow`. See
+    /// [`crate::window_log::find_warnings`].
+    NoWarnings {
+        allow: Vec<String>,
+        since: Option<String>,
+    },
+    /// The window called a blocked command (`pkexec` & co., the stubs of the
+    /// stand) whose arguments hold every word of `contains` (`gone`: no such
+    /// call). `after_lock`: the call came after that `[[stand.hold_lock]]` was
+    /// released — the window waited for the lock instead of failing on it.
+    Called {
+        contains: Vec<String>,
+        gone: bool,
+        after_lock: Option<String>,
+    },
     /// Minimizes the Rexon window of a desktop stand (`[stand] window`), as a
     /// person does to look at the desktop; `restore` (`do = "restore"`) brings
     /// the minimized window back.
@@ -1595,6 +1881,13 @@ pub const DEFAULT_COLOR_THRESHOLD: u8 = 40;
 
 /// `color`: the share of the area that must have the colour by default.
 pub const DEFAULT_COLOR_SHARE: f64 = 0.9;
+
+/// `not_black`: a pixel within this of black (per channel) counts as black —
+/// a dark wallpaper's shadows are darker than its average, not this dark.
+pub const DEFAULT_BLACK_THRESHOLD: u8 = 12;
+
+/// `absent` (and `not_black`): the colour may cover less than this share.
+pub const DEFAULT_ABSENT_SHARE: f64 = 0.5;
 /// Default of `flat` (`pictures`): a picture with 99.8 % of it in one colour
 /// is empty — a dark tile, a background with nothing drawn. A small throbber
 /// on black (a few hundred pixels of a card) is still something.
@@ -1666,9 +1959,10 @@ impl MouseButton {
 }
 
 /// The logs of the stand a `log` step may read (files of the output folder):
-/// the daemon's (with its display client's lines), the desktop's, the window
-/// manager's, the Rexon window's.
-pub const STAND_LOGS: &[&str] = &["daemon", "desktop", "wm", "window", "xvfb", "dbus"];
+/// the daemon's (with its display client's lines), the wallpaper host's
+/// (`[stand] web_page`), the desktop's, the window manager's, the
+/// application window's.
+pub const STAND_LOGS: &[&str] = &["daemon", "host", "desktop", "wm", "window", "xvfb", "dbus"];
 
 /// How long `unchanged` watches by default, seconds.
 pub const DEFAULT_HOLD_S: f64 = 3.0;
@@ -1961,6 +2255,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         }
     }
     check_stand_fakes(&raw.stand)?;
+    check_stand_system(&raw.stand)?;
     if let Some([w, h]) = raw.stand.window_size {
         let (sw, sh) = STAND_SCREEN;
         if w < 320 || h < 240 || w > sw || h > sh {
@@ -1977,7 +2272,9 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 crate::desktop_stand::DESKTOP_KINDS.join(", ")
             ));
         }
+        let web_page = raw.stand.web_page.as_deref().map(str::trim);
         if !raw.stand.window
+            && web_page.is_none()
             && raw
                 .stand
                 .wallpaper
@@ -1985,8 +2282,24 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 .is_none_or(|w| w.trim().is_empty())
         {
             return Err(
-                format!("scenario: [stand] desktop needs wallpaper (the source id the daemon shows) or window = true ({} picks it)", app().name()),
+                format!("scenario: [stand] desktop needs wallpaper (the source id the daemon shows), web_page (the wallpaper host shows it) or window = true ({} picks it)", app().name()),
             );
+        }
+        if let Some(page) = web_page {
+            if !page.starts_with("~/") {
+                return Err(format!(
+                    "scenario: [stand] web_page = \"{page}\": a ~/ path of the stand HOME"
+                ));
+            }
+            if raw.stand.window
+                || raw.stand.wallpaper.is_some()
+                || raw.stand.display_client.is_some()
+            {
+                return Err(
+                    "scenario: [stand] web_page is shown by the wallpaper host: no wallpaper, display_client or window"
+                        .to_string(),
+                );
+            }
         }
         if raw.stand.window && raw.stand.wallpaper.is_some() {
             return Err(
@@ -2005,11 +2318,12 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             ));
         }
     } else if raw.stand.wallpaper.is_some()
+        || raw.stand.web_page.is_some()
         || raw.stand.display_client.is_some()
         || raw.stand.window
     {
         return Err(
-            "scenario: [stand] wallpaper, display_client and window are for a desktop stand (desktop = ...)"
+            "scenario: [stand] wallpaper, web_page, display_client and window are for a desktop stand (desktop = ...)"
                 .to_string(),
         );
     }
@@ -2067,7 +2381,17 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     ));
                 }
                 let hold = secs(r.seconds.unwrap_or(0.0), &format!("step {n}: seconds"))?;
-                Action::Wait { target, gone: r.gone, hold }
+                let within = r
+                    .within_seconds
+                    .map(|v| secs(v, &format!("step {n}: within_seconds")))
+                    .transpose()?;
+                if within.is_some() && r.gone {
+                    return Err(format!("step {n} (wait): within_seconds is for an element that appears, not gone"));
+                }
+                if within.is_some() && i == 0 {
+                    return Err(format!("step {n} (wait): within_seconds counts from the previous step; this is the first"));
+                }
+                Action::Wait { target, gone: r.gone, hold, within }
             }
             "assert" => {
                 need_target(&target)?;
@@ -2285,6 +2609,17 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 }
                 Action::Script { target, script, min, max }
             }
+            "full_text" => {
+                need_target(&target)?;
+                if r.min_count == Some(0) {
+                    return Err(format!("step {n} (full_text): min_count is at least 1"));
+                }
+                let mut target = target;
+                if r.window.is_none() {
+                    target.window = WindowSel::Main;
+                }
+                Action::FullText { target, min: r.min_count.unwrap_or(1), tooltip: r.tooltip }
+            }
             "not_blank" => {
                 need_target(&target)?;
                 let min_colors = r.min_colors.unwrap_or(DEFAULT_MIN_COLORS);
@@ -2332,7 +2667,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 if !STAND_LOGS.contains(&log.as_str()) {
                     return Err(format!("step {n} (log): log = \"{log}\" ({})", STAND_LOGS.join(", ")));
                 }
-                if desktop.is_none() && matches!(log.as_str(), "daemon" | "desktop") {
+                if desktop.is_none() && matches!(log.as_str(), "daemon" | "host" | "desktop") {
                     return Err(format!("step {n} (log): the {log} log is a desktop stand's"));
                 }
                 let contains = r.contains.list();
@@ -2346,28 +2681,132 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 }
                 Action::Log { log, contains, gone: r.gone, since: r.mark.clone() }
             }
-            "color" => {
+            "color" | "not_black" => {
+                let k = r.kind.as_str();
                 if desktop.is_none() {
-                    return Err(format!("step {n} (color): needs a desktop stand"));
+                    return Err(format!("step {n} ({k}): needs a desktop stand"));
                 }
                 let area = match &r.area {
                     Some(a) if a.w > 0 && a.h > 0 && a.x >= 0 && a.y >= 0 => {
                         crate::visual_compare::Rect { x: a.x, y: a.y, w: a.w, h: a.h }
                     }
-                    _ => return Err(format!("step {n} (color): needs area with x, y >= 0 and positive w, h")),
+                    _ => return Err(format!("step {n} ({k}): needs area with x, y >= 0 and positive w, h")),
                 };
-                let raw_rgb = r.color.as_deref().ok_or_else(|| format!("step {n} (color): needs color = \"#rrggbb\""))?;
-                let rgb = parse_rgb(raw_rgb).ok_or_else(|| format!("step {n} (color): color = \"{raw_rgb}\" is not #rrggbb"))?;
+                let black = k == "not_black";
+                if black && (r.color.is_some() || r.absent) {
+                    return Err(format!("step {n} (not_black): is color = \"#000000\" with absent = true already"));
+                }
+                let rgb = if black {
+                    [0, 0, 0]
+                } else {
+                    let raw_rgb = r.color.as_deref().ok_or_else(|| format!("step {n} (color): needs color = \"#rrggbb\""))?;
+                    parse_rgb(raw_rgb).ok_or_else(|| format!("step {n} (color): color = \"{raw_rgb}\" is not #rrggbb"))?
+                };
                 let threshold = match r.pixel_threshold {
+                    None if black => DEFAULT_BLACK_THRESHOLD,
                     None => DEFAULT_COLOR_THRESHOLD,
                     Some(v) if (0..=255).contains(&v) => v as u8,
-                    Some(v) => return Err(format!("step {n} (color): pixel_threshold {v} is not 0…255")),
+                    Some(v) => return Err(format!("step {n} ({k}): pixel_threshold {v} is not 0…255")),
                 };
-                let share = r.share.unwrap_or(DEFAULT_COLOR_SHARE);
+                let absent = black || r.absent;
+                let share = r.share.unwrap_or(if absent { DEFAULT_ABSENT_SHARE } else { DEFAULT_COLOR_SHARE });
                 if !(share > 0.0 && share <= 1.0) {
-                    return Err(format!("step {n} (color): share {share} is not in (0, 1]"));
+                    return Err(format!("step {n} ({k}): share {share} is not in (0, 1]"));
                 }
-                Action::Color { area, rgb, threshold, share }
+                Action::Color { area, rgb, threshold, share, absent }
+            }
+            "file" | "desktop_entry" => {
+                let path = r.path.clone().ok_or_else(|| format!("step {n} ({}): needs path", r.kind))?;
+                check_step_path(&path).map_err(|e| format!("step {n} ({}): path {e}", r.kind))?;
+                if !target.name.is_empty() || !target.role.is_empty() || !target.inside.is_empty() || r.window.is_some() {
+                    return Err(format!("step {n} ({}): looks at a file; give path{}", r.kind, if r.kind == "file" { ", contains, gone, min_count" } else { ", names, language" }));
+                }
+                if r.kind == "file" {
+                    if r.gone && (!target.contains.is_empty() || r.min_count.is_some()) {
+                        return Err(format!("step {n} (file): gone means no such file; contains and min_count judge files that are there"));
+                    }
+                    if r.min_count == Some(0) {
+                        return Err(format!("step {n} (file): min_count is at least 1 (gone = true: none)"));
+                    }
+                    Action::File { path, contains: target.contains.clone(), gone: r.gone, min_count: r.min_count }
+                } else {
+                    if !target.contains.is_empty() || r.gone {
+                        return Err(format!("step {n} (desktop_entry): give path, names (the keys), language"));
+                    }
+                    let keys = if r.names.is_empty() {
+                        vec!["Name".to_string(), "Comment".to_string(), "Exec".to_string()]
+                    } else {
+                        r.names.clone()
+                    };
+                    if r.except.iter().any(|e| e.trim().is_empty()) {
+                        return Err(format!("step {n} (desktop_entry): an empty entry in except"));
+                    }
+                    Action::DesktopEntry { path, keys, language: r.language.clone(), except: r.except.clone() }
+                }
+            }
+            "tray" => {
+                if !raw.stand.tray {
+                    return Err(format!("step {n} (tray): needs [stand] tray = true (a tray on the stand)"));
+                }
+                if !target.contains.is_empty() || !target.role.is_empty() || !target.inside.is_empty() || r.window.is_some() {
+                    return Err(format!("step {n} (tray): finds the item by name (its id, title or tooltip); give name, menu, names"));
+                }
+                let menu = r.menu.list();
+                if menu.iter().any(|m| m.trim().is_empty()) {
+                    return Err(format!("step {n} (tray): an empty entry in menu"));
+                }
+                if !menu.is_empty() && !r.names.is_empty() {
+                    return Err(format!("step {n} (tray): menu clicks an entry, names checks entries: one of them"));
+                }
+                Action::Tray { item: target.name.clone(), menu, names: r.names.clone() }
+            }
+            "relaunch" => {
+                if !target.is_empty() || r.window.is_some() {
+                    return Err(format!("step {n} (relaunch): starts the window again; give language and keep_profile"));
+                }
+                if desktop.is_some() {
+                    return Err(format!("step {n} (relaunch): a desktop stand starts its own programs; not here"));
+                }
+                if let Some(l) = &r.language {
+                    let ok = !l.is_empty()
+                        && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@');
+                    if !ok {
+                        return Err(format!("step {n} (relaunch): language = \"{l}\" is not a language code (en, ru, pt_BR)"));
+                    }
+                }
+                Action::Relaunch { language: r.language.clone(), keep_profile: r.keep_profile.unwrap_or(true) }
+            }
+            "no_warnings" => {
+                if !target.is_empty() || r.window.is_some() {
+                    return Err(format!("step {n} (no_warnings): reads the window's output; give except and mark"));
+                }
+                if r.except.iter().any(|e| e.trim().is_empty()) {
+                    return Err(format!("step {n} (no_warnings): an empty entry in except"));
+                }
+                if let Some(m) = &r.mark {
+                    if !marks.iter().any(|(k, _)| k == m) {
+                        return Err(format!("step {n} (no_warnings): no remember step with mark \"{m}\" before it"));
+                    }
+                }
+                Action::NoWarnings { allow: r.except.clone(), since: r.mark.clone() }
+            }
+            "called" => {
+                let contains = r.contains.list();
+                if contains.iter().all(|c| c.trim().is_empty()) {
+                    return Err(format!("step {n} (called): needs contains (words of the call)"));
+                }
+                if !target.name.is_empty() || !target.role.is_empty() || !target.inside.is_empty() {
+                    return Err(format!("step {n} (called): reads the calls of blocked commands; give contains, gone, after_lock"));
+                }
+                if let Some(l) = &r.after_lock {
+                    if r.gone {
+                        return Err(format!("step {n} (called): after_lock judges a call that came, not gone"));
+                    }
+                    if !raw.stand.hold_locks.iter().any(|h| h.path == *l) {
+                        return Err(format!("step {n} (called): after_lock = \"{l}\" is not a [[stand.hold_lock]] path"));
+                    }
+                }
+                Action::Called { contains, gone: r.gone, after_lock: r.after_lock.clone() }
             }
             "minimize" | "restore" => {
                 if !with_window {
@@ -2377,7 +2816,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, script, order, align, pictures, unique, rows, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, accessible, scroll, click_at, remember, changed, unchanged, log, color, minimize, restore)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, rows, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, accessible, scroll, click_at, remember, changed, unchanged, log, color, not_black, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore)"
                 ))
             }
         };
@@ -2388,6 +2827,9 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 "step {n} ({}): part, waiting and flat are only for pictures",
                 r.kind
             ));
+        }
+        if !matches!(action, Action::Color { .. }) && r.absent {
+            return Err(format!("step {n} ({}): absent is only for color", r.kind));
         }
         if !matches!(action, Action::Color { .. }) && (r.color.is_some() || r.share.is_some()) {
             return Err(format!(
@@ -2448,11 +2890,47 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         }
         if !matches!(
             action,
-            Action::Remember { .. } | Action::Changed { .. } | Action::Log { .. }
+            Action::Remember { .. }
+                | Action::Changed { .. }
+                | Action::Log { .. }
+                | Action::NoWarnings { .. }
         ) && r.mark.is_some()
         {
             return Err(format!(
-                "step {n} ({}): mark is only for remember, changed, unchanged and log",
+                "step {n} ({}): mark is only for remember, changed, unchanged, log and no_warnings",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::Wait { .. }) && r.within_seconds.is_some() {
+            return Err(format!(
+                "step {n} ({}): within_seconds is only for wait",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::Tray { .. }) && !r.menu.list().is_empty() {
+            return Err(format!("step {n} ({}): menu is only for tray", r.kind));
+        }
+        if !matches!(action, Action::File { .. } | Action::DesktopEntry { .. }) && r.path.is_some()
+        {
+            return Err(format!(
+                "step {n} ({}): path is only for file and desktop_entry",
+                r.kind
+            ));
+        }
+        if (!matches!(action, Action::Relaunch { .. }) && r.keep_profile.is_some())
+            || (!matches!(
+                action,
+                Action::Relaunch { .. } | Action::DesktopEntry { .. }
+            ) && r.language.is_some())
+        {
+            return Err(format!(
+                "step {n} ({}): language is only for relaunch and desktop_entry, keep_profile for relaunch (the scenario's language is a top-level key)",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::Called { .. }) && r.after_lock.is_some() {
+            return Err(format!(
+                "step {n} ({}): after_lock is only for called",
                 r.kind
             ));
         }
@@ -2477,10 +2955,16 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
-        if !matches!(action, Action::Assert { .. } | Action::Script { .. }) && r.min_count.is_some()
+        if !matches!(
+            action,
+            Action::Assert { .. }
+                | Action::Script { .. }
+                | Action::FullText { .. }
+                | Action::File { .. }
+        ) && r.min_count.is_some()
         {
             return Err(format!(
-                "step {n} ({}): min_count is only for assert and script",
+                "step {n} ({}): min_count is only for assert, script, full_text and file",
                 r.kind
             ));
         }
@@ -2493,11 +2977,16 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             ));
         }
         if (!matches!(action, Action::Align { .. }) && r.max_gap.is_some())
-            || (!matches!(action, Action::Align { .. } | Action::Accessible { .. })
-                && !r.except.is_empty())
+            || (!matches!(
+                action,
+                Action::Align { .. }
+                    | Action::Accessible { .. }
+                    | Action::NoWarnings { .. }
+                    | Action::DesktopEntry { .. }
+            ) && !r.except.is_empty())
         {
             return Err(format!(
-                "step {n} ({}): max_gap is only for align, except for align and accessible",
+                "step {n} ({}): max_gap is only for align, except for align, accessible, no_warnings and desktop_entry",
                 r.kind
             ));
         }
@@ -2528,6 +3017,12 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         {
             return Err(format!(
                 "step {n} ({}): script and max_count are only for script",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::FullText { .. }) && r.tooltip {
+            return Err(format!(
+                "step {n} ({}): tooltip is only for full_text",
                 r.kind
             ));
         }
@@ -2608,6 +3103,11 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 | Action::Color { .. }
                 | Action::Minimize { .. }
                 | Action::NotBlank { .. }
+                | Action::FullText { .. }
+                | Action::Called { .. }
+                | Action::NoWarnings { .. }
+                | Action::Relaunch { .. }
+                | Action::Tray { .. }
         );
         let only = match r.only.as_deref() {
             // Golden pictures are taken on the stand (its screen, fonts and
@@ -2638,7 +3138,12 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         let shot = r.shot.unwrap_or(raw.shots.unwrap_or(true))
             && !matches!(
                 action,
-                Action::Note(_) | Action::Sleep(_) | Action::Remember { .. } | Action::Log { .. }
+                Action::Note(_)
+                    | Action::Sleep(_)
+                    | Action::Remember { .. }
+                    | Action::Log { .. }
+                    | Action::Called { .. }
+                    | Action::NoWarnings { .. }
             );
         let settle = r
             .settle
@@ -2654,6 +3159,16 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             only,
             ocr: r.ocr,
         });
+    }
+    for l in &raw.stand.hold_locks {
+        if let Some(after) = &l.after {
+            if !steps.iter().any(|s| s.label == *after) {
+                return Err(format!(
+                    "scenario: [[stand.hold_lock]] {}: after = \"{after}\" is not the label of a step",
+                    l.path
+                ));
+            }
+        }
     }
     Ok(Scenario {
         name: raw.name,
@@ -2728,6 +3243,7 @@ fn default_label(a: &Action) -> String {
             None => format!("at least {min} {} texts on screen", script.word()),
         },
         Action::NotBlank { target, .. } => format!("{} shows a picture", target.describe()),
+        Action::FullText { target, .. } => format!("{} reads whole on screen", target.describe()),
         Action::Shot => "screenshot".to_string(),
         Action::Compare { region, golden, .. } => format!(
             "compare {} with {golden}",
@@ -2782,6 +3298,76 @@ fn default_label(a: &Action) -> String {
                 "did not change"
             }
         ),
+        Action::File {
+            path,
+            contains,
+            gone,
+            ..
+        } => {
+            if *gone {
+                format!("no file {path}")
+            } else if contains.is_empty() {
+                format!("the file {path}")
+            } else {
+                format!("the file {path} has \"{}\"", contains.join("\" + \""))
+            }
+        }
+        Action::DesktopEntry { path, language, .. } => format!(
+            "the shortcut {path}{}",
+            language
+                .as_deref()
+                .map(|l| format!(" ({l})"))
+                .unwrap_or_default()
+        ),
+        Action::Tray { item, menu, names } => {
+            let which = if item.is_empty() {
+                "the tray icon".to_string()
+            } else {
+                format!("the tray icon \"{}\"", item.join("\" | \""))
+            };
+            if !menu.is_empty() {
+                format!("{which}: menu → {}", menu.join(" → "))
+            } else if !names.is_empty() {
+                format!("{which}: the menu has {}", names.join(", "))
+            } else {
+                format!("{which}: activate")
+            }
+        }
+        Action::Relaunch {
+            language,
+            keep_profile,
+        } => format!(
+            "start the window again{}, {}",
+            language
+                .as_deref()
+                .map(|l| format!(" in {l}"))
+                .unwrap_or_default(),
+            if *keep_profile {
+                "same profile"
+            } else {
+                "fresh profile"
+            }
+        ),
+        Action::NoWarnings { since, .. } => format!(
+            "no toolkit warnings in the window's output{}",
+            since
+                .as_deref()
+                .map(|m| format!(" since \"{m}\""))
+                .unwrap_or_default()
+        ),
+        Action::Called {
+            contains,
+            gone,
+            after_lock,
+        } => format!(
+            "{} call with \"{}\"{}",
+            if *gone { "no blocked" } else { "a blocked" },
+            contains.join("\" + \""),
+            after_lock
+                .as_deref()
+                .map(|l| format!(" after {l} was released"))
+                .unwrap_or_default()
+        ),
         Action::Log {
             log,
             contains,
@@ -2792,8 +3378,26 @@ fn default_label(a: &Action) -> String {
             if *gone { "has no" } else { "has" },
             contains.join("\" | \"")
         ),
-        Action::Color { area, rgb, .. } => format!(
+        Action::Color {
+            area,
+            rgb,
+            absent: false,
+            ..
+        } => format!(
             "the area {}x{} at {},{} is #{:02x}{:02x}{:02x}",
+            area.w, area.h, area.x, area.y, rgb[0], rgb[1], rgb[2]
+        ),
+        Action::Color {
+            area,
+            rgb: [0, 0, 0],
+            absent: true,
+            ..
+        } => format!(
+            "the area {}x{} at {},{} is not black",
+            area.w, area.h, area.x, area.y
+        ),
+        Action::Color { area, rgb, .. } => format!(
+            "the area {}x{} at {},{} is not #{:02x}{:02x}{:02x}",
             area.w, area.h, area.x, area.y, rgb[0], rgb[1], rgb[2]
         ),
         Action::Minimize { restore: false } => format!("minimize the {} window", app().name()),
@@ -4943,6 +5547,84 @@ impl OcrLine {
 /// Lines below this confidence are noise (a picture read as letters).
 pub const OCR_MIN_CONF: f32 = 60.0;
 
+/// How the text read inside an element's rectangle compares with its name
+/// (`full_text`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// The whole name is on screen.
+    Whole,
+    /// Only its beginning: an ellipsis at the end, or the start of the name
+    /// and nothing after it — the toolkit elided or clipped the text.
+    Cut,
+    /// Something else (nothing read, another text): OCR could not tell.
+    Other,
+}
+
+/// Letters and digits only, lower case: OCR drops or misreads spaces,
+/// punctuation and the icons a window puts into its labels.
+fn ocr_letters(s: &str) -> Vec<char> {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The edit distance of two strings of characters.
+fn edit_distance(a: &[char], b: &[char]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != cb))
+                .min(prev[j + 1] + 1)
+                .min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Does the text read on screen (`read`, OCR, the lines joined) show the
+/// whole `name`? OCR is forgiven a misread letter in eight, but not a
+/// missing tail. A trailing
+/// ellipsis the name has not is always a cut, however close the rest; the
+/// beginning of the name alone is a cut too (a clipped text, no ellipsis).
+pub fn judge_reading(name: &str, read: &str) -> Reading {
+    let n = ocr_letters(name);
+    if n.is_empty() {
+        return Reading::Whole;
+    }
+    let r = ocr_letters(read);
+    let ends_cut = |s: &str| {
+        let t = s.trim_end();
+        t.ends_with('…') || t.ends_with("..") || t.ends_with('‥')
+    };
+    let ellipsis = ends_cut(read) && !ends_cut(name);
+    let tolerance = (n.len() / 8).max(1);
+    let whole = edit_distance(&n, &r);
+    // A shorter beginning of the name read closer than the whole of it: the
+    // tail is missing, not misread ("логот" for "логотип").
+    let prefix = (1..n.len())
+        .map(|k| edit_distance(&n[..k], &r))
+        .min()
+        .unwrap_or(usize::MAX);
+    if !ellipsis && whole <= tolerance && whole <= prefix {
+        return Reading::Whole;
+    }
+    if r.is_empty() {
+        return Reading::Other;
+    }
+    // The beginning of the name: as long as what was read, give or take
+    // the tolerance.
+    let begins = (r.len().saturating_sub(tolerance)..=(r.len() + tolerance).min(n.len()))
+        .any(|k| edit_distance(&n[..k], &r) <= tolerance);
+    if (ellipsis || prefix < whole) && begins {
+        Reading::Cut
+    } else {
+        Reading::Other
+    }
+}
+
 /// Parse tesseract's TSV (`-c tessedit_create_tsv=1`) into lines; `scale` —
 /// how much the picture was enlarged before reading (coordinates are
 /// divided back into screen pixels). Words of one (block, paragraph, line)
@@ -5623,6 +6305,81 @@ message = "window borders are returned separately"
     }
 
     #[test]
+    fn full_text_judges_what_was_read() {
+        use Reading::*;
+        // The live defect of 08.12: the third screensaver card.
+        assert_eq!(
+            judge_reading("Отскакивающий логотип", "Отскакивающий логот…"),
+            Cut
+        );
+        assert_eq!(
+            judge_reading("Отскакивающий логотип", "Отскакивающий логот..."),
+            Cut
+        );
+        assert_eq!(
+            judge_reading("Отскакивающий логотип", "Отскакивающий логот"),
+            Cut
+        );
+        assert_eq!(
+            judge_reading("Отскакивающий логотип", "Отскакивающий логотип"),
+            Whole
+        );
+        // Two lines, a misread letter, the icon OCR does not read.
+        assert_eq!(
+            judge_reading("Отскакивающий логотип", "Отскакивающий\nлогогип"),
+            Whole
+        );
+        assert_eq!(judge_reading("🎬 Bouncing Logo", "Bouncing Logo"), Whole);
+        // One letter off, but an ellipsis: still a cut.
+        assert_eq!(judge_reading("Bouncing Logo", "Bouncing Log…"), Cut);
+        // A name that ends with an ellipsis itself.
+        assert_eq!(
+            judge_reading("Choose a Picture…", "Choose a Picture…"),
+            Whole
+        );
+        assert_eq!(judge_reading("Game Slideshow", ""), Other);
+        assert_eq!(judge_reading("Game Slideshow", "Wallpaper"), Other);
+        assert_eq!(judge_reading("", "anything"), Whole);
+    }
+
+    #[test]
+    fn full_text_steps_parse() {
+        let one = |body: &str| {
+            parse(&format!(
+                "name = \"x\"\n[[step]]\ndo = \"full_text\"\n{body}"
+            ))
+        };
+        let s = one("role = \"label\"\nin = \"Cards\"\nmin_count = 3\ntooltip = true\n").unwrap();
+        assert_eq!(s.steps[0].only, Only::Stand, "it reads the stand's screen");
+        match &s.steps[0].action {
+            Action::FullText {
+                target,
+                min,
+                tooltip,
+            } => {
+                assert_eq!((*min, *tooltip), (3, true));
+                assert_eq!(target.window, WindowSel::Main);
+            }
+            a => panic!("{a:?}"),
+        }
+        match &one("name = \"A\"\n").unwrap().steps[0].action {
+            Action::FullText { min, tooltip, .. } => assert_eq!((*min, *tooltip), (1, false)),
+            a => panic!("{a:?}"),
+        }
+        assert!(one("").unwrap_err().contains("needs"));
+        assert!(one("name = \"A\"\nmin_count = 0\n")
+            .unwrap_err()
+            .contains("at least 1"));
+        assert!(one("name = \"A\"\nonly = \"live\"\n")
+            .unwrap_err()
+            .contains("stand only"));
+        let other =
+            parse("name = \"x\"\n[[step]]\ndo = \"assert\"\nname = \"A\"\ntooltip = true\n")
+                .unwrap_err();
+        assert!(other.contains("only for full_text"), "{other}");
+    }
+
+    #[test]
     fn not_blank_steps_parse() {
         let one = |body: &str| {
             parse(&format!(
@@ -5757,8 +6514,19 @@ message = "window borders are returned separately"
         assert_eq!(all_summary(&[r("a", 137)]).1, 3, "a killed run fails too");
         assert_eq!(all_summary(&[]).1, 2, "no scenarios is not a pass");
         assert_eq!(
-            scenario_files(["b.toml", "a.toml", "x.md", ".h.toml"].map(String::from)),
-            ["a.toml", "b.toml"]
+            scenario_files(
+                [
+                    "b.toml",
+                    "a.toml",
+                    "x.md",
+                    ".h.toml",
+                    "g/c.toml",
+                    "g/.d.toml",
+                    "g/e.png"
+                ]
+                .map(String::from)
+            ),
+            ["a.toml", "b.toml", "g/c.toml"]
         );
         let tree = std::env::temp_dir().join(format!("brighella-dir-{}", std::process::id()));
         std::fs::create_dir_all(tree.join("tools/robot-scenarios")).unwrap();
@@ -7132,7 +7900,7 @@ except = ["Restore"]
         assert!(
             parse("name = \"x\"\n[[step]]\ndo = \"shot\"\nexcept = [\"A\"]\n")
                 .unwrap_err()
-                .contains("except for align and accessible")
+                .contains("except for align, accessible, no_warnings and desktop_entry")
         );
     }
 
@@ -7499,6 +8267,39 @@ except = ["Restore"]
     }
 
     #[test]
+    fn a_desktop_with_a_web_page_of_the_wallpaper_host() {
+        let d = "name = \"d\"\n[stand]\ndesktop = \"mate\"\n";
+        let s = parse(&format!(
+            "{d}web_page = \"~/page/index.html\"\n\
+             [[step]]\ndo = \"remember\"\nmark = \"a\"\narea = {{ x = 0, y = 0, w = 10, h = 10 }}\n\
+             [[step]]\ndo = \"log\"\nlog = \"host\"\ncontains = \"CLICKS\"\nmark = \"a\"\n"
+        ))
+        .unwrap();
+        assert_eq!(s.stand.web_page.as_deref(), Some("~/page/index.html"));
+        let step = "[[step]]\ndo = \"key\"\nkey = \"Escape\"\n";
+        for (extra, word) in [
+            ("web_page = \"/abs/index.html\"\n", "~/ path"),
+            (
+                "web_page = \"~/i.html\"\nwallpaper = \"1\"\n",
+                "no wallpaper",
+            ),
+            ("web_page = \"~/i.html\"\nwindow = true\n", "no wallpaper"),
+        ] {
+            let e = parse(&format!("{d}{extra}{step}")).unwrap_err();
+            assert!(e.contains(word), "{extra}: {e}");
+        }
+        // Only a desktop stand has a wallpaper host and its log.
+        let e = parse(&format!(
+            "name = \"x\"\n[stand]\nweb_page = \"~/i.html\"\n{step}"
+        ))
+        .unwrap_err();
+        assert!(e.contains("desktop stand"), "{e}");
+        let e = parse("name = \"x\"\n[[step]]\ndo = \"log\"\nlog = \"host\"\ncontains = \"x\"\n")
+            .unwrap_err();
+        assert!(e.contains("desktop stand"), "{e}");
+    }
+
+    #[test]
     fn a_desktop_with_the_rexon_window_picks_its_own_wallpaper() {
         let w = "name = \"d\"\n[stand]\ndesktop = \"mate\"\nwindow = true\ndisplay_client = \"packaged\"\n";
         let s = parse(&format!(
@@ -7522,7 +8323,8 @@ except = ["Restore"]
                 },
                 rgb: [0xd0, 0x20, 0x90],
                 threshold: 30,
-                share: 0.5
+                share: 0.5,
+                absent: false
             }
         );
         assert!(s.steps.iter().all(|st| st.only == Only::Stand));
@@ -7791,5 +8593,328 @@ mod beside_tests {
         )
         .is_err());
         assert!(parse("name = \"x\"\n[[step]]\ndo = \"assert\"\nname = \"Pic\"\ngone = true\nleft_of = \"Text\"\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod stand_system_tests {
+    use super::*;
+
+    const STEP: &str = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\n";
+
+    fn stand(body: &str) -> Result<Scenario, String> {
+        parse(&format!("name = \"t\"\n[stand]\n{body}{STEP}"))
+    }
+
+    #[test]
+    fn a_known_distro_gives_its_os_release() {
+        let s = stand("distro = \"lmde\"\n").unwrap();
+        let text = s.stand.os_release_text().unwrap();
+        assert!(text.contains("ID=linuxmint") && text.contains("ID_LIKE=debian"));
+        assert!(s.stand.changes_system());
+        let e = stand("distro = \"gentoo\"\n").unwrap_err();
+        assert!(e.contains("debian") && e.contains("fedora"), "{e}");
+        assert!(!stand("").unwrap().stand.changes_system());
+    }
+
+    #[test]
+    fn an_own_os_release_needs_an_id_and_excludes_distro() {
+        let s = stand("os_release = \"ID=void\\nNAME=Void\\n\"\n").unwrap();
+        assert_eq!(s.stand.os_release_text().unwrap(), "ID=void\nNAME=Void\n");
+        assert!(stand("os_release = \"NAME=Void\\n\"\n")
+            .unwrap_err()
+            .contains("ID="));
+        assert!(stand("distro = \"debian\"\nos_release = \"ID=x\\n\"\n")
+            .unwrap_err()
+            .contains("not both"));
+    }
+
+    #[test]
+    fn system_files_are_plain_system_paths_once_each() {
+        let ok = "[[stand.system_file]]\npath = \"/etc/debian_version\"\ntext = \"12.8\"\n";
+        assert_eq!(stand(ok).unwrap().stand.system_files.len(), 1);
+        for (bad, why) in [
+            ("/tmp/x", "under"),
+            ("etc/x", "absolute"),
+            ("/etc/../x", "plain"),
+        ] {
+            let e = stand(&format!("[[stand.system_file]]\npath = \"{bad}\"\n")).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        let twice = format!("{ok}{ok}");
+        assert!(stand(&twice).unwrap_err().contains("twice"));
+        let clash = "distro = \"debian\"\n[[stand.system_file]]\npath = \"/etc/os-release\"\n";
+        assert!(stand(clash).unwrap_err().contains("distro"));
+    }
+
+    fn with_steps(stand_body: &str, steps: &str) -> Result<Scenario, String> {
+        parse(&format!("name = \"t\"\n[stand]\n{stand_body}{steps}"))
+    }
+
+    const LOCK: &str = "expect_blocked = true\n[[stand.hold_lock]]\npath = \"/var/lib/dpkg/lock-frontend\"\nseconds = 20\nafter = \"Install\"\n";
+    const PRESS: &str = "\n[[step]]\ndo = \"press\"\nname = \"Install\"\nlabel = \"Install\"\n";
+
+    #[test]
+    fn a_held_lock_is_a_system_path_counted_from_a_step_that_exists() {
+        let s = with_steps(LOCK, PRESS).unwrap();
+        let l = &s.stand.hold_locks[0];
+        assert_eq!(l.kind(), crate::stand_system::LockKind::Fcntl);
+        assert_eq!((l.seconds, l.after.as_deref()), (20, Some("Install")));
+        assert!(s.stand.changes_system());
+        let e = with_steps(LOCK, STEP).unwrap_err();
+        assert!(e.contains("not the label of a step"), "{e}");
+        let bad_kind = LOCK.replace("seconds", "kind = \"posix\"\nseconds");
+        assert!(with_steps(&bad_kind, PRESS)
+            .unwrap_err()
+            .contains("fcntl, flock or file"));
+        let zero = LOCK.replace("= 20", "= 0");
+        assert!(with_steps(&zero, PRESS).unwrap_err().contains("1…3600"));
+        let tmp = LOCK.replace("/var/lib/dpkg/lock-frontend", "/tmp/l");
+        assert!(with_steps(&tmp, PRESS).is_err());
+        let twice = format!(
+            "{LOCK}[[stand.hold_lock]]\npath = \"/var/lib/dpkg/lock-frontend\"\nseconds = 1\n"
+        );
+        assert!(with_steps(&twice, PRESS).unwrap_err().contains("twice"));
+    }
+
+    #[test]
+    fn called_reads_the_blocked_calls_after_a_declared_lock() {
+        let called = "\n[[step]]\ndo = \"called\"\ncontains = [\"apt-get\", \"conky-all\"]\nafter_lock = \"/var/lib/dpkg/lock-frontend\"\ntimeout = 60\n";
+        let s = with_steps(LOCK, &format!("{PRESS}{called}")).unwrap();
+        let st = &s.steps[1];
+        assert_eq!(st.only, Only::Stand);
+        assert!(!st.shot);
+        assert!(
+            st.label.contains("conky-all") && st.label.contains("released"),
+            "{}",
+            st.label
+        );
+        match &st.action {
+            Action::Called {
+                contains,
+                gone,
+                after_lock,
+            } => {
+                assert_eq!(contains.len(), 2);
+                assert!(!gone);
+                assert_eq!(after_lock.as_deref(), Some("/var/lib/dpkg/lock-frontend"));
+            }
+            a => panic!("{a:?}"),
+        }
+        let other = called.replace("/var/lib/dpkg/lock-frontend", "/var/lib/apt/lists/lock");
+        assert!(with_steps(LOCK, &format!("{PRESS}{other}"))
+            .unwrap_err()
+            .contains("not a [[stand.hold_lock]]"));
+        let gone = "\n[[step]]\ndo = \"called\"\ncontains = \"yay\"\ngone = true\n";
+        assert!(with_steps("", gone).is_ok());
+        assert!(with_steps("", "\n[[step]]\ndo = \"called\"\n")
+            .unwrap_err()
+            .contains("needs contains"));
+        let elsewhere = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\nafter_lock = \"/a/b\"\n";
+        assert!(with_steps("", elsewhere)
+            .unwrap_err()
+            .contains("only for called"));
+    }
+
+    #[test]
+    fn within_seconds_waits_for_an_element_after_another_step() {
+        let w = "\n[[step]]\ndo = \"wait\"\ncontains = \"waiting for\"\nwithin_seconds = 5\n";
+        let s = with_steps("", &format!("{PRESS}{w}")).unwrap();
+        match &s.steps[1].action {
+            Action::Wait { within, .. } => assert_eq!(*within, Some(Duration::from_secs(5))),
+            a => panic!("{a:?}"),
+        }
+        assert!(with_steps("", w).unwrap_err().contains("the first"));
+        let gone = w.replace("within_seconds", "gone = true\nwithin_seconds");
+        assert!(with_steps("", &format!("{PRESS}{gone}")).is_err());
+        let other = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\nwithin_seconds = 1\n";
+        assert!(with_steps("", &format!("{PRESS}{other}"))
+            .unwrap_err()
+            .contains("only for wait"));
+    }
+
+    #[test]
+    fn warnings_are_judged_by_a_step_or_at_the_end() {
+        let s = with_steps(
+            "warnings = \"fail\"\nwarnings_allow = [\"Card.qml:42\"]\n",
+            STEP,
+        )
+        .unwrap();
+        assert_eq!(s.stand.warnings.as_deref(), Some("fail"));
+        assert!(with_steps("warnings = \"loud\"\n", STEP)
+            .unwrap_err()
+            .contains("fail or report"));
+        assert!(with_steps("warnings_allow = [\"x\"]\n", STEP)
+            .unwrap_err()
+            .contains("without warnings"));
+        let step = "\n[[step]]\ndo = \"remember\"\nmark = \"a\"\n\n[[step]]\ndo = \"no_warnings\"\nmark = \"a\"\nexcept = [\"Binding loop detected for property \\\"implicitWidth\\\"\"]\n";
+        let s = with_steps("", step).unwrap();
+        let st = &s.steps[1];
+        assert_eq!(st.only, Only::Stand);
+        assert!(!st.shot);
+        match &st.action {
+            Action::NoWarnings { allow, since } => {
+                assert_eq!(allow.len(), 1);
+                assert_eq!(since.as_deref(), Some("a"));
+            }
+            a => panic!("{a:?}"),
+        }
+        let no_mark = "\n[[step]]\ndo = \"no_warnings\"\nmark = \"zz\"\n";
+        assert!(with_steps("", no_mark).unwrap_err().contains("no remember"));
+        let named = "\n[[step]]\ndo = \"no_warnings\"\nname = \"x\"\n";
+        assert!(with_steps("", named).is_err());
+    }
+
+    #[test]
+    fn relaunch_takes_a_language_and_keeps_the_profile_by_default() {
+        let step = "\n[[step]]\ndo = \"relaunch\"\nlanguage = \"en\"\n";
+        let s = with_steps("", step).unwrap();
+        assert_eq!(s.steps[0].only, Only::Stand);
+        assert_eq!(
+            s.steps[0].label,
+            "start the window again in en, same profile"
+        );
+        assert_eq!(
+            s.steps[0].action,
+            Action::Relaunch {
+                language: Some("en".into()),
+                keep_profile: true
+            }
+        );
+        let fresh = "\n[[step]]\ndo = \"relaunch\"\nkeep_profile = false\n";
+        assert!(matches!(
+            with_steps("", fresh).unwrap().steps[0].action,
+            Action::Relaunch {
+                language: None,
+                keep_profile: false
+            }
+        ));
+        let bad = "\n[[step]]\ndo = \"relaunch\"\nlanguage = \"en; rm\"\n";
+        assert!(with_steps("", bad).unwrap_err().contains("language code"));
+        let live = "\n[[step]]\ndo = \"relaunch\"\nonly = \"live\"\n";
+        assert!(with_steps("", live).is_err());
+        let elsewhere = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\nlanguage = \"en\"\n";
+        assert!(with_steps("", elsewhere)
+            .unwrap_err()
+            .contains("only for relaunch"));
+    }
+
+    #[test]
+    fn the_tray_step_needs_a_tray_and_one_of_menu_or_names() {
+        let step =
+            "\n[[step]]\ndo = \"tray\"\nname = \"Rexon\"\nmenu = [\"Sections\", \"Steam\"]\n";
+        let s = with_steps("tray = true\n", step).unwrap();
+        assert_eq!(s.steps[0].only, Only::Stand);
+        assert_eq!(
+            s.steps[0].label,
+            "the tray icon \"Rexon\": menu → Sections → Steam"
+        );
+        match &s.steps[0].action {
+            Action::Tray { item, menu, names } => {
+                assert_eq!(item, &vec!["Rexon".to_string()]);
+                assert_eq!(menu.len(), 2);
+                assert!(names.is_empty());
+            }
+            a => panic!("{a:?}"),
+        }
+        assert!(with_steps("", step)
+            .unwrap_err()
+            .contains("[stand] tray = true"));
+        let both = "\n[[step]]\ndo = \"tray\"\nmenu = \"Quit\"\nnames = [\"Quit\"]\n";
+        assert!(with_steps("tray = true\n", both)
+            .unwrap_err()
+            .contains("one of them"));
+        let bare = "\n[[step]]\ndo = \"tray\"\n";
+        assert_eq!(
+            with_steps("tray = true\n", bare).unwrap().steps[0].label,
+            "the tray icon: activate"
+        );
+        let elsewhere = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\nmenu = \"Quit\"\n";
+        assert!(with_steps("", elsewhere)
+            .unwrap_err()
+            .contains("only for tray"));
+    }
+
+    #[test]
+    fn file_and_desktop_entry_take_a_path() {
+        let f = "\n[[step]]\ndo = \"file\"\npath = \"~/.local/share/applications/rexon*.desktop\"\ncontains = \"Exec=\"\n";
+        let s = with_steps("", f).unwrap();
+        assert_eq!(
+            s.steps[0].action,
+            Action::File {
+                path: "~/.local/share/applications/rexon*.desktop".into(),
+                contains: vec!["Exec=".into()],
+                gone: false,
+                min_count: None
+            }
+        );
+        assert_eq!(s.steps[0].only, Only::Both);
+        let gone = "\n[[step]]\ndo = \"file\"\npath = \"/usr/share/applications/rexon.desktop\"\ngone = true\n";
+        assert_eq!(
+            with_steps("", gone).unwrap().steps[0].label,
+            "no file /usr/share/applications/rexon.desktop"
+        );
+        for bad in ["~/a/*/b", "rel/x", "/a/../b", "$HOME/x"] {
+            let t = format!("\n[[step]]\ndo = \"file\"\npath = \"{bad}\"\n");
+            assert!(with_steps("", &t).is_err(), "{bad}");
+        }
+        let both = "\n[[step]]\ndo = \"file\"\npath = \"~/x\"\ngone = true\ncontains = \"y\"\n";
+        assert!(with_steps("", both).is_err());
+        let de = "\n[[step]]\ndo = \"desktop_entry\"\npath = \"$XDG_DATA_HOME/applications/rexon.desktop\"\nlanguage = \"ru\"\n";
+        match &with_steps("", de).unwrap().steps[0].action {
+            Action::DesktopEntry { keys, language, .. } => {
+                assert_eq!(keys, &["Name", "Comment", "Exec"]);
+                assert_eq!(language.as_deref(), Some("ru"));
+            }
+            a => panic!("{a:?}"),
+        }
+        let ex =
+            "\n[[step]]\ndo = \"desktop_entry\"\npath = \"~/x.desktop\"\nexcept = [\"NotShowIn\"]\n";
+        match &with_steps("", ex).unwrap().steps[0].action {
+            Action::DesktopEntry { except, .. } => assert_eq!(except, &["NotShowIn"]),
+            a => panic!("{a:?}"),
+        }
+        let stray = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\npath = \"~/x\"\n";
+        assert!(with_steps("", stray).unwrap_err().contains("only for file"));
+    }
+
+    #[test]
+    fn not_black_is_an_absent_black() {
+        let d = "name = \"d\"\n[stand]\ndesktop = \"mate\"\nwindow = true\n";
+        let area = "area = { x = 1, y = 2, w = 3, h = 4 }\n";
+        let s = parse(&format!("{d}[[step]]\ndo = \"not_black\"\n{area}")).unwrap();
+        assert_eq!(
+            s.steps[0].action,
+            Action::Color {
+                area: crate::visual_compare::Rect {
+                    x: 1,
+                    y: 2,
+                    w: 3,
+                    h: 4
+                },
+                rgb: [0, 0, 0],
+                threshold: DEFAULT_BLACK_THRESHOLD,
+                share: DEFAULT_ABSENT_SHARE,
+                absent: true
+            }
+        );
+        assert_eq!(s.steps[0].label, "the area 3x4 at 1,2 is not black");
+        let other = parse(&format!(
+            "{d}[[step]]\ndo = \"color\"\ncolor = \"#102030\"\nabsent = true\nshare = 0.2\n{area}"
+        ))
+        .unwrap();
+        assert_eq!(other.steps[0].label, "the area 3x4 at 1,2 is not #102030");
+        assert!(parse(&format!(
+            "{d}[[step]]\ndo = \"not_black\"\ncolor = \"#000000\"\n{area}"
+        ))
+        .is_err());
+        assert!(parse(&format!(
+            "{d}[[step]]\ndo = \"note\"\nmessage = \"x\"\nabsent = true\n"
+        ))
+        .is_err());
+        assert!(parse(&format!(
+            "name = \"d\"\n[[step]]\ndo = \"not_black\"\n{area}"
+        ))
+        .is_err());
     }
 }

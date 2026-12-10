@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+- `color` takes `absent = true`: the colour must stay below `share` of the
+  area at every look until the timeout; `not_black` is that for black (a
+  black window over the desktop's wallpaper).
+- New steps `file` (a path of the window's folders or absolute, `*` in the
+  last part: exists with `contains`/`min_count`, or `gone`) and
+  `desktop_entry` (keys, their translations for `language`, `Exec` that
+  exists, `desktop-file-validate` errors; `except` for known findings).
+- `[stand] tray = true` serves a StatusNotifierWatcher on the stand; the
+  new step `tray` finds the window's icon (by id, title or tooltip), lists
+  its menu, checks entries (`names`), clicks one (`menu`, through the safety
+  door) or activates the icon.
+- New step `relaunch`: the stand window is closed and started again, in
+  another `language` if given, with the profile the first start left (or a
+  fresh one, `keep_profile = false`): a cache written in one language and
+  read in another shows up.
+- Toolkit warnings in the window's output: the step `no_warnings` (since a
+  `remember`, `except` for the known ones) and `[stand] warnings = "fail"`
+  (or `"report"`) with `warnings_allow` judge `window.log` for binding loops,
+  values of the wrong type and script errors. The stand window runs with
+  `QT_FORCE_STDERR_LOGGING=1`.
+- `[[stand.hold_lock]]`: the stand holds a package manager lock (`fcntl`,
+  `flock` or a `file` that exists) at a system path for `seconds`, counted
+  from the window's start or from the end of a step (`after`). New step
+  `called`: a blocked call with these words came (or not), and with
+  `after_lock` only after that lock was released; blocked calls are written
+  with their times. `wait` takes `within_seconds`: the element appears at
+  most that long after the previous step began.
+- `[stand] distro = "debian"` (and `ubuntu`, `mint`, `lmde`, `fedora`,
+  `opensuse`, `steamos`, `arch`) or `os_release = '''…'''`: the window reads
+  another distribution's `os-release`; `[[stand.system_file]]` puts any file
+  at a system path, read-only, through a throw-away overlay where its folder
+  does not exist on this machine. Defects of Debian or Fedora are caught on
+  an Arch machine.
+- `--all` runs the scenarios of the folders one level down too
+  (`tools/robot-scenarios/brighella/…`): one run for every scenario.
+- A scenario whose `[stand] share` this machine lacks (a missing path, a `*`
+  matching nothing) is SKIPPED, not run to fail on "not found".
+- `[stand] web_page` on a desktop stand: the application's own wallpaper host
+  (`App::web_page_host`) shows a web page instead of the waywallen daemon; its
+  output is the new `host` log.
+- `WallpaperEngine::fallback_daemons`: daemons tried after `waywallen` in PATH
+  (a Flatpak app's launcher), started without `--plugin`.
 - New step `accessible`: every control on screen has a role and a name a
   screen reader can say — no nameless sliders, no clickable fillers, no
   symbol-only or code-like names, no English in a translated window.
@@ -14,6 +56,9 @@
   (a cache file named by an account number the scenario does not spell out).
 - `script` step: count the elements on screen whose names have letters of a
   writing system (no Cyrillic titles in an English window, and the like).
+- `full_text` step: the names of the elements (card titles) are shown whole
+  on screen — read with OCR inside each element's rectangle, not cut to "…";
+  with `tooltip = true` a cut one passes when hovering shows its whole name.
 - `not_blank` step: the picture of an element is really drawn (many colours,
   none covering most of it), not an empty or one-colour frame.
 - `position` step: an element stands right of / left of / above / below another
