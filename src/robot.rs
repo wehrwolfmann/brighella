@@ -85,6 +85,8 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 /// An AT-SPI object reference: (bus name, object path) — D-Bus `(so)`.
 type ObjRef = (String, OwnedObjectPath);
+/// An element with the title of its window (empty for the main one).
+type Titled = (Node, String);
 
 /// An element with no scroll bar and no clipping ancestor, yet outside the
 /// window: in a flat tree (Qt 6.8 puts the items of a QML list straight
@@ -317,8 +319,8 @@ fn first_scroll_mode() -> u8 {
 }
 
 /// The stand's screen; the window is resized to it (no window manager there).
-const STAND_W: u32 = 1920;
-const STAND_H: u32 = 1200;
+const STAND_W: u32 = sc::STAND_SCREEN.0;
+const STAND_H: u32 = sc::STAND_SCREEN.1;
 
 /// The window binary the robot looks for ([`crate::app::App::window_exe`]).
 fn window_exe() -> &'static str {
@@ -360,24 +362,7 @@ fn stand_dirs(profile: &Path) -> sc::StandDirs {
 
 /// Roles a person interacts with. An element of such a role must have a
 /// name (a screen reader announces it) and must be focusable.
-const INTERACTIVE_ROLES: &[&str] = &[
-    "push button",
-    "toggle button",
-    "check box",
-    "radio button",
-    "page tab",
-    "combo box",
-    "text",
-    "entry",
-    "password text",
-    "slider",
-    "spin button",
-    "menu item",
-    "check menu item",
-    "radio menu item",
-    "link",
-    "button",
-];
+const INTERACTIVE_ROLES: &[&str] = sc::CONTROL_ROLES;
 
 /// Roles a `choose` step looks in when the scenario names no role.
 const CHOICE_ROLES: &[&str] = &[
@@ -421,6 +406,9 @@ struct Node {
     role: String,
     name: String,
     description: String,
+    /// `AccessibleId`: the window's own id of the element, for tools (Qt
+    /// Quick: `Accessible.id`); empty — none.
+    id: String,
     states: u64,
     actions: Vec<String>,
     editable: bool,
@@ -520,6 +508,9 @@ impl Atspi {
             body,
         )?;
         let body = msg.body();
+        // The binding outlives `body`'s borrow of `msg`: returned directly,
+        // the temporary would be dropped after `msg`.
+        #[allow(clippy::let_and_return)]
         let out = body.deserialize::<R>();
         out
     }
@@ -613,6 +604,7 @@ impl Atspi {
             near: String::new(),
             name: self.prop_string(obj, IFACE_ACCESSIBLE, "Name"),
             description: self.prop_string(obj, IFACE_ACCESSIBLE, "Description"),
+            id: self.prop_string(obj, IFACE_ACCESSIBLE, "AccessibleId"),
             states,
             actions,
             editable: ifaces.iter().any(|i| i == IFACE_EDITABLE_TEXT),
@@ -843,8 +835,9 @@ struct Audit {
 
 fn audit(nodes: &[Node]) -> Audit {
     // Only what is on screen now: pages of other sections stay in the tree
-    // (hidden), and they are audited when the robot opens them.
-    let shown: Vec<&Node> = nodes.iter().filter(|n| n.has(STATE_SHOWING)).collect();
+    // (hidden), and they are audited when the robot opens them. The items
+    // of a grid card count too: Qt marks them VISIBLE but not SHOWING.
+    let shown: Vec<&Node> = nodes.iter().filter(|n| n.on_screen()).collect();
     let mut a = Audit {
         total: shown.len(),
         ..Default::default()
@@ -1001,7 +994,9 @@ impl Stand {
 
         // A temporary profile. Short path in the temp dir: XDG_RUNTIME_DIR holds sockets.
         let profile = std::env::temp_dir().join(format!("brighella-{}", std::process::id()));
-        for d in ["home", "config", "data", "cache", "state", "runtime", "bin"] {
+        for d in [
+            "home", "config", "data", "cache", "state", "runtime", "bin", "tmp",
+        ] {
             std::fs::create_dir_all(profile.join(d)).map_err(|e| format!("profile: {e}"))?;
         }
         // XDG_RUNTIME_DIR holds sockets (108-byte limit, GTK helpers on the bus
@@ -1106,6 +1101,16 @@ impl Stand {
         // mounting runs the same program.
         env.retain(|(k, _)| k != "APPIMAGE_EXTRACT_AND_RUN");
         env.push(("APPIMAGE_EXTRACT_AND_RUN".into(), "1".into()));
+        // ...into the profile, not /tmp: the AppImage runtime removes its
+        // /tmp/appimage_extracted_<md5> only when its child exits on its own,
+        // and the stand stops the window with a signal to the whole group, so
+        // every run left 1.2–1.5 GB in /tmp (RAM on many machines). The profile
+        // goes with the stand, and two stands no longer share one extracted tree.
+        env.retain(|(k, _)| k != "TMPDIR");
+        env.push((
+            "TMPDIR".into(),
+            profile.join("tmp").to_string_lossy().into_owned(),
+        ));
         for (k, v) in &config.env {
             env.retain(|(ek, _)| ek != k);
             env.push((k.clone(), v.clone()));
@@ -1286,6 +1291,13 @@ impl Stand {
     /// size and a grid shows two rows. Spread the windows of the process
     /// over the stand's screen (only the stand's own X server).
     fn maximize(&self, pid: u32) -> String {
+        self.resize(pid, None)
+    }
+
+    /// Spreads the window over the stand screen, or sets it to `size` (a
+    /// maximized window of a smaller screen: `[stand] window_size`).
+    fn resize(&self, pid: u32, size: Option<[u32; 2]>) -> String {
+        let [w, h] = size.unwrap_or([STAND_W, STAND_H]);
         let Some(xdotool) = which("xdotool") else {
             return "no xdotool: the window keeps its own size".into();
         };
@@ -1306,14 +1318,11 @@ impl Stand {
                 .env("DISPLAY", &self.display)
                 .status();
             let _ = Command::new(&xdotool)
-                .args(["windowsize", id, &STAND_W.to_string(), &STAND_H.to_string()])
+                .args(["windowsize", id, &w.to_string(), &h.to_string()])
                 .env("DISPLAY", &self.display)
                 .status();
         }
-        format!(
-            "window resized to {STAND_W}×{STAND_H} ({} X window(s))",
-            ids.len()
-        )
+        format!("window resized to {w}×{h} ({} X window(s))", ids.len())
     }
 
     fn launch(&mut self, window: &Path, out: &Path) -> Result<u32, String> {
@@ -2176,7 +2185,7 @@ fn check_not_recursive(path: &Path, bin: &Path) -> Result<(), String> {
 
 /// The bubblewrap command line: the whole file system as it is, the live
 /// HOME read-only (the stand profile and its runtime folder stay writable),
-/// `[stand] share` bound read-only into the stand HOME, and the
+/// `[stand] share` bound read-only into the stand profile, and the
 /// [`BLOCKED_COMMANDS`] that exist replaced by the stub — even when called
 /// by absolute path.
 fn bwrap_args(
@@ -2203,19 +2212,42 @@ fn bwrap_args(
     for dir in [profile, runtime] {
         a.extend(["--bind".into(), s(dir), s(dir)]);
     }
-    for sh in share {
-        let Some((dir, rel)) = sc::share_parts(sh) else {
+    let live = sc::StandDirs::live(&home.to_string_lossy(), |k| std::env::var(k).ok());
+    let binds = sc::share_binds(share, &live, &stand_dirs(profile));
+    // A `*` in the last part: every matching file or folder of the live
+    // side, each bound on its own (the account number in a cache name).
+    let mut expanded = Vec::new();
+    for (sh, src, dst) in binds {
+        let Some((dir, pat)) = src.rsplit_once('/').filter(|(_, p)| p.contains('*')) else {
+            expanded.push((sh, src, dst));
             continue;
         };
-        let src = sc::live_share_base(dir, &home).join(rel);
-        if !src.exists() {
-            notes.push(format!(
-                "share {sh}: {} does not exist, skipped",
-                src.display()
-            ));
+        let dst_dir = dst
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_default();
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| sc::name_matches(pat, n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        if names.is_empty() {
+            notes.push(format!("share {sh}: nothing matches in {dir}, skipped"));
+        }
+        for n in names {
+            expanded.push((sh, format!("{dir}/{n}"), format!("{dst_dir}/{n}")));
+        }
+    }
+    for (sh, src, dst) in expanded {
+        if !Path::new(&src).exists() {
+            notes.push(format!("share {sh}: {src} does not exist, skipped"));
             continue;
         }
-        a.extend(["--ro-bind".into(), s(&src), s(&profile.join(dir).join(rel))]);
+        a.extend(["--ro-bind".into(), src, dst]);
         notes.push(format!("share {sh}: read-only in the stand profile"));
     }
     for c in BLOCKED_COMMANDS {
@@ -2687,7 +2719,7 @@ impl Session {
     /// buttons of the active application window (of every app window when none
     /// says it is active), each with the title of its window (empty for the
     /// main one).
-    fn key_targets(&self) -> (Vec<(Node, String)>, Vec<(Node, String)>) {
+    fn key_targets(&self) -> (Vec<Titled>, Vec<Titled>) {
         let wins = self.windows();
         let active: Vec<&Win> = wins.iter().filter(|w| w.active).collect();
         let wins: Vec<&Win> = if active.is_empty() {
@@ -3332,6 +3364,109 @@ fn push_audit(r: &mut String, a: &Audit) {
     }
 }
 
+/// The deepest element holding the focus (containers report "focused" too
+/// when the focus is inside them).
+fn focused_stop(at: &Atspi, win: &ObjRef) -> Option<Node> {
+    at.walk(win, true)
+        .into_iter()
+        .filter(|n| n.has(STATE_FOCUSED) && n.depth > 0)
+        .max_by_key(|n| n.depth)
+}
+
+/// The keyboard walk of one section: Tab up to `presses` times until the
+/// focus comes back to where it started, then one Shift+Tab, which must go
+/// back to the stop before. Lists stops without a name or without a visible
+/// focus, the focusable controls on screen Tab never reached, and what is
+/// clickable on screen but takes no focus at all (reached by the mouse only).
+fn section_tab_walk(r: &mut String, at: &Atspi, win: &ObjRef, presses: usize, nodes: &[Node]) {
+    let shown: Vec<&Node> = nodes.iter().filter(|n| n.on_screen()).collect();
+    let controls: Vec<(String, String)> = shown
+        .iter()
+        .filter(|n| n.interactive() && n.has(STATE_SENSITIVE) && n.has(STATE_FOCUSABLE))
+        .map(|n| (n.role.clone(), n.name.clone()))
+        .collect();
+    let start = focused_stop(at, win).map(|n| (n.role, n.name));
+    let mut stops: Vec<Option<(String, String)>> = vec![start];
+    for _ in 0..presses {
+        if let Err(e) = at.key(KEYSYM_TAB) {
+            let _ = writeln!(r, "  keyboard: the key press failed: {e}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        stops.push(focused_stop(at, win).map(|n| (n.role, n.name)));
+        if stops.len() > 2 && stops.last() == stops.first() && stops[0].is_some() {
+            break;
+        }
+    }
+    let w = sc::judge_tab_walk(&stops, &controls);
+    let back = if stops.len() >= 3 {
+        let _ = at.key(sc::keysym("BackTab").unwrap_or(0xfe20));
+        std::thread::sleep(Duration::from_millis(250));
+        let now = focused_stop(at, win).map(|n| (n.role, n.name));
+        if now == stops[stops.len() - 2] {
+            "goes back one stop".to_string()
+        } else {
+            format!(
+                "went to {} instead of {}",
+                now.map_or("(nothing focused)".into(), |(ro, na)| format!(
+                    "[{ro}] \"{}\"",
+                    short(&na, 40)
+                )),
+                stops[stops.len() - 2].clone().map_or(
+                    "(nothing focused)".into(),
+                    |(ro, na)| format!("[{ro}] \"{}\"", short(&na, 40))
+                )
+            )
+        }
+    } else {
+        "not tried (fewer than two stops)".to_string()
+    };
+    let _ = writeln!(
+        r,
+        "  keyboard: {} stop(s){}, without a name: {}, without visible focus: {}; Shift+Tab {back}",
+        w.cycle.unwrap_or(stops.len() - 1),
+        match w.cycle {
+            Some(_) => " until the focus came back".to_string(),
+            None => format!(" — the focus did NOT come back to the start in {presses} presses"),
+        },
+        w.unnamed,
+        w.lost
+    );
+    for (what, n) in &w.unreached {
+        let times = if *n > 1 {
+            format!(" ×{n}")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(r, "    not reached by Tab: {what}{times}");
+    }
+    let mut mouse_only: BTreeMap<String, usize> = BTreeMap::new();
+    for n in &shown {
+        let acts = n
+            .actions
+            .iter()
+            .any(|x| x != "SetFocus" && x != "Set Focus");
+        if acts && n.has(STATE_SENSITIVE) && !n.has(STATE_FOCUSABLE) && n.role != "page tab" {
+            *mouse_only
+                .entry(format!(
+                    "[{}] \"{}\" in {}",
+                    n.role,
+                    short(&n.name, 40),
+                    n.where_()
+                ))
+                .or_default() += 1;
+        }
+    }
+    for (what, n) in mouse_only {
+        let times = if n > 1 {
+            format!(" ×{n}")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(r, "    clickable, takes no focus: {what}{times}");
+    }
+}
+
 fn run_audit(a: &Args) -> Result<String, String> {
     clean_out(&a.out)?;
     if !a.window.exists() {
@@ -3484,6 +3619,13 @@ fn run_audit(a: &Args) -> Result<String, String> {
             .not_focusable
             .extend(au.not_focusable.iter().cloned());
         totals.roleless.extend(au.roleless.iter().cloned());
+
+        // Keyboard: from the section tab, Tab until the focus comes back.
+        if a.tabs > 0 {
+            let _ = drv.focus(tab, "");
+            std::thread::sleep(Duration::from_millis(300));
+            section_tab_walk(&mut r, at, &win, a.tabs, &nodes);
+        }
 
         // Search: the first editable field whose name says "search".
         let fields: Vec<&Node> = nodes
@@ -3724,10 +3866,15 @@ struct Run<'a> {
     /// The scenario file (golden paths are found from its tree).
     scenario: PathBuf,
     update_golden: bool,
+    /// The kind of the window (`--window`): its own golden pictures.
+    window_kind: sc::WindowKind,
     /// The number of the step being run (file names of a compare).
     step_no: usize,
     /// The interface language of the window (`untranslated` steps).
     language: String,
+    /// The window's HOME: the stand profile's, or the session's live
+    /// (`home_paths` steps).
+    home: String,
     /// A desktop stand: its window manager keeps the desktop windows in
     /// order, and the robot must not lower them.
     desktop_stand: bool,
@@ -4651,6 +4798,45 @@ impl Run<'_> {
     /// The picture a compare step checks: the element's rectangle (or the
     /// main window's) cut from the stand's screen, taken when two looks in a
     /// row agree (a card still drawing its preview, a fading highlight).
+    /// A compared element must be wholly in view: the toolkit marks a card
+    /// clipped by its scrolled area SHOWING, and a wait that scrolled to find
+    /// it (a catalog still loading) may leave it half under the area's edge —
+    /// its rectangle would then cut out the page above it. Such an element is
+    /// scrolled into the middle of the area first (as a press does).
+    fn wholly_in_view(&mut self, target: &Target, node: Node, ctx: &str) -> Node {
+        let Some(win) = self.s.windows().into_iter().find(|w| {
+            if ctx.is_empty() {
+                w.main
+            } else {
+                w.title == ctx
+            }
+        }) else {
+            return node;
+        };
+        // `scroll_to` stops as soon as the toolkit marks the target SHOWING,
+        // which a clipped card already is: look at its place again after
+        // each scroll, a few times.
+        let mut node = node;
+        for _ in 0..6 {
+            let Some(place) = self.s.placed(&node, &win) else {
+                break;
+            };
+            if place.visible {
+                break;
+            }
+            self.drv.log(format!(
+                "compare: {} is not wholly in view ({}), scrolled to",
+                node.short(),
+                place.brief()
+            ));
+            match self.scroll_to(target, &node, &win, &place) {
+                Some((n, _)) => node = n,
+                None => break,
+            }
+        }
+        node
+    }
+
     fn steady_picture(
         &mut self,
         s: &Step,
@@ -4659,7 +4845,7 @@ impl Run<'_> {
     ) -> Result<(visual_compare::Rgba, String), Outcome> {
         let node = match region {
             Some(t) => match self.wait_for(t, false, s.timeout) {
-                Ok(Some((n, _))) => Some(n),
+                Ok(Some((n, ctx))) => Some(self.wholly_in_view(t, n, &ctx)),
                 Ok(None) => {
                     return Err(Outcome::Fail(
                         "internal: the element was not returned".into(),
@@ -4722,7 +4908,12 @@ impl Run<'_> {
             Ok(p) => p,
             Err(o) => return o,
         };
-        let path = sc::golden_file(&self.scenario, golden);
+        let path = sc::golden_for_kind(
+            &sc::golden_file(&self.scenario, golden),
+            self.window_kind,
+            self.update_golden,
+            |p| p.exists(),
+        );
         let keep = |name: &str, img: &visual_compare::Rgba| -> String {
             let f = format!("{slug}-{name}.png");
             match visual_compare::save(img, &self.out.join(&f)) {
@@ -4766,6 +4957,90 @@ impl Run<'_> {
                     ))
                 }
             }
+        }
+    }
+
+    /// The main window in reading order for the card checks (`pictures`,
+    /// `unique`); `showing_only` — what is on screen.
+    fn seen(&self, showing_only: bool) -> Vec<sc::Seen> {
+        self.s
+            .at
+            .walk(&self.s.main, showing_only)
+            .iter()
+            .map(|n| sc::Seen {
+                depth: n.depth,
+                role: n.role.clone(),
+                name: n.name.clone(),
+                id: n.id.clone(),
+                rect: self.s.at.extents(n),
+                shown: n.shown,
+            })
+            .collect()
+    }
+
+    /// `pictures`: every card on screen shows a stand-in or a picture that is
+    /// not one colour (`sc::judge_pictures`, `visual_compare::flat_share`).
+    fn pictures(
+        &mut self,
+        s: &Step,
+        target: &Target,
+        size: &sc::SizeReq,
+        part: [f64; 4],
+        waiting: &[String],
+        flat: f64,
+    ) -> Outcome {
+        let cards = sc::judge_pictures(&self.seen(true), target, size, part, waiting);
+        if cards.is_empty() {
+            return Outcome::Fail(format!("no {} on screen to judge", target.describe()));
+        }
+        let slug = sc::file_slug(self.step_no, &s.label);
+        let tmp = self.out.join(format!("{slug}-screen.png"));
+        let screen = match self.capture_screen(&tmp) {
+            Ok(p) => p,
+            Err(e) => return Outcome::Fail(format!("no screenshot: {e}")),
+        };
+        let (mut waits, mut drawn, mut bad) = (0, 0, Vec::new());
+        for (k, card) in cards.iter().enumerate() {
+            match card {
+                sc::CardPicture::Waiting { .. } => waits += 1,
+                sc::CardPicture::Area { name, rect } => {
+                    let r = visual_compare::Rect {
+                        x: rect.0 as i64,
+                        y: rect.1 as i64,
+                        w: rect.2 as i64,
+                        h: rect.3 as i64,
+                    };
+                    let pic = match visual_compare::crop(&screen, r) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            bad.push(format!("\"{name}\": {e}"));
+                            continue;
+                        }
+                    };
+                    let share = visual_compare::flat_share(&pic);
+                    if share >= flat {
+                        let color = visual_compare::dominant_color(&pic)
+                            .map(|c| format!(" #{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
+                            .unwrap_or_default();
+                        let f = self.keep(&slug, &format!("empty-{k}"), &pic);
+                        bad.push(format!(
+                            "\"{name}\": an empty picture, {:.1} % one colour{color} (see {f})",
+                            share * 100.0
+                        ));
+                    } else {
+                        drawn += 1;
+                    }
+                }
+            }
+        }
+        if bad.is_empty() {
+            Outcome::Pass(format!(
+                "{} × {}: {drawn} with a picture, {waits} with the stand-in",
+                cards.len(),
+                target.describe()
+            ))
+        } else {
+            Outcome::Fail(bad.join("; "))
         }
     }
 
@@ -5263,6 +5538,7 @@ impl Run<'_> {
                 states,
                 size,
                 min_count,
+                beside,
             } => {
                 // A short grace: the window may still be redrawing after the last action.
                 let grace = s.timeout.min(Duration::from_secs(5));
@@ -5307,6 +5583,31 @@ impl Run<'_> {
                                     bad.extend(size.check(w, h));
                                 }
                                 None => bad.push("a size (the toolkit gave no rectangle)".into()),
+                            }
+                        }
+                        for (right, other) in [(true, &beside.right_of), (false, &beside.left_of)] {
+                            let Some(other) = other else { continue };
+                            let t = sc::Target {
+                                name: vec![other.clone()],
+                                window: target.window,
+                                ..Default::default()
+                            };
+                            let me = self.s.at.extents(&n);
+                            let them = match self.wait_for(&t, false, grace) {
+                                Ok(Some((o, _))) => self.s.at.extents(&o),
+                                _ => None,
+                            };
+                            match (me, them) {
+                                (Some((x, _, w, _)), Some((ox, _, ow, _))) => {
+                                    measured.push_str(&format!(" x {x}…{}", x + w));
+                                    bad.extend(sc::Beside::check(right, (x, w), (ox, ow), other));
+                                }
+                                (_, None) => {
+                                    bad.push(format!("\"{other}\" on screen to stand beside"))
+                                }
+                                (None, _) => {
+                                    bad.push("a place (the toolkit gave no rectangle)".into())
+                                }
                             }
                         }
                         if bad.is_empty() {
@@ -5374,6 +5675,88 @@ impl Run<'_> {
                     Outcome::Fail(bad.join("; "))
                 }
             }
+            Action::Pictures {
+                target,
+                size,
+                part,
+                waiting,
+                flat,
+            } => self.pictures(s, target, size, *part, waiting, *flat),
+            Action::Unique { target, size } => {
+                // The whole page: one item twice is a defect wherever it sits.
+                let seen = self.seen(false);
+                let (judged, bad) = sc::check_unique_ids(&seen, target, size);
+                if judged == 0 {
+                    Outcome::Fail(format!("no {} on screen to judge", target.describe()))
+                } else if bad.is_empty() {
+                    Outcome::Pass(format!(
+                        "{judged} × {}: every one a different item",
+                        target.describe()
+                    ))
+                } else {
+                    Outcome::Fail(bad.join("; "))
+                }
+            }
+            Action::Rows { target, inner } => {
+                // The whole page, scrolled out parts too: the rows are geometry.
+                let laid = self.laid();
+                let (judged, rows, bad) = sc::check_card_rows(&laid, target, inner.as_ref());
+                if judged == 0 {
+                    Outcome::Fail(format!("no {} on screen to judge", target.describe()))
+                } else if bad.is_empty() {
+                    Outcome::Pass(format!(
+                        "{judged} × {}: {rows} rows of more than one card, all even",
+                        target.describe()
+                    ))
+                } else {
+                    Outcome::Fail(bad.join("; "))
+                }
+            }
+            Action::Placeholders {
+                target,
+                placeholder,
+            } => {
+                let laid = self.laid();
+                let (judged, bad) = sc::check_placeholders(&laid, target, placeholder);
+                if judged == 0 {
+                    Outcome::Fail(format!("no {} on screen to judge", target.describe()))
+                } else if bad.is_empty() {
+                    Outcome::Pass(format!(
+                        "{judged} × {}: none shows a placeholder",
+                        target.describe()
+                    ))
+                } else {
+                    Outcome::Fail(bad.join("; "))
+                }
+            }
+            Action::ScrollBars { min_length } => {
+                let laid = self.laid();
+                let (judged, bad) = sc::check_scroll_bars(&laid, *min_length);
+                if judged == 0 {
+                    Outcome::Fail("no scroll bar in view to judge".to_string())
+                } else if bad.is_empty() {
+                    Outcome::Pass(format!("{judged} scroll bar(s), each along its view"))
+                } else {
+                    Outcome::Fail(bad.join("; "))
+                }
+            }
+            Action::Position {
+                target,
+                relation,
+                min_gap,
+                within_window,
+            } => self.position(s, target, relation.as_ref(), *min_gap, *within_window),
+            Action::Script {
+                target,
+                script,
+                min,
+                max,
+            } => self.script(s, target, *script, *min, *max),
+            Action::NotBlank {
+                target,
+                min_colors,
+                max_share,
+            } => self.not_blank(s, target, *min_colors, *max_share),
             Action::Shot => Outcome::Pass(String::new()),
             Action::Compare {
                 region,
@@ -5386,7 +5769,97 @@ impl Run<'_> {
             }
             Action::Note(m) => Outcome::Pass(format!("NOTE: {m}")),
             Action::Journal { window } => self.journal(s, *window),
+            Action::HomePaths { window } => self.home_paths(s, *window),
             Action::Untranslated { window, allow } => self.untranslated(s, *window, allow),
+            Action::Fits {
+                vertical: want_v,
+                horizontal: want_h,
+            } => {
+                // Every scroll bar of the main window, judged by what it can
+                // do, not by its picture: one whose value range is not empty
+                // scrolls something (Qt Quick keeps the bars of a fitting
+                // area in the tree, SHOWING, with an empty range; and a bar
+                // may report no rectangle at all).
+                let mut seen = Vec::new();
+                let mut moving = Vec::new();
+                for n in self.s.at.walk(&self.s.main, true) {
+                    if n.role != "scroll bar" || !n.actions.iter().any(|a| a == "Increase") {
+                        continue;
+                    }
+                    let Some(obj) = n.obj.clone() else { continue };
+                    let get = |k: &str| {
+                        self.s
+                            .at
+                            .prop(&obj, IFACE_VALUE, k)
+                            .and_then(|v| f64::try_from(v).ok())
+                    };
+                    let (lo, hi, cur) = (
+                        get("MinimumValue"),
+                        get("MaximumValue"),
+                        get("CurrentValue"),
+                    );
+                    let rect = self.s.at.extents(&n);
+                    let place = rect
+                        .map(|(x, y, w, h)| format!("{x},{y} {w}×{h}"))
+                        .unwrap_or_else(|| "no place".into());
+                    let range = match (lo, hi) {
+                        (Some(l), Some(h)) => format!("{l:.2}…{h:.2}"),
+                        _ => "no range".into(),
+                    };
+                    let line = format!(
+                        "bar {place}, range {range}, value {}{}",
+                        cur.map(|v| format!("{v:.2}")).unwrap_or_else(|| "?".into()),
+                        if n.on_screen() { "" } else { ", not showing" }
+                    );
+                    // Which bars count is the step's `axis`.
+                    let vertical = rect.is_none_or(|(_, _, w, h)| h >= w);
+                    let judged = if vertical { *want_v } else { *want_h };
+                    let movable = match (lo, hi) {
+                        (Some(l), Some(h)) => h - l > 1e-6,
+                        // No range: a shown bar with a place counts.
+                        _ => n.on_screen() && rect.is_some_and(|(_, _, w, h)| w > 0 && h > 0),
+                    };
+                    if judged && movable && n.on_screen() {
+                        moving.push(line);
+                    } else {
+                        seen.push(line);
+                    }
+                }
+                let size = self
+                    .s
+                    .at
+                    .extents(&Node {
+                        obj: Some(self.s.main.clone()),
+                        ..Default::default()
+                    })
+                    .map(|(_, _, w, h)| format!(" ({w}×{h})"))
+                    .unwrap_or_default();
+                if moving.is_empty() {
+                    let way = match (*want_v, *want_h) {
+                        (true, true) => "either way",
+                        (false, true) => "sideways",
+                        _ => "vertically",
+                    };
+                    Outcome::Pass(format!(
+                        "nothing scrolls {way} in the window{size}; {}",
+                        if seen.is_empty() {
+                            "no scroll bars".to_string()
+                        } else {
+                            seen.join("; ")
+                        }
+                    ))
+                } else {
+                    Outcome::Fail(format!(
+                        "the page needs scrolling in the window{size}: {}",
+                        moving.join("; ")
+                    ))
+                }
+            }
+            Action::Accessible {
+                window,
+                except,
+                allow,
+            } => self.accessible(s, *window, except, allow),
             Action::Scroll {
                 target, notches, ..
             } => {
@@ -5864,6 +6337,339 @@ impl Run<'_> {
         }
     }
 
+    /// The main window for the card checks: every element of the page,
+    /// scrolled out parts too, with its depth and rectangle.
+    fn laid(&self) -> Vec<sc::Laid> {
+        self.s
+            .at
+            .walk(&self.s.main, true)
+            .iter()
+            .map(|n| sc::Laid {
+                depth: n.depth,
+                role: n.role.clone(),
+                name: n.name.clone(),
+                rect: self.s.at.extents(n),
+                visible: n.has(STATE_VISIBLE),
+                showing: n.has(STATE_SHOWING),
+            })
+            .collect()
+    }
+
+    /// Every string on screen — names, descriptions, the text of text areas —
+    /// is free of spelled-out home paths (`sc::home_path_in`); waits up to the
+    /// step's timeout for a message on its way out.
+    fn home_paths(&mut self, s: &Step, window: WindowSel) -> Outcome {
+        let t0 = Instant::now();
+        loop {
+            self.keep_desktop_below();
+            let texts = screen_texts(self.s, window);
+            let found = sc::find_home_paths(&texts, &self.home);
+            if found.is_empty() {
+                return Outcome::Pass(format!(
+                    "no home path spelled out among {} strings on screen (HOME {})",
+                    texts.len(),
+                    self.home
+                ));
+            }
+            if t0.elapsed() >= s.timeout {
+                let list: String = found
+                    .iter()
+                    .map(|f| format!("{}\n    in: {}\n", f.path, short(&f.text, 160)))
+                    .collect();
+                let file = format!("{}-home-paths.txt", sc::file_slug(self.step_no, &s.label));
+                let _ = std::fs::write(self.out.join(&file), &list);
+                return Outcome::Fail(format!(
+                    "{} string(s) spell out a home path instead of ~ (HOME {}, see {file}):\n{}",
+                    found.len(),
+                    self.home,
+                    list.trim_end()
+                ));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// A `position` step: both elements are found as for `assert`, their
+    /// rectangles read over AT-SPI and judged by [`sc::check_position`],
+    /// again every half second within the grace (a page still laying out).
+    fn position(
+        &mut self,
+        s: &Step,
+        target: &Target,
+        relation: Option<&(sc::Side, Target)>,
+        min_gap: i32,
+        within_window: bool,
+    ) -> Outcome {
+        let grace = s.timeout.min(Duration::from_secs(5));
+        let t0 = Instant::now();
+        loop {
+            let (a, ac) = match self.wait_for(target, false, s.timeout) {
+                Ok(Some(f)) => f,
+                Ok(None) => return Outcome::Fail("internal: the element was not returned".into()),
+                Err(o) => return o,
+            };
+            let b = match relation {
+                Some((side, t)) => match self.wait_for(t, false, s.timeout) {
+                    Ok(Some((n, _))) => Some((*side, n)),
+                    Ok(None) => {
+                        return Outcome::Fail("internal: the element was not returned".into())
+                    }
+                    Err(o) => return o,
+                },
+                None => None,
+            };
+            let Some(ar) = self.s.at.extents(&a) else {
+                return Outcome::Fail(format!("{} has no place on screen", a.short()));
+            };
+            let br = match &b {
+                Some((side, n)) => match self.s.at.extents(n) {
+                    Some(r) => Some((*side, r)),
+                    None => return Outcome::Fail(format!("{} has no place on screen", n.short())),
+                },
+                None => None,
+            };
+            let win = if within_window {
+                match self.s.at.extents_of(&self.s.main) {
+                    Some(r) => Some(r),
+                    None => return Outcome::Fail("the main window has no place on screen".into()),
+                }
+            } else {
+                None
+            };
+            let other = b
+                .as_ref()
+                .map(|(_, n)| format!(" / {}", n.short()))
+                .unwrap_or_default();
+            match sc::check_position(ar, br, min_gap, win) {
+                Ok(m) => return Outcome::Pass(format!("{}{other}: {m} {}", a.short(), ctx(&ac))),
+                Err(e) if t0.elapsed() >= grace => {
+                    return Outcome::Fail(format!("{}{other}: {e}", a.short()))
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            }
+        }
+    }
+
+    /// A `script` step: every element on screen in the windows the target
+    /// selects, filtered by its role, `contains` and `in` (an ancestor of
+    /// that name), whose name or description has a letter of `script`;
+    /// polled within the timeout. The list goes into `NN-<step>-script.txt`.
+    fn script(
+        &mut self,
+        s: &Step,
+        target: &Target,
+        script: sc::Script,
+        min: usize,
+        max: Option<usize>,
+    ) -> Outcome {
+        let t0 = Instant::now();
+        loop {
+            self.keep_desktop_below();
+            let mut looked = 0usize;
+            let mut found: Vec<String> = Vec::new();
+            for w in self.s.windows() {
+                let wanted = match target.window {
+                    WindowSel::Any => !w.child,
+                    WindowSel::Main => w.main,
+                    WindowSel::Dialog => !w.main && !w.child,
+                    WindowSel::Child => w.child,
+                };
+                if !wanted {
+                    continue;
+                }
+                for n in self.s.at.walk(&w.obj, true) {
+                    if !n.on_screen() || n.editable {
+                        continue;
+                    }
+                    if !target.matches(&n.role, &n.name, &n.description, "") {
+                        continue;
+                    }
+                    if !target.inside.is_empty()
+                        && !n
+                            .path
+                            .iter()
+                            .any(|p| target.inside.iter().any(|i| sc::same_name(i, p)))
+                    {
+                        continue;
+                    }
+                    if n.name.trim().is_empty() && n.description.trim().is_empty() {
+                        continue;
+                    }
+                    looked += 1;
+                    if script.in_text(&n.name) || script.in_text(&n.description) {
+                        let line = format!("[{}] «{}» ({})", n.role, n.name, n.description);
+                        if !found.contains(&line) {
+                            found.push(line);
+                        }
+                    }
+                }
+            }
+            let k = found.len();
+            let ok = k >= min && max.is_none_or(|m| k <= m);
+            if ok || t0.elapsed() >= s.timeout {
+                let file = format!("{}-script.txt", sc::file_slug(self.step_no, &s.label));
+                let _ = std::fs::write(self.out.join(&file), found.join("\n") + "\n");
+                let want = match max {
+                    Some(m) if m == min => format!("{m}"),
+                    Some(m) => format!("{min}…{m}"),
+                    None => format!("at least {min}"),
+                };
+                let said = format!(
+                    "{k} of {looked} {} have {} letters (wanted {want}); see {file}",
+                    if target.is_empty() && target.inside.is_empty() {
+                        "elements".to_string()
+                    } else {
+                        target.describe()
+                    },
+                    script.word()
+                );
+                let head: Vec<&str> = found.iter().take(12).map(String::as_str).collect();
+                return if ok {
+                    Outcome::Pass(said)
+                } else {
+                    Outcome::Fail(format!("{said}:\n{}", head.join("\n")))
+                };
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// `accessible`: every control on screen has a role and a name a person
+    /// understands. Judged once (the page is what the scenario opened);
+    /// "no keyboard focus" is listed but does not fail the step.
+    fn accessible(
+        &mut self,
+        s: &Step,
+        window: WindowSel,
+        except: &[String],
+        extra: &[String],
+    ) -> Outcome {
+        let english = if sc::language_needs_translation(&self.language) {
+            match self.english_allow(extra) {
+                Ok(a) => Some(a),
+                Err(e) => return Outcome::Fail(e),
+            }
+        } else {
+            None
+        };
+        self.keep_desktop_below();
+        let mut lines: Vec<String> = Vec::new();
+        let (mut judged, mut blocking, mut warnings) = (0usize, 0usize, 0usize);
+        for w in self.s.windows() {
+            let wanted = match window {
+                WindowSel::Any => !w.child,
+                WindowSel::Main => w.main,
+                WindowSel::Dialog => !w.main && !w.child,
+                WindowSel::Child => w.child,
+            };
+            if !wanted {
+                continue;
+            }
+            let nodes = self.s.at.walk(&w.obj, true);
+            let views: Vec<sc::ControlView> = nodes
+                .iter()
+                .map(|n| sc::ControlView {
+                    role: n.role.clone(),
+                    name: n.name.clone(),
+                    description: n.description.clone(),
+                    showing: n.on_screen(),
+                    acts: n
+                        .actions
+                        .iter()
+                        .any(|x| x != "SetFocus" && x != "Set Focus"),
+                    sensitive: n.has(STATE_SENSITIVE),
+                    focusable: n.has(STATE_FOCUSABLE),
+                })
+                .collect();
+            judged += views
+                .iter()
+                .filter(|v| v.showing && sc::CONTROL_ROLES.contains(&v.role.as_str()))
+                .count();
+            // A grid of identical cards repeats a finding: one line with a count.
+            let mut counted: Vec<(String, usize)> = Vec::new();
+            for f in sc::find_inaccessible(&views, except, english.as_ref()) {
+                let n = &nodes[f.node];
+                if f.blocking {
+                    blocking += 1;
+                } else {
+                    warnings += 1;
+                }
+                let line = format!(
+                    "  {}{}: [{}] \"{}\" — {}; in {}",
+                    if f.blocking { "" } else { "(warning) " },
+                    f.problem,
+                    n.role,
+                    short(&n.name, 50),
+                    f.why,
+                    n.where_()
+                );
+                match counted.iter_mut().find(|(l, _)| *l == line) {
+                    Some((_, c)) => *c += 1,
+                    None => counted.push((line, 1)),
+                }
+            }
+            for (l, c) in counted {
+                lines.push(if c > 1 { format!("{l} ×{c}") } else { l });
+            }
+        }
+        let list = lines.join("\n");
+        if !lines.is_empty() {
+            let file = format!("{}-accessible.txt", sc::file_slug(self.step_no, &s.label));
+            let _ = std::fs::write(self.out.join(&file), format!("{list}\n"));
+        }
+        if blocking == 0 {
+            Outcome::Pass(if warnings == 0 {
+                format!("{judged} controls on screen, each with a role and a readable name")
+            } else {
+                format!("{judged} controls on screen, each with a role and a readable name; {warnings} warning(s):\n{list}")
+            })
+        } else {
+            Outcome::Fail(format!(
+                "{blocking} control(s) a screen reader cannot make out (of {judged}; language {}):\n{list}",
+                self.language
+            ))
+        }
+    }
+
+    /// A `not_blank` step: the element's picture (as `compare` takes it,
+    /// once it holds still) judged by [`visual_compare::variety`], again
+    /// within the timeout while a picture is still loading. The picture is
+    /// kept in the output folder either way.
+    fn not_blank(
+        &mut self,
+        s: &Step,
+        target: &Target,
+        min_colors: usize,
+        max_share: f64,
+    ) -> Outcome {
+        let slug = sc::file_slug(self.step_no, &s.label);
+        let tmp = self.out.join(format!("{slug}-screen.png"));
+        let t0 = Instant::now();
+        loop {
+            let (pic, what) = match self.steady_picture(s, Some(target), &tmp) {
+                Ok(p) => p,
+                Err(o) => return o,
+            };
+            let v = visual_compare::variety(&pic);
+            let ok = v.colours >= min_colors && v.top_share <= max_share;
+            let said = format!(
+                "{what}; {} colours (at least {min_colors}), the most common covers {:.1} % (at most {:.1} %)",
+                v.colours,
+                v.top_share * 100.0,
+                max_share * 100.0
+            );
+            if ok || t0.elapsed() >= s.timeout {
+                let f = self.keep(&slug, "picture", &pic);
+                return if ok {
+                    Outcome::Pass(format!("{said}; {f}"))
+                } else {
+                    Outcome::Fail(format!("blank or nearly: {said}; see {f}"))
+                };
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
     fn untranslated(&mut self, s: &Step, window: WindowSel, extra: &[String]) -> Outcome {
         if !sc::language_needs_translation(&self.language) {
             return Outcome::Pass(format!(
@@ -5899,6 +6705,36 @@ impl Run<'_> {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+}
+
+/// Every string a person reads in the windows `window` selects: the name
+/// and the description of each element on screen, and the text of the
+/// non-editable text areas ([`journal_texts`]).
+fn screen_texts(session: &Session, window: WindowSel) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in session.windows() {
+        let wanted = match window {
+            WindowSel::Any => !w.child,
+            WindowSel::Main => w.main,
+            WindowSel::Dialog => !w.main && !w.child,
+            WindowSel::Child => w.child,
+        };
+        if !wanted {
+            continue;
+        }
+        for n in session.at.walk(&w.obj, true) {
+            if n.editable || !n.on_screen() {
+                continue;
+            }
+            for t in [&n.name, &n.description] {
+                if !t.trim().is_empty() {
+                    out.push(t.clone());
+                }
+            }
+        }
+    }
+    out.extend(journal_texts(session, window).into_iter().map(|(_, t)| t));
+    out
 }
 
 /// Roles a text area has over AT-SPI (a Qt Quick `TextArea` is `text`).
@@ -6245,7 +7081,10 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             "the app window did not appear on the accessibility bus in 60 s (see window.log)",
         )?;
         if !a.keep_size {
-            journal.line(&format!("stand: {}", st.maximize(pid)));
+            journal.line(&format!(
+                "stand: {}",
+                st.resize(pid, scen.stand.window_size)
+            ));
         }
         stand = Some(st);
         Session {
@@ -6256,6 +7095,20 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         }
     };
     std::thread::sleep(scen.settle.max(Duration::from_secs(2)));
+    // Live, the robot attaches to the window that runs: the person's own,
+    // the package's kind.
+    let window_kind = if a.live {
+        sc::WindowKind::Package
+    } else {
+        sc::WindowKind::of_window(&a.window)
+    };
+    if window_kind != sc::WindowKind::Package {
+        journal.line(&format!(
+            "window kind: {} (its own golden pictures <what>.{}.png where they exist)",
+            window_kind.as_str(),
+            window_kind.as_str()
+        ));
+    }
 
     let mut run = Run {
         s: &session,
@@ -6277,8 +7130,13 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         desktop_checked: None,
         scenario: path.to_path_buf(),
         update_golden: a.update_golden,
+        window_kind,
         step_no: 0,
         language: language.clone().unwrap_or_else(env_locale),
+        home: match &stand {
+            Some(st) => stand_dirs(&st.profile).home,
+            None => std::env::var("HOME").unwrap_or_default(),
+        },
         desktop_stand: desktop.is_some(),
         app_window,
         minimized: Vec::new(),

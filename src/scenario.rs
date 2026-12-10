@@ -581,7 +581,16 @@ pub struct StandConfig {
     /// application over AT-SPI; `minimize` hides the Rexon window.
     #[serde(default)]
     pub window: bool,
+    /// `[width, height]` of the Rexon window on the stand instead of the whole
+    /// stand screen ([`STAND_SCREEN`]): what a maximized window gets on a
+    /// smaller screen, e.g. `[1920, 1000]` — 1920×1080 minus a panel and the
+    /// title bar. Checked with `do = "fits"`.
+    #[serde(default)]
+    pub window_size: Option<[u32; 2]>,
 }
+
+/// The stand's screen (Xvfb), `width × height`.
+pub const STAND_SCREEN: (u32, u32) = (1920, 1200);
 
 /// The exit code of a scenario that did not run because this machine lacks
 /// what its stand needs (a desktop stand without MATE): not a failure.
@@ -833,6 +842,26 @@ impl StandDirs {
         plain_relative(rel).then(|| format!("{}/{rel}", dir.trim_end_matches('/')))
     }
 
+    /// The person's own folders: `home` and the XDG base directories as the
+    /// environment (`env`) sets them, else the defaults of the XDG spec. A
+    /// relative value does not count (the spec says so).
+    pub fn live(home: &str, env: impl Fn(&str) -> Option<String>) -> StandDirs {
+        let home = home.trim_end_matches('/').to_string();
+        let xdg = |k: &str, default: &str| {
+            env(k)
+                .filter(|v| v.starts_with('/'))
+                .map(|v| v.trim_end_matches('/').to_string())
+                .unwrap_or_else(|| format!("{home}/{default}"))
+        };
+        StandDirs {
+            config: xdg("XDG_CONFIG_HOME", ".config"),
+            data: xdg("XDG_DATA_HOME", ".local/share"),
+            cache: xdg("XDG_CACHE_HOME", ".cache"),
+            state: xdg("XDG_STATE_HOME", ".local/state"),
+            home,
+        }
+    }
+
     /// [`StandFile::text`] with the folder placeholders filled in.
     pub fn expand(&self, text: &str) -> String {
         self.roots()
@@ -841,6 +870,44 @@ impl StandDirs {
                 t.replace(mark, dir.trim_end_matches('/'))
             })
     }
+}
+
+/// `[stand] share` as binds `(entry, live path, stand path)`: `~/x` is the
+/// person's `~/x` shown at the stand HOME's `~/x`; `$XDG_CACHE_HOME/x` (and
+/// the other XDG roots) is the person's cache folder `x` shown in the
+/// stand's own cache folder, which is not under the stand HOME (Rexon's
+/// inventory cache of a real Steam account). Entries [`parse`] would
+/// refuse are left out.
+pub fn share_binds<'a>(
+    share: &'a [String],
+    live: &StandDirs,
+    stand: &StandDirs,
+) -> Vec<(&'a str, String, String)> {
+    share
+        .iter()
+        .filter_map(|sh| Some((sh.as_str(), live.resolve(sh)?, stand.resolve(sh)?)))
+        .collect()
+}
+
+/// A file name against a `share` pattern whose only wildcard is `*` (any
+/// run of characters): `steam_profile_inventory_*.json`.
+pub fn name_matches(pattern: &str, name: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == name;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !name.starts_with(first) || name.len() < first.len() + last.len() || !name.ends_with(last) {
+        return false;
+    }
+    let mut rest = &name[first.len()..name.len() - last.len()];
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    true
 }
 
 /// A path below a folder: no `..`, `.`, empty parts or leading `/`.
@@ -884,6 +951,16 @@ struct RawStep {
     min_height: Option<i32>,
     #[serde(default)]
     max_height: Option<i32>,
+    /// `assert`: the element stands right of the element with this name
+    /// (its left edge at or past that one's right edge): side by side, not
+    /// one above the other. `position`: a name or `{ name, role, in }`.
+    #[serde(default)]
+    right_of: Option<RawSide>,
+    /// `assert`, `position`: … left of.
+    #[serde(default)]
+    left_of: Option<RawSide>,
+    /// `assert`: at least this many match on screen; `script`: at least this
+    /// many elements have the writing system.
     #[serde(default)]
     min_count: Option<usize>,
     #[serde(default)]
@@ -896,6 +973,18 @@ struct RawStep {
     /// `align`: names of the matched elements not judged (row actions of a list).
     #[serde(default)]
     except: Vec<String>,
+    /// `rows`: the role(s) of the element inside every card (its action
+    /// button) that stands on one line across a row of cards.
+    #[serde(default)]
+    inner: OneOrMany,
+    /// `placeholders`: the names of the stand-in a window draws for a missing
+    /// picture ("🧩"); a card holding one fails.
+    #[serde(default)]
+    placeholder: Vec<String>,
+    /// `scroll_bars`: the shortest a scroll bar in view may be, pixels
+    /// (default [`DEFAULT_SCROLL_BAR_LENGTH`]).
+    #[serde(default)]
+    min_length: Option<i32>,
     #[serde(default)]
     gone: bool,
     #[serde(default)]
@@ -977,6 +1066,47 @@ struct RawStep {
     /// `color`: the share of the area (0…1) that must have it.
     #[serde(default)]
     share: Option<f64>,
+    /// `pictures`: the part of each card that is its picture, as shares of
+    /// the card's rectangle `[left, top, right, bottom]` (default: the whole
+    /// card).
+    #[serde(default)]
+    part: Option<[f64; 4]>,
+    /// `pictures`: names (or parts of names) of the stand-in a card shows
+    /// while its picture is being made ("Preparing a preview…"): such a card
+    /// is not judged by its pixels.
+    #[serde(default)]
+    waiting: Vec<String>,
+    /// `pictures`: the share of the picture in one colour (0…1) from which a
+    /// picture counts as empty (default [`DEFAULT_FLAT_SHARE`]).
+    #[serde(default)]
+    flat: Option<f64>,
+    /// `fits`: `vertical` (default), `horizontal` or `both`.
+    #[serde(default)]
+    axis: Option<String>,
+    /// `position`: … above.
+    #[serde(default)]
+    above: Option<RawSide>,
+    /// `position`: … below.
+    #[serde(default)]
+    below: Option<RawSide>,
+    /// `position`: the least empty space between the two, pixels (default 0).
+    #[serde(default)]
+    min_gap: Option<i32>,
+    /// `position`: `"window"` — the whole rectangle inside the main window.
+    #[serde(default)]
+    within: Option<String>,
+    /// `script`: the writing system looked for (`cyrillic`, `latin`, `greek`, `cjk`).
+    #[serde(default)]
+    script: Option<String>,
+    /// `script`: at most this many (0: none at all).
+    #[serde(default)]
+    max_count: Option<usize>,
+    /// `not_blank`: the least number of distinct colours.
+    #[serde(default)]
+    min_colors: Option<usize>,
+    /// `not_blank`: the largest share of the most common colour.
+    #[serde(default)]
+    max_share: Option<f64>,
 }
 
 /// `area = { x = 600, y = 300, w = 400, h = 200 }`: screen pixels.
@@ -987,6 +1117,41 @@ struct RawArea {
     y: i64,
     w: i64,
     h: i64,
+}
+
+/// `right_of` / `left_of`: the other element's name (`assert`, `position`)
+/// or a region `{ name, role, in }` (`position` only).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawSide {
+    Name(String),
+    Region(RawRegion),
+}
+
+impl RawSide {
+    /// The name `assert` compares with; a region is for `position` only.
+    fn name(&self, n: usize) -> Result<Option<String>, String> {
+        match self {
+            RawSide::Name(s) => Ok(Some(s.clone()).filter(|s| !s.trim().is_empty())),
+            RawSide::Region(_) => Err(format!(
+                "step {n} (assert): right_of/left_of name the other element; {{ name, role, in }} is for position"
+            )),
+        }
+    }
+
+    /// The other element of a `position` step.
+    fn region(&self, n: usize) -> Result<Target, String> {
+        match self {
+            RawSide::Name(s) => region_of(
+                &RawRegion {
+                    name: OneOrMany::One(s.clone()),
+                    ..RawRegion::default()
+                },
+                n,
+            ),
+            RawSide::Region(r) => region_of(r, n),
+        }
+    }
 }
 
 /// `region = { name = "Menta", role = "list item" }` of a `compare` step.
@@ -1137,6 +1302,47 @@ impl SizeReq {
     }
 }
 
+/// Where an `assert` wants the element against another one on screen
+/// (`right_of`, `left_of`: names of the other element, as `name` finds it):
+/// a picture beside the text, not above it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Beside {
+    pub right_of: Option<String>,
+    pub left_of: Option<String>,
+}
+
+impl Beside {
+    pub fn is_empty(&self) -> bool {
+        self.right_of.is_none() && self.left_of.is_none()
+    }
+
+    /// What the rectangles break: `me` and `other` are `(x, width)` on
+    /// screen; `right` — `me` must be right of `other` (else left of it).
+    /// Empty when they stand as asked.
+    pub fn check(
+        right: bool,
+        me: (i32, i32),
+        other: (i32, i32),
+        other_name: &str,
+    ) -> Option<String> {
+        let ok = if right {
+            me.0 >= other.0 + other.1
+        } else {
+            me.0 + me.1 <= other.0
+        };
+        (!ok).then(|| {
+            format!(
+                "{} of \"{other_name}\" (x {}…{} against {}…{})",
+                if right { "right" } else { "left" },
+                me.0,
+                me.0 + me.1,
+                other.0,
+                other.0 + other.1
+            )
+        })
+    }
+}
+
 /// The states a step may name.
 pub const KNOWN_STATES: &[&str] = &[
     "checked",
@@ -1167,7 +1373,7 @@ pub enum Action {
         target: Target,
         text: String,
     },
-    /// A key press: "Escape", "Return", "Tab", "space".
+    /// A key press: "Escape", "Return", "Tab", "BackTab" (Shift+Tab), "space".
     Key(String),
     /// Wait until the target appears (or, with `gone`, disappears).
     /// `hold` (`seconds`, with `gone` only): it must also stay away that
@@ -1187,6 +1393,7 @@ pub enum Action {
         states: Vec<StateReq>,
         size: SizeReq,
         min_count: Option<usize>,
+        beside: Beside,
     },
     /// `first` comes before every other of `names` (empty: before every
     /// sibling of its role, e.g. the other cards); names not on screen are
@@ -1203,6 +1410,26 @@ pub enum Action {
         target: Target,
         max_gap: i32,
         except: Vec<String>,
+    },
+    /// The cards (`target`) of the main window laid out in rows: the cards
+    /// of one row have one height, and the `inner` element of each card (its
+    /// action button) stands on one line across the row. See
+    /// [`check_card_rows`].
+    Rows {
+        target: Target,
+        inner: Option<Target>,
+    },
+    /// No card (`target`) of the main window holds a placeholder: an element
+    /// named one of `placeholder`, the stand-in the window draws when the
+    /// card's own picture is missing. See [`check_placeholders`].
+    Placeholders {
+        target: Target,
+        placeholder: Vec<String>,
+    },
+    /// Every scroll bar of the main window in view runs along its view: at
+    /// least `min_length` pixels long. See [`check_scroll_bars`].
+    ScrollBars {
+        min_length: i32,
     },
     /// A screenshot only.
     Shot,
@@ -1224,12 +1451,67 @@ pub enum Action {
     Journal {
         window: WindowSel,
     },
+    /// No path in a home folder spelled out on screen ([`home_path_in`]):
+    /// names, descriptions and text areas of the window read `~/…`, not the
+    /// window's HOME or `/home/<name>/…`.
+    HomePaths {
+        window: WindowSel,
+    },
     /// No English left untranslated on screen (see [`find_untranslated`]);
     /// `allow` — strings that may stay English here, on top of the shared
     /// [`ENGLISH_ALLOW_FILE`]. Passes at once in an English window.
     Untranslated {
         window: WindowSel,
         allow: Vec<String>,
+    },
+    /// The page fits the window: no vertical scroll bar of the main window
+    /// is shown (ours appear only when the content is taller than the area).
+    /// With `[stand] window_size` this is "fits a maximized window on that
+    /// screen". `axis`: which bars count — `vertical` (default),
+    /// `horizontal` (a narrow window: nothing runs past the right edge) or
+    /// `both`.
+    Fits {
+        vertical: bool,
+        horizontal: bool,
+    },
+    /// Every control on screen has a role and a name a person understands
+    /// (see [`find_inaccessible`]); `except` — names not judged. In a window
+    /// of another language an English name counts too (the shared
+    /// [`ENGLISH_ALLOW_FILE`] and `allow_english` apply).
+    Accessible {
+        window: WindowSel,
+        except: Vec<String>,
+        allow: Vec<String>,
+    },
+
+    /// Where the target stands on screen: on one side of another element
+    /// (`relation`; the two overlap on the other axis — side by side, not
+    /// diagonal) and/or wholly inside the main window. See [`check_position`].
+    Position {
+        target: Target,
+        relation: Option<(Side, Target)>,
+        min_gap: i32,
+        within_window: bool,
+    },
+    /// The picture of the element on the stand's screen is drawn: at least
+    /// `min_colors` distinct colours and none covering more than
+    /// `max_share` of it (see [`crate::visual_compare::variety`]) — a
+    /// preview that stayed empty, black or a placeholder fails.
+    NotBlank {
+        target: Target,
+        min_colors: usize,
+        max_share: f64,
+    },
+    /// Elements on screen (those `target` selects by role, a part of the
+    /// name, an ancestor named `in`; empty — all) whose name or description
+    /// has a letter of `script`: at least `min` and at most `max` of them.
+    /// An English window shows no Cyrillic item titles (`max = 0`); a
+    /// Russian one shows the titles Steam translated (`min = N`).
+    Script {
+        target: Target,
+        script: Script,
+        min: usize,
+        max: Option<usize>,
     },
     /// The mouse wheel over the target, `notches` down (negative: up): a list
     /// the tree does not publish a scroll bar for (the waywallen details
@@ -1279,6 +1561,27 @@ pub enum Action {
         threshold: u8,
         share: f64,
     },
+    /// Every card (`target`) on screen shows something: a stand-in named one
+    /// of `waiting`, or a picture (the `part` of the card) that is not one
+    /// colour — less than `flat` of it within a few levels of its most common
+    /// colour. See [`judge_pictures`].
+    Pictures {
+        target: Target,
+        /// Only cards of this size (a grid card, not a side panel row).
+        size: SizeReq,
+        part: [f64; 4],
+        waiting: Vec<String>,
+        flat: f64,
+    },
+    /// No two cards (`target`) are one item: their accessible ids
+    /// (`AccessibleId`, what a window gives each item for tools) differ. Two
+    /// items may share a title; one item shown twice is a defect. See
+    /// [`check_unique_ids`].
+    Unique {
+        target: Target,
+        /// Only cards of this size.
+        size: SizeReq,
+    },
     /// Minimizes the Rexon window of a desktop stand (`[stand] window`), as a
     /// person does to look at the desktop; `restore` (`do = "restore"`) brings
     /// the minimized window back.
@@ -1292,6 +1595,10 @@ pub const DEFAULT_COLOR_THRESHOLD: u8 = 40;
 
 /// `color`: the share of the area that must have the colour by default.
 pub const DEFAULT_COLOR_SHARE: f64 = 0.9;
+/// Default of `flat` (`pictures`): a picture with 99.8 % of it in one colour
+/// is empty — a dark tile, a background with nothing drawn. A small throbber
+/// on black (a few hundred pixels of a card) is still something.
+pub const DEFAULT_FLAT_SHARE: f64 = 0.998;
 
 /// `"#rrggbb"` → its three bytes.
 pub fn parse_rgb(s: &str) -> Option<[u8; 3]> {
@@ -1365,6 +1672,80 @@ pub const STAND_LOGS: &[&str] = &["daemon", "desktop", "wm", "window", "xvfb", "
 
 /// How long `unchanged` watches by default, seconds.
 pub const DEFAULT_HOLD_S: f64 = 3.0;
+
+/// The kind of window under test. Some builds of one application draw
+/// differently or lack a part: an AppImage brings its own Qt, fonts and
+/// antialiasing: a card differs from the package's by a few per cent. Golden
+/// pictures follow the kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowKind {
+    /// A binary of the tree or of a distribution package.
+    #[default]
+    Package,
+    /// An AppImage file.
+    AppImage,
+}
+
+impl WindowKind {
+    /// The kind of the `--window` path: an AppImage is a FILE named
+    /// `*.AppImage` (any case) — what an AppImage is run as, what
+    /// `appimagetool` names it and what a release check passes. Known before
+    /// the window starts, the same on the stand and in CI, nothing read from
+    /// the running process.
+    pub fn of_window(window: &std::path::Path) -> Self {
+        let appimage = window
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("appimage"));
+        if appimage {
+            WindowKind::AppImage
+        } else {
+            WindowKind::Package
+        }
+    }
+
+    /// The word in the journal and in golden file names.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WindowKind::Package => "package",
+            WindowKind::AppImage => "appimage",
+        }
+    }
+
+    /// The suffix of this kind's own golden pictures (`<what>.appimage.png`);
+    /// `None`: the common picture is this kind's.
+    pub fn golden_suffix(self) -> Option<&'static str> {
+        match self {
+            WindowKind::Package => None,
+            WindowKind::AppImage => Some("appimage"),
+        }
+    }
+}
+
+/// The golden picture a `compare` step uses for `kind`: `<what>.<kind>.png`
+/// next to the common `<what>.png` when it `exists`, else the common one.
+/// `--update-golden` writes the kind's own picture (a kind that draws
+/// differently gets a picture of its own, the common one stays the package's).
+pub fn golden_for_kind(
+    common: &std::path::Path,
+    kind: WindowKind,
+    update: bool,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> std::path::PathBuf {
+    let Some(suffix) = kind.golden_suffix() else {
+        return common.to_path_buf();
+    };
+    let stem = common
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let own = common.with_file_name(format!("{stem}.{suffix}.png"));
+    if update || exists(&own) {
+        own
+    } else {
+        common.to_path_buf()
+    }
+}
 
 /// Where a step runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1525,22 +1906,6 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             ));
         }
     }
-    for s in &raw.stand.share {
-        let (_, rel) = share_parts(s).ok_or_else(|| {
-            format!(
-                "scenario: share \"{s}\" must start with ~/ or $XDG_{{CONFIG,DATA,CACHE,STATE}}_HOME/"
-            )
-        })?;
-        if rel.is_empty()
-            || rel
-                .split('/')
-                .any(|p| p == ".." || p.is_empty() || p == ".")
-        {
-            return Err(format!(
-                "scenario: share \"{s}\" is not a plain path under its folder"
-            ));
-        }
-    }
     let probe = StandDirs {
         home: "/h".into(),
         config: "/c".into(),
@@ -1548,6 +1913,19 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         cache: "/k".into(),
         state: "/s".into(),
     };
+    for sh in &raw.stand.share {
+        let (dir, _) = sh.rsplit_once('/').unwrap_or(("", sh));
+        if dir.contains('*') || sh.ends_with("/*") {
+            return Err(format!(
+                "scenario: share \"{sh}\": a * only in the last part, with a fixed part beside it"
+            ));
+        }
+        if probe.resolve(sh).is_none() {
+            return Err(format!(
+                "scenario: share \"{sh}\" is not a plain path under ~/ or $XDG_{{CONFIG,DATA,CACHE,STATE}}_HOME/"
+            ));
+        }
+    }
     for f in &raw.stand.files {
         if probe.resolve(&f.path).is_none() {
             return Err(format!(
@@ -1583,6 +1961,14 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         }
     }
     check_stand_fakes(&raw.stand)?;
+    if let Some([w, h]) = raw.stand.window_size {
+        let (sw, sh) = STAND_SCREEN;
+        if w < 320 || h < 240 || w > sw || h > sh {
+            return Err(format!(
+                "scenario: [stand] window_size = [{w}, {h}]: from 320×240 up to the stand screen {sw}×{sh}"
+            ));
+        }
+    }
     let desktop = raw.stand.desktop.as_deref();
     if let Some(d) = desktop {
         if !crate::desktop_stand::DESKTOP_KINDS.contains(&d) {
@@ -1685,21 +2071,15 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             "assert" => {
                 need_target(&target)?;
-                let size = SizeReq {
-                    min_width: r.min_width,
-                    max_width: r.max_width,
-                    min_height: r.min_height,
-                    max_height: r.max_height,
+                let size = size_of(r, n)?;
+                let beside = Beside {
+                    right_of: r.right_of.as_ref().map(|x| x.name(n)).transpose()?.flatten(),
+                    left_of: r.left_of.as_ref().map(|x| x.name(n)).transpose()?.flatten(),
                 };
-                for (what, v) in [
-                    ("min_width", size.min_width),
-                    ("max_width", size.max_width),
-                    ("min_height", size.min_height),
-                    ("max_height", size.max_height),
-                ] {
-                    if v.is_some_and(|v| v < 0) {
-                        return Err(format!("step {n} (assert): {what} is negative"));
-                    }
+                if r.gone && !beside.is_empty() {
+                    return Err(format!(
+                        "step {n} (assert): right_of/left_of are checked on screen, not with gone"
+                    ));
                 }
                 if r.gone && !size.is_empty() {
                     return Err(format!(
@@ -1720,6 +2100,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     states: states_of(r, n)?,
                     size,
                     min_count: r.min_count,
+                    beside,
                 }
             }
             "order" => {
@@ -1733,6 +2114,73 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     return Err(format!("step {n} (align): max_gap is negative"));
                 }
                 Action::Align { target, max_gap, except: r.except.clone() }
+            }
+            "pictures" => {
+                need_target(&target)?;
+                let part = r.part.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+                let [l, t, rt, b] = part;
+                if !(0.0..=1.0).contains(&l)
+                    || !(0.0..=1.0).contains(&t)
+                    || !(0.0..=1.0).contains(&rt)
+                    || !(0.0..=1.0).contains(&b)
+                    || rt <= l
+                    || b <= t
+                {
+                    return Err(format!(
+                        "step {n} (pictures): part = [left, top, right, bottom], shares 0…1, right > left, bottom > top"
+                    ));
+                }
+                let flat = r.flat.unwrap_or(DEFAULT_FLAT_SHARE);
+                if !(flat > 0.0 && flat <= 1.0) {
+                    return Err(format!("step {n} (pictures): flat is a share 0…1"));
+                }
+                Action::Pictures {
+                    target,
+                    size: size_of(r, n)?,
+                    part,
+                    waiting: r.waiting.clone(),
+                    flat,
+                }
+            }
+            "unique" => {
+                need_target(&target)?;
+                Action::Unique {
+                    target,
+                    size: size_of(r, n)?,
+                }
+            }
+            "rows" => {
+                need_target(&target)?;
+                let inner = r.inner.list();
+                Action::Rows {
+                    target,
+                    inner: (!inner.is_empty()).then(|| Target {
+                        role: inner,
+                        ..Target::default()
+                    }),
+                }
+            }
+            "placeholders" => {
+                need_target(&target)?;
+                if r.placeholder.iter().all(|p| p.trim().is_empty()) {
+                    return Err(format!("step {n} (placeholders): needs placeholder"));
+                }
+                Action::Placeholders {
+                    target,
+                    placeholder: r.placeholder.clone(),
+                }
+            }
+            "scroll_bars" => {
+                if !target.is_empty() {
+                    return Err(format!(
+                        "step {n} (scroll_bars): judges every scroll bar of the main window; give only min_length"
+                    ));
+                }
+                let min_length = r.min_length.unwrap_or(DEFAULT_SCROLL_BAR_LENGTH);
+                if min_length <= 0 {
+                    return Err(format!("step {n} (scroll_bars): min_length is positive"));
+                }
+                Action::ScrollBars { min_length }
             }
             "shot" => Action::Shot,
             "compare" => compare_of(r, &target, n)?,
@@ -1764,6 +2212,12 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 }
                 Action::Journal { window: if r.window.is_some() { target.window } else { WindowSel::Main } }
             }
+            "home_paths" => {
+                if !target.name.is_empty() || !target.contains.is_empty() || !target.role.is_empty() || !target.inside.is_empty() {
+                    return Err(format!("step {n} (home_paths): reads the whole window; give only window"));
+                }
+                Action::HomePaths { window: if r.window.is_some() { target.window } else { WindowSel::Main } }
+            }
             "untranslated" => {
                 if !target.name.is_empty() || !target.contains.is_empty() || !target.role.is_empty() || !target.inside.is_empty() {
                     return Err(format!("step {n} (untranslated): looks at the whole window; give only window and allow_english"));
@@ -1775,6 +2229,73 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     window: if r.window.is_some() { target.window } else { WindowSel::Main },
                     allow: r.allow_english.clone(),
                 }
+            }
+            "fits" => {
+                if !target.is_empty() || r.window.is_some() {
+                    return Err(format!("step {n} (fits): looks at the whole main window; give no name, role or window"));
+                }
+                let (vertical, horizontal) = match r.axis.as_deref() {
+                    None | Some("vertical") => (true, false),
+                    Some("horizontal") => (false, true),
+                    Some("both") => (true, true),
+                    Some(o) => {
+                        return Err(format!(
+                            "step {n} (fits): axis = \"{o}\": vertical, horizontal or both"
+                        ))
+                    }
+                };
+                Action::Fits {
+                    vertical,
+                    horizontal,
+                }
+            }
+            "accessible" => {
+                if !target.name.is_empty() || !target.contains.is_empty() || !target.role.is_empty() || !target.inside.is_empty() {
+                    return Err(format!("step {n} (accessible): looks at the whole window; give only window, except and allow_english"));
+                }
+                if r.except.iter().chain(&r.allow_english).any(|a| a.trim().trim_matches('*').trim().is_empty()) {
+                    return Err(format!("step {n} (accessible): an empty entry in except or allow_english"));
+                }
+                Action::Accessible {
+                    window: if r.window.is_some() { target.window } else { WindowSel::Main },
+                    except: r.except.clone(),
+                    allow: r.allow_english.clone(),
+                }
+            }
+
+            "position" => position_of(r, target, n)?,
+            "script" => {
+                if !target.name.is_empty() {
+                    return Err(format!("step {n} (script): select elements by role, contains or in, not by name"));
+                }
+                let script = match r.script.as_deref() {
+                    Some(w) => Script::parse(w).ok_or_else(|| format!("step {n} (script): script = \"{w}\" (cyrillic | latin | greek | cjk)"))?,
+                    None => return Err(format!("step {n} (script): needs script")),
+                };
+                let (min, max) = (r.min_count.unwrap_or(0), r.max_count);
+                if r.min_count.is_none() && max.is_none() {
+                    return Err(format!("step {n} (script): needs min_count or max_count"));
+                }
+                if max.is_some_and(|m| m < min) {
+                    return Err(format!("step {n} (script): max_count is below min_count"));
+                }
+                let mut target = target;
+                if r.window.is_none() {
+                    target.window = WindowSel::Main;
+                }
+                Action::Script { target, script, min, max }
+            }
+            "not_blank" => {
+                need_target(&target)?;
+                let min_colors = r.min_colors.unwrap_or(DEFAULT_MIN_COLORS);
+                let max_share = r.max_share.unwrap_or(DEFAULT_MAX_SHARE);
+                if min_colors < 2 {
+                    return Err(format!("step {n} (not_blank): min_colors is at least 2"));
+                }
+                if !(max_share > 0.0 && max_share < 1.0) {
+                    return Err(format!("step {n} (not_blank): max_share {max_share} is not in (0, 1)"));
+                }
+                Action::NotBlank { target, min_colors, max_share }
             }
             "click_at" => click_of(r, &target, desktop.is_some(), n)?,
             "remember" => {
@@ -1856,10 +2377,18 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, order, align, shot, compare, sleep, note, journal, untranslated, scroll, click_at, remember, changed, unchanged, log, color, minimize, restore)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, script, order, align, pictures, unique, rows, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, accessible, scroll, click_at, remember, changed, unchanged, log, color, minimize, restore)"
                 ))
             }
         };
+        if !matches!(action, Action::Pictures { .. })
+            && (r.part.is_some() || !r.waiting.is_empty() || r.flat.is_some())
+        {
+            return Err(format!(
+                "step {n} ({}): part, waiting and flat are only for pictures",
+                r.kind
+            ));
+        }
         if !matches!(action, Action::Color { .. }) && (r.color.is_some() || r.share.is_some()) {
             return Err(format!(
                 "step {n} ({}): color and share are only for color",
@@ -1872,9 +2401,16 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
-        if !matches!(action, Action::Untranslated { .. }) && !r.allow_english.is_empty() {
+        if r.axis.is_some() && r.kind != "fits" {
+            return Err(format!("step {n} ({}): axis is only for fits", r.kind));
+        }
+        if !matches!(
+            action,
+            Action::Untranslated { .. } | Action::Accessible { .. }
+        ) && !r.allow_english.is_empty()
+        {
             return Err(format!(
-                "step {n} ({}): allow_english is only for untranslated",
+                "step {n} ({}): allow_english is only for untranslated and accessible",
                 r.kind
             ));
         }
@@ -1929,26 +2465,77 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         if !matches!(action, Action::Assert { .. }) && !r.state.list().is_empty() {
             return Err(format!("step {n} ({}): state is only for assert", r.kind));
         }
-        if !matches!(action, Action::Assert { .. })
-            && [r.min_width, r.max_width, r.min_height, r.max_height]
-                .iter()
-                .any(Option::is_some)
+        if !matches!(
+            action,
+            Action::Assert { .. } | Action::Pictures { .. } | Action::Unique { .. }
+        ) && [r.min_width, r.max_width, r.min_height, r.max_height]
+            .iter()
+            .any(Option::is_some)
         {
             return Err(format!(
-                "step {n} ({}): min_/max_width and _height are only for assert",
+                "step {n} ({}): min_/max_width and _height are only for assert, pictures and unique",
                 r.kind
             ));
         }
-        if !matches!(action, Action::Assert { .. }) && r.min_count.is_some() {
+        if !matches!(action, Action::Assert { .. } | Action::Script { .. }) && r.min_count.is_some()
+        {
             return Err(format!(
-                "step {n} ({}): min_count is only for assert",
+                "step {n} ({}): min_count is only for assert and script",
                 r.kind
             ));
         }
-        if !matches!(action, Action::Align { .. }) && (r.max_gap.is_some() || !r.except.is_empty())
+        if !matches!(action, Action::Assert { .. } | Action::Position { .. })
+            && (r.right_of.is_some() || r.left_of.is_some())
         {
             return Err(format!(
-                "step {n} ({}): max_gap and except are only for align",
+                "step {n} ({}): right_of and left_of are only for assert and position",
+                r.kind
+            ));
+        }
+        if (!matches!(action, Action::Align { .. }) && r.max_gap.is_some())
+            || (!matches!(action, Action::Align { .. } | Action::Accessible { .. })
+                && !r.except.is_empty())
+        {
+            return Err(format!(
+                "step {n} ({}): max_gap is only for align, except for align and accessible",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::Rows { .. }) && !r.inner.list().is_empty() {
+            return Err(format!("step {n} ({}): inner is only for rows", r.kind));
+        }
+        if !matches!(action, Action::Placeholders { .. }) && !r.placeholder.is_empty() {
+            return Err(format!(
+                "step {n} ({}): placeholder is only for placeholders",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::ScrollBars { .. }) && r.min_length.is_some() {
+            return Err(format!(
+                "step {n} ({}): min_length is only for scroll_bars",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::Position { .. })
+            && (r.above.is_some() || r.below.is_some() || r.min_gap.is_some() || r.within.is_some())
+        {
+            return Err(format!(
+                "step {n} ({}): above, below, min_gap and within are only for position",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::Script { .. }) && (r.script.is_some() || r.max_count.is_some())
+        {
+            return Err(format!(
+                "step {n} ({}): script and max_count are only for script",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::NotBlank { .. })
+            && (r.min_colors.is_some() || r.max_share.is_some())
+        {
+            return Err(format!(
+                "step {n} ({}): min_colors and max_share are only for not_blank",
                 r.kind
             ));
         }
@@ -1978,6 +2565,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     states,
                     size,
                     min_count,
+                    beside,
                     ..
                 } => {
                     t.role.is_empty()
@@ -1985,6 +2573,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                         && states.is_empty()
                         && size.is_empty()
                         && min_count.is_none()
+                        && beside.is_empty()
                         && !(t.name.is_empty() && t.contains.is_empty())
                 }
                 Action::Untranslated { .. } => true,
@@ -2018,6 +2607,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 | Action::Log { .. }
                 | Action::Color { .. }
                 | Action::Minimize { .. }
+                | Action::NotBlank { .. }
         );
         let only = match r.only.as_deref() {
             // Golden pictures are taken on the stand (its screen, fonts and
@@ -2102,6 +2692,42 @@ fn default_label(a: &Action) -> String {
         Action::Align { target, .. } => {
             format!("assert {} sit at the start of the line", target.describe())
         }
+        Action::Pictures { target, .. } => {
+            format!("assert no {} shows an empty picture", target.describe())
+        }
+        Action::Unique { target, .. } => {
+            format!("assert no two {} are one item", target.describe())
+        }
+        Action::Rows { target, .. } => {
+            format!("assert the rows of {} are even", target.describe())
+        }
+        Action::Placeholders { target, .. } => {
+            format!("assert no {} shows a placeholder", target.describe())
+        }
+        Action::ScrollBars { .. } => "assert every scroll bar runs along its view".to_string(),
+        Action::Position {
+            target,
+            relation,
+            within_window,
+            ..
+        } => {
+            let mut parts = Vec::new();
+            if let Some((side, b)) = relation {
+                parts.push(format!("{} {}", side.words(), b.describe()));
+            }
+            if *within_window {
+                parts.push("inside the window".to_string());
+            }
+            format!("assert {} stands {}", target.describe(), parts.join(", "))
+        }
+        Action::Script {
+            script, min, max, ..
+        } => match max {
+            Some(0) => format!("no {} text on screen", script.word()),
+            Some(m) => format!("{min}…{m} {} texts on screen", script.word()),
+            None => format!("at least {min} {} texts on screen", script.word()),
+        },
+        Action::NotBlank { target, .. } => format!("{} shows a picture", target.describe()),
         Action::Shot => "screenshot".to_string(),
         Action::Compare { region, golden, .. } => format!(
             "compare {} with {golden}",
@@ -2113,7 +2739,12 @@ fn default_label(a: &Action) -> String {
         Action::Sleep(d) => format!("sleep {:.1} s", d.as_secs_f64()),
         Action::Note(_) => "note".to_string(),
         Action::Journal { .. } => "the progress journal reads well".to_string(),
+        Action::HomePaths { .. } => "home paths on screen are written from ~".to_string(),
         Action::Untranslated { .. } => "no untranslated English on screen".to_string(),
+        Action::Fits { .. } => "the page fits the window without scrolling".to_string(),
+        Action::Accessible { .. } => {
+            "every control on screen has a role and a readable name".to_string()
+        }
         Action::Scroll {
             target,
             notches,
@@ -2286,6 +2917,217 @@ fn params_of(r: &RawStep, n: usize) -> Result<crate::visual_compare::Params, Str
     Ok(params)
 }
 
+/// A writing system a `script` step looks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Script {
+    Cyrillic,
+    Latin,
+    Greek,
+    Cjk,
+}
+
+impl Script {
+    pub fn parse(w: &str) -> Option<Script> {
+        Some(match w.trim().to_ascii_lowercase().as_str() {
+            "cyrillic" => Script::Cyrillic,
+            "latin" => Script::Latin,
+            "greek" => Script::Greek,
+            "cjk" => Script::Cjk,
+            _ => return None,
+        })
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Script::Cyrillic => "Cyrillic",
+            Script::Latin => "Latin",
+            Script::Greek => "Greek",
+            Script::Cjk => "CJK",
+        }
+    }
+
+    /// Is `c` a letter of this writing system?
+    pub fn has_letter(self, c: char) -> bool {
+        let u = c as u32;
+        match self {
+            Script::Cyrillic => {
+                matches!(u, 0x0400..=0x052F | 0x1C80..=0x1C8F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F)
+            }
+            Script::Latin => {
+                c.is_ascii_alphabetic()
+                    || (c.is_alphabetic() && matches!(u, 0x00C0..=0x024F | 0x1E00..=0x1EFF))
+            }
+            Script::Greek => matches!(u, 0x0370..=0x03FF | 0x1F00..=0x1FFF),
+            Script::Cjk => {
+                matches!(u, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF)
+            }
+        }
+    }
+
+    /// Does the text have at least one letter of this writing system?
+    pub fn in_text(self, text: &str) -> bool {
+        text.chars().any(|c| self.has_letter(c))
+    }
+}
+
+/// `not_blank`: distinct colours a drawn picture has at least by default.
+pub const DEFAULT_MIN_COLORS: usize = 64;
+/// `not_blank`: the most common colour covers at most this share by default
+/// (a Steam profile background fades to black at the bottom: 57 % one
+/// colour, 155 colours — drawn; a one-colour fill or a placeholder glyph is
+/// over 90 %).
+pub const DEFAULT_MAX_SHARE: f64 = 0.9;
+
+/// Which side of another element a `position` step wants its target on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    RightOf,
+    LeftOf,
+    Above,
+    Below,
+}
+
+impl Side {
+    pub fn words(self) -> &'static str {
+        match self {
+            Side::RightOf => "right of",
+            Side::LeftOf => "left of",
+            Side::Above => "above",
+            Side::Below => "below",
+        }
+    }
+}
+
+/// A `position` step: the target, one of `right_of`/`left_of`/`above`/
+/// `below` and/or `within = "window"`.
+fn position_of(r: &RawStep, target: Target, n: usize) -> Result<Action, String> {
+    if target.is_empty() {
+        return Err(format!("step {n} (position): needs name, contains or role"));
+    }
+    let sides = [
+        (Side::RightOf, &r.right_of),
+        (Side::LeftOf, &r.left_of),
+        (Side::Above, &r.above),
+        (Side::Below, &r.below),
+    ];
+    let given: Vec<_> = sides
+        .iter()
+        .filter_map(|(side, raw)| raw.as_ref().map(|raw| (*side, raw)))
+        .collect();
+    if given.len() > 1 {
+        return Err(format!(
+            "step {n} (position): one of right_of, left_of, above, below per step"
+        ));
+    }
+    let relation = match given.first() {
+        Some((side, raw)) => {
+            let b = raw.region(n)?;
+            if b.is_empty() {
+                return Err(format!(
+                    "step {n} (position): {} needs name, contains or role",
+                    side.words()
+                ));
+            }
+            Some((*side, b))
+        }
+        None => None,
+    };
+    let within_window = match r.within.as_deref() {
+        None => false,
+        Some("window") => true,
+        Some(o) => {
+            return Err(format!(
+                "step {n} (position): within = \"{o}\": only \"window\""
+            ))
+        }
+    };
+    if relation.is_none() && !within_window {
+        return Err(format!(
+            "step {n} (position): needs right_of, left_of, above, below or within = \"window\""
+        ));
+    }
+    let min_gap = r.min_gap.unwrap_or(0);
+    if min_gap < 0 {
+        return Err(format!("step {n} (position): min_gap is negative"));
+    }
+    Ok(Action::Position {
+        target: target.clone(),
+        relation,
+        min_gap,
+        within_window,
+    })
+}
+
+/// The judgement of a `position` step on rectangles `(x, y, w, h)` of the
+/// screen: `a` on `side` of `b` with at least `min_gap` pixels between
+/// them, the two overlapping on the other axis (side by side, not one
+/// diagonally away from the other); `window` — `a` wholly inside it.
+/// Returns what was measured, or every rule broken.
+pub fn check_position(
+    a: (i32, i32, i32, i32),
+    b: Option<(Side, (i32, i32, i32, i32))>,
+    min_gap: i32,
+    window: Option<(i32, i32, i32, i32)>,
+) -> Result<String, String> {
+    let (ax, ay, aw, ah) = a;
+    let mut said = vec![format!("{aw}x{ah} at {ax},{ay}")];
+    let mut bad = Vec::new();
+    if let Some((side, (bx, by, bw, bh))) = b {
+        let (gap, overlap, axis) = match side {
+            Side::RightOf => (ax - (bx + bw), ay < by + bh && by < ay + ah, "vertically"),
+            Side::LeftOf => (bx - (ax + aw), ay < by + bh && by < ay + ah, "vertically"),
+            Side::Below => (ay - (by + bh), ax < bx + bw && bx < ax + aw, "horizontally"),
+            Side::Above => (by - (ay + ah), ax < bx + bw && bx < ax + aw, "horizontally"),
+        };
+        said.push(format!(
+            "{} {bw}x{bh} at {bx},{by} with a gap of {gap} px",
+            side.words()
+        ));
+        if gap < min_gap {
+            bad.push(format!(
+                "not {} the other ({bw}x{bh} at {bx},{by}): gap {gap} px, wanted at least {min_gap}",
+                side.words()
+            ));
+        }
+        if !overlap {
+            bad.push(format!(
+                "does not overlap the other ({bw}x{bh} at {bx},{by}) {axis}: not side by side"
+            ));
+        }
+    }
+    if let Some((wx, wy, ww, wh)) = window {
+        let mut out = Vec::new();
+        if ax < wx {
+            out.push(format!("left edge {} px out", wx - ax));
+        }
+        if ay < wy {
+            out.push(format!("top edge {} px out", wy - ay));
+        }
+        if ax + aw > wx + ww {
+            out.push(format!("right edge {} px out", ax + aw - (wx + ww)));
+        }
+        if ay + ah > wy + wh {
+            out.push(format!(
+                "bottom edge {} px below the window",
+                ay + ah - (wy + wh)
+            ));
+        }
+        if out.is_empty() {
+            said.push(format!("inside the window {ww}x{wh} at {wx},{wy}"));
+        } else {
+            bad.push(format!(
+                "not inside the window {ww}x{wh} at {wx},{wy}: {}",
+                out.join(", ")
+            ));
+        }
+    }
+    if bad.is_empty() {
+        Ok(said.join("; "))
+    } else {
+        Err(format!("{}: {}", said[0], bad.join("; ")))
+    }
+}
+
 /// A `compare` step: the region (a `region = { ... }` table or the step's own
 /// name/contains/role/in, not both), the golden path and the limits.
 fn compare_of(r: &RawStep, own: &Target, n: usize) -> Result<Action, String> {
@@ -2366,6 +3208,8 @@ pub const KEYS: &[(&str, i32)] = &[
     ("Return", 0xff0d),
     ("Enter", 0xff0d),
     ("Tab", 0xff09),
+    // Shift+Tab: the keysym the server gives Tab with Shift held.
+    ("BackTab", 0xfe20),
     ("space", 0x20),
     ("Up", 0xff52),
     ("Down", 0xff54),
@@ -2387,6 +3231,61 @@ pub enum KeyEffect {
     /// Presses the focused element or, in a dialog, its default button
     /// (Return, Enter of the keypad).
     FocusedOrDefault,
+}
+
+/// What a walk with Tab through one page found (the audit, per section).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabWalk {
+    /// Presses until the focus came back to the first stop; `None`: it never
+    /// did within the walk (a trap, or more stops than presses).
+    pub cycle: Option<usize>,
+    /// Stops where no element showed the focus over AT-SPI.
+    pub lost: usize,
+    /// Stops on a control without a name.
+    pub unnamed: usize,
+    /// Focusable controls on screen Tab never reached, "[role] name", with
+    /// how many of the same were missed.
+    pub unreached: Vec<(String, usize)>,
+}
+
+/// Judges a Tab walk: `stops` — what held the focus after each press,
+/// `(role, name)` or `None` when nothing did; `controls` — the focusable,
+/// enabled controls on screen before the walk. Two controls of the same role
+/// and name count as two: each needs a stop of its own.
+pub fn judge_tab_walk(
+    stops: &[Option<(String, String)>],
+    controls: &[(String, String)],
+) -> TabWalk {
+    let mut w = TabWalk::default();
+    let first = stops.first().cloned().flatten();
+    if first.is_some() {
+        w.cycle = (1..stops.len()).find(|&j| stops[j] == first);
+    }
+    let walked = &stops[..w.cycle.unwrap_or(stops.len())];
+    w.lost = walked.iter().filter(|s| s.is_none()).count();
+    w.unnamed = walked
+        .iter()
+        .flatten()
+        .filter(|(_, n)| n.trim().is_empty())
+        .count();
+    let mut want: Vec<((String, String), usize)> = Vec::new();
+    for c in controls {
+        match want.iter_mut().find(|(k, _)| k == c) {
+            Some((_, n)) => *n += 1,
+            None => want.push((c.clone(), 1)),
+        }
+    }
+    for ((role, name), n) in want {
+        let seen = walked
+            .iter()
+            .flatten()
+            .filter(|(r, m)| *r == role && *m == name)
+            .count();
+        if seen < n {
+            w.unreached.push((format!("[{role}] \"{name}\""), n - seen));
+        }
+    }
+    w
 }
 
 /// Keys that activate something, by X keysym: Return, KP_Enter, ISO_Enter,
@@ -2879,6 +3778,441 @@ pub fn check_left_aligned(
     (judged, bad)
 }
 
+/// One element of a window for the layout checks ([`check_card_rows`],
+/// [`check_placeholders`], [`check_scroll_bars`]): its depth in the tree
+/// (the elements of a card follow it in reading order, deeper), role, name,
+/// rectangle on screen (x, y, width, height; `None` when the toolkit gave
+/// none), whether the toolkit draws it (VISIBLE: a stand-in hidden behind
+/// the real picture is in the tree too) and whether it is in view (SHOWING).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Laid {
+    pub depth: usize,
+    pub role: String,
+    pub name: String,
+    pub rect: Option<(i32, i32, i32, i32)>,
+    pub visible: bool,
+    pub showing: bool,
+}
+
+/// How many pixels two edges may differ by and still count as one line.
+pub const ROW_SLACK: i32 = 2;
+
+/// The cards among `items`: every NAMED element that matches `target` and is
+/// not inside another match, with the end (exclusive) of its subtree. A card
+/// carries its title as its name; an unnamed container of the same role (the
+/// page around the cards) is no card.
+fn cards_of(items: &[Laid], target: &Target) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let d = items[i].depth;
+        let end = (i + 1..items.len())
+            .find(|&j| items[j].depth <= d)
+            .unwrap_or(items.len());
+        if !items[i].name.trim().is_empty()
+            && target.matches(&items[i].role, &items[i].name, "", "")
+        {
+            out.push((i, end));
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The cards (`target`) of `items` grouped in rows — the cards whose top
+/// edges are within [`ROW_SLACK`] — and judged: the cards of a row have one
+/// height (a short card next to a tall one is a ragged row), and the first
+/// `inner` element of each card (its action button) has one top edge across
+/// the row (a button right under its text jumps up and down along the row).
+/// Cards without a rectangle are not judged; a card without an `inner`
+/// element is judged by its height only. Returns the number of cards judged,
+/// the number of rows with more than one card and the complaints, e.g.
+/// "row at y 412: the cards differ in height: \"Weather\" 180 px, \"Radio\" 204 px".
+pub fn check_card_rows(
+    items: &[Laid],
+    target: &Target,
+    inner: Option<&Target>,
+) -> (usize, usize, Vec<String>) {
+    struct Card {
+        name: String,
+        rect: (i32, i32, i32, i32),
+        inner: Option<(String, i32)>,
+    }
+    let mut cards: Vec<Card> = cards_of(items, target)
+        .into_iter()
+        .filter_map(|(i, end)| {
+            let rect = items[i].rect.filter(|r| r.2 > 0 && r.3 > 0)?;
+            let inner = inner.and_then(|t| {
+                items[i + 1..end].iter().find_map(|e| {
+                    let r = e.rect.filter(|r| r.2 > 0 && r.3 > 0)?;
+                    t.matches(&e.role, &e.name, "", "")
+                        .then(|| (e.name.clone(), r.1))
+                })
+            });
+            Some(Card {
+                name: items[i].name.clone(),
+                rect,
+                inner,
+            })
+        })
+        .collect();
+    cards.sort_by_key(|c| (c.rect.1, c.rect.0));
+    let judged = cards.len();
+    let mut rows = 0;
+    let mut bad = Vec::new();
+    let mut start = 0;
+    while start < cards.len() {
+        let top = cards[start].rect.1;
+        let end = (start..cards.len())
+            .find(|&j| cards[j].rect.1 - top > ROW_SLACK)
+            .unwrap_or(cards.len());
+        let row = &cards[start..end];
+        start = end;
+        if row.len() < 2 {
+            continue;
+        }
+        rows += 1;
+        let list = |v: Vec<String>| v.join(", ");
+        let (lo, hi) = row.iter().fold((i32::MAX, i32::MIN), |(lo, hi), c| {
+            (lo.min(c.rect.3), hi.max(c.rect.3))
+        });
+        if hi - lo > ROW_SLACK {
+            bad.push(format!(
+                "row at y {top}: the cards differ in height: {}",
+                list(
+                    row.iter()
+                        .map(|c| format!("\"{}\" {} px", c.name, c.rect.3))
+                        .collect()
+                )
+            ));
+        }
+        let tops: Vec<(&Card, &(String, i32))> = row
+            .iter()
+            .filter_map(|c| c.inner.as_ref().map(|x| (c, x)))
+            .collect();
+        let (lo, hi) = tops
+            .iter()
+            .fold((i32::MAX, i32::MIN), |(lo, hi), (_, (_, y))| {
+                (lo.min(*y), hi.max(*y))
+            });
+        if tops.len() > 1 && hi - lo > ROW_SLACK {
+            bad.push(format!(
+                "row at y {top}: the buttons are not on one line: {}",
+                list(
+                    tops.iter()
+                        .map(|(c, (n, y))| format!("\"{}\" of \"{}\" at y {y}", n, c.name))
+                        .collect()
+                )
+            ));
+        }
+    }
+    (judged, rows, bad)
+}
+
+/// The cards (`target`) of `items` that hold a placeholder: a drawn
+/// (VISIBLE) element whose name is one of `placeholder` (compared trimmed,
+/// as written, and by [`same_name`]) — the stand-in a window draws for a
+/// card's missing picture; a hidden stand-in behind a real picture does not
+/// count. Only the cards whose contents are in the tree are judged (a list
+/// publishes the contents of the cards in view). Returns the number of cards judged and the complaints, e.g.
+/// "\"Internet radio\" shows the placeholder \"🧩\" instead of its picture".
+pub fn check_placeholders(
+    items: &[Laid],
+    target: &Target,
+    placeholder: &[String],
+) -> (usize, Vec<String>) {
+    let cards: Vec<(usize, usize)> = cards_of(items, target)
+        .into_iter()
+        .filter(|&(i, end)| end > i + 1)
+        .collect();
+    let mut bad = Vec::new();
+    for &(i, end) in &cards {
+        let hit = items[i + 1..end]
+            .iter()
+            .filter(|e| e.visible)
+            .find_map(|e| {
+                placeholder
+                    .iter()
+                    .find(|p| {
+                        let p = p.trim();
+                        !p.is_empty() && (e.name.trim() == p || same_name(p, &e.name))
+                    })
+                    .cloned()
+            });
+        if let Some(p) = hit {
+            bad.push(format!(
+                "\"{}\" shows the placeholder \"{}\" instead of its picture",
+                items[i].name,
+                p.trim()
+            ));
+        }
+    }
+    (cards.len(), bad)
+}
+
+/// The shortest a scroll bar in view may be, pixels: a real one runs along
+/// the side of its view; a bar nobody laid out keeps its own small size and
+/// sits in a corner of the view (12×12 px over the first heading).
+pub const DEFAULT_SCROLL_BAR_LENGTH: i32 = 40;
+
+/// The scroll bars among `items` that are in view (SHOWING) yet shorter than
+/// `min_length` along their longer side: bars left at their own small size
+/// in a corner of the view instead of along its edge. Returns the number of
+/// scroll bars judged and the complaints, e.g. "a scroll bar of 12×12 px at
+/// 243,262: not along the edge of its view".
+pub fn check_scroll_bars(items: &[Laid], min_length: i32) -> (usize, Vec<String>) {
+    let mut judged = 0;
+    let mut bad = Vec::new();
+    for e in items {
+        if e.role != "scroll bar" || !e.showing {
+            continue;
+        }
+        let Some((x, y, w, h)) = e.rect else {
+            continue;
+        };
+        judged += 1;
+        if w.max(h) < min_length {
+            bad.push(format!(
+                "a scroll bar of {w}×{h} px at {x},{y}: not along the edge of its view"
+            ));
+        }
+    }
+    (judged, bad)
+}
+
+// ============================================================================
+// Cards: their pictures and their identities
+// ============================================================================
+
+/// An element of the main window in reading order, for the card checks.
+#[derive(Debug, Clone, Default)]
+pub struct Seen {
+    pub depth: usize,
+    pub role: String,
+    pub name: String,
+    /// `AccessibleId`: the window's own id of the element (empty — none).
+    pub id: String,
+    /// The rectangle on screen: x, y, width, height.
+    pub rect: Option<(i32, i32, i32, i32)>,
+    /// On screen as a person sees it.
+    pub shown: bool,
+}
+
+/// One card of a `pictures` step: its name and what to judge.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CardPicture {
+    /// It shows a stand-in named one of `waiting` (the picture is on its way).
+    Waiting { name: String },
+    /// The area of its picture on screen (x, y, width, height).
+    Area {
+        name: String,
+        rect: (i32, i32, i32, i32),
+    },
+}
+
+/// The size limits of a step (`min_width`, `max_width`, `min_height`,
+/// `max_height`), none negative.
+fn size_of(r: &RawStep, n: usize) -> Result<SizeReq, String> {
+    let size = SizeReq {
+        min_width: r.min_width,
+        max_width: r.max_width,
+        min_height: r.min_height,
+        max_height: r.max_height,
+    };
+    for (what, v) in [
+        ("min_width", size.min_width),
+        ("max_width", size.max_width),
+        ("min_height", size.min_height),
+        ("max_height", size.max_height),
+    ] {
+        if v.is_some_and(|v| v < 0) {
+            return Err(format!("step {n} ({}): {what} is negative", r.kind));
+        }
+    }
+    Ok(size)
+}
+
+/// Is `it` a card of `target` within `size`? With a size, a card without a
+/// rectangle is not one.
+fn is_card(it: &Seen, target: &Target, size: &SizeReq) -> bool {
+    target.matches(&it.role, &it.name, "", "")
+        && (size.is_empty()
+            || it
+                .rect
+                .is_some_and(|(_, _, w, h)| size.check(w, h).is_empty()))
+}
+
+/// The cards (`target`, on screen, with a place) of `items` and what to judge
+/// on each: a card holding an element whose name has one of `waiting` in it
+/// waits; else its `part` (shares of its rectangle) is its picture.
+pub fn judge_pictures(
+    items: &[Seen],
+    target: &Target,
+    size: &SizeReq,
+    part: [f64; 4],
+    waiting: &[String],
+) -> Vec<CardPicture> {
+    let mut out = Vec::new();
+    for (i, it) in items.iter().enumerate() {
+        if !it.shown || !is_card(it, target, size) {
+            continue;
+        }
+        let Some((x, y, w, h)) = it.rect.filter(|r| r.2 > 0 && r.3 > 0) else {
+            continue;
+        };
+        let inside = items[i + 1..].iter().take_while(|d| d.depth > it.depth);
+        let waits = inside.clone().any(|d| {
+            let name = d.name.to_lowercase();
+            !name.is_empty()
+                && waiting
+                    .iter()
+                    .any(|w| !w.trim().is_empty() && name.contains(&w.trim().to_lowercase()))
+        });
+        if waits {
+            out.push(CardPicture::Waiting {
+                name: it.name.clone(),
+            });
+            continue;
+        }
+        let at = |share: f64, len: i32| (share * len as f64).round() as i32;
+        let (l, t) = (at(part[0], w), at(part[1], h));
+        let (r, b) = (at(part[2], w), at(part[3], h));
+        out.push(CardPicture::Area {
+            name: it.name.clone(),
+            rect: (x + l, y + t, (r - l).max(1), (b - t).max(1)),
+        });
+    }
+    out
+}
+
+/// The cards (`target`) of `items` that are one item shown more than once:
+/// the number judged and a line per repeated id. Cards without an id cannot
+/// be told apart, and say so.
+pub fn check_unique_ids(items: &[Seen], target: &Target, size: &SizeReq) -> (usize, Vec<String>) {
+    let cards: Vec<&Seen> = items
+        .iter()
+        .filter(|it| is_card(it, target, size))
+        .collect();
+    let mut bad = Vec::new();
+    let nameless = cards.iter().filter(|c| c.id.trim().is_empty()).count();
+    if nameless > 0 {
+        bad.push(format!(
+            "{nameless} of {} × {} carry no accessible id: the window does not tell its items apart",
+            cards.len(),
+            target.describe()
+        ));
+    }
+    let mut seen: Vec<(&str, Vec<&str>)> = Vec::new();
+    for c in cards.iter().filter(|c| !c.id.trim().is_empty()) {
+        match seen.iter_mut().find(|(id, _)| *id == c.id) {
+            Some((_, names)) => names.push(&c.name),
+            None => seen.push((&c.id, vec![&c.name])),
+        }
+    }
+    for (id, names) in seen.iter().filter(|(_, n)| n.len() > 1) {
+        bad.push(format!(
+            "\"{}\" is shown {} times (id {id})",
+            names[0],
+            names.len()
+        ));
+    }
+    (cards.len(), bad)
+}
+
+// ============================================================================
+// Home paths spelled out: `/home/<name>/…` where a person reads `~/…`
+// ============================================================================
+
+/// One string on screen that spells out a path in a home folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomePathFinding {
+    /// Index into the texts given to [`find_home_paths`].
+    pub at: usize,
+    /// The path as it stands in the text.
+    pub path: String,
+    /// The whole string (for the report).
+    pub text: String,
+}
+
+/// A character that continues a path or a file name.
+fn path_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '/' | '+' | '@')
+}
+
+/// The first home path spelled out in `text`: `home` (the window's HOME, as
+/// a whole path: not `/home/uX` next to `/home/u`, not inside `/srv/home/u`
+/// or `file:///home/u`) or any `/home/<name>` — a person reads their home
+/// as `~`, and a path of `/home` on screen is the same mistake on another
+/// machine. `None` — nothing of the kind.
+pub fn home_path_in(text: &str, home: &str) -> Option<String> {
+    let home = home.trim_end_matches('/');
+    let mut heads: Vec<&str> = vec!["/home/"];
+    if !home.is_empty() && home != "/home" {
+        heads.push(home);
+    }
+    let mut best: Option<(usize, String)> = None;
+    for head in heads {
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(head).map(|p| p + from) {
+            from = pos + head.len();
+            if text[..pos].chars().next_back().is_some_and(path_char) {
+                continue;
+            }
+            let rest = &text[pos + head.len()..];
+            if head == "/home/" {
+                // `/home/` alone (a folder of the system) is not a person's home.
+                if !rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| path_char(c) && c != '/')
+                {
+                    continue;
+                }
+            } else {
+                let mut after = rest.chars();
+                let whole = match after.next() {
+                    None | Some('/') => true,
+                    Some('.' | ',') => after.next().is_none_or(|c| !path_char(c)),
+                    Some(c) => !path_char(c),
+                };
+                if !whole {
+                    continue;
+                }
+            }
+            let len = rest.find(|c: char| !path_char(c)).unwrap_or(rest.len());
+            let path = format!("{head}{}", &rest[..len]);
+            let path = path.trim_end_matches(['.', ',']).to_string();
+            if best.as_ref().is_none_or(|(p, _)| pos < *p) {
+                best = Some((pos, path));
+            }
+            break;
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Every string of `texts` with a home path spelled out ([`home_path_in`]);
+/// the same string repeated (a label in every card) is reported once.
+pub fn find_home_paths(texts: &[String], home: &str) -> Vec<HomePathFinding> {
+    let mut out: Vec<HomePathFinding> = Vec::new();
+    for (at, text) in texts.iter().enumerate() {
+        let Some(path) = home_path_in(text, home) else {
+            continue;
+        };
+        if out.iter().any(|f| f.text == *text) {
+            continue;
+        }
+        out.push(HomePathFinding {
+            at,
+            path,
+            text: text.clone(),
+        });
+    }
+    out
+}
+
 // ============================================================================
 // Untranslated text: English left in a window of another language
 // ============================================================================
@@ -3334,6 +4668,250 @@ pub fn find_untranslated(nodes: &[NodeView], allow: &EnglishAllow) -> Vec<Untran
 }
 
 // ============================================================================
+// Accessible names: every control has a role and a name a person understands
+// ============================================================================
+//
+// The audit (no `--scenario`) counts such controls per section tab; the
+// `accessible` step fails on them on the page a scenario has opened, so a
+// sub-page, a dialog or a card a person reaches only by clicks is judged
+// too. A screen reader says a control's role and name and nothing else: a
+// clickable item without a role is read as text ("filler" — nothing),
+// a nameless button as "button", and a name from the code ("btn_apply",
+// "QQuickMouseArea", "undefined") is read aloud as it is.
+
+/// Roles of what a person operates: buttons, fields, toggles, tabs, menus.
+pub const CONTROL_ROLES: &[&str] = &[
+    "push button",
+    "toggle button",
+    "check box",
+    "radio button",
+    "page tab",
+    "combo box",
+    "text",
+    "entry",
+    "password text",
+    "slider",
+    "spin button",
+    "menu item",
+    "check menu item",
+    "radio menu item",
+    "link",
+    "button",
+];
+
+/// Roles that say "this is not a control": something with a press action
+/// and one of these roles is clickable, but a screen reader does not say so.
+const NOT_A_CONTROL_ROLES: &[&str] = &[
+    "unknown",
+    "filler",
+    "invalid",
+    "redundant object",
+    "",
+    "panel",
+    "label",
+    "static",
+    "image",
+    "icon",
+];
+
+/// One element on screen as the `accessible` step judges it.
+#[derive(Clone, Debug, Default)]
+pub struct ControlView {
+    pub role: String,
+    pub name: String,
+    pub description: String,
+    pub showing: bool,
+    /// Has an action other than setting the focus (a press, a toggle).
+    pub acts: bool,
+    pub sensitive: bool,
+    pub focusable: bool,
+}
+
+/// One control a screen reader user cannot make out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessFinding {
+    /// Index into the judged elements.
+    pub node: usize,
+    /// "no role", "no name", "only a description", "symbols only",
+    /// "technical name", "English", "no keyboard focus".
+    pub problem: &'static str,
+    /// Why, in words ("an identifier", "a Qt type name").
+    pub why: String,
+    /// "no keyboard focus" does not fail the step: the robot lists it.
+    pub blocking: bool,
+}
+
+/// Why `name` reads as code rather than words, if it does: a file or a path,
+/// an identifier ("btn_apply", "iconButton"), a toolkit type
+/// ("QQuickMouseArea", "ToolButton"), the role itself ("button"), an
+/// unfilled placeholder ("undefined", "%1", "{name}").
+pub fn looks_technical(name: &str) -> Option<&'static str> {
+    let t = core_name(name);
+    let raw = name.trim();
+    if t.is_empty() {
+        return None;
+    }
+    const PLACEHOLDERS: &[&str] = &[
+        "undefined",
+        "null",
+        "nan",
+        "[object object]",
+        "none",
+        "true",
+        "false",
+    ];
+    if PLACEHOLDERS.contains(&t.as_str())
+        || raw.contains("%1")
+        || raw.contains("%s")
+        || (raw.contains('{') && raw.contains('}'))
+    {
+        return Some("an unfilled placeholder");
+    }
+    if raw.contains("::") || raw.contains("qrc:") || raw.contains("file:/") {
+        return Some("a code or resource path");
+    }
+    let one_token = !raw.contains(char::is_whitespace);
+    if one_token {
+        let lower = raw.to_lowercase();
+        for ext in [".qml", ".png", ".svg", ".jpg", ".ui", ".rs", ".js"] {
+            if lower.ends_with(ext) {
+                return Some("a file name");
+            }
+        }
+        let chars: Vec<char> = raw.chars().collect();
+        let underscore_inside = chars
+            .windows(3)
+            .any(|w| w[0].is_alphanumeric() && w[1] == '_' && w[2].is_alphanumeric());
+        if underscore_inside {
+            return Some("an identifier");
+        }
+        let ascii_word = raw.chars().all(|c| c.is_ascii_alphanumeric());
+        if ascii_word
+            && chars[0].is_ascii_lowercase()
+            && chars.iter().skip(1).any(char::is_ascii_uppercase)
+        {
+            return Some("an identifier");
+        }
+        if ascii_word
+            && chars.len() > 2
+            && chars[0] == 'Q'
+            && chars[1].is_ascii_uppercase()
+            && chars.iter().skip(2).any(char::is_ascii_lowercase)
+        {
+            return Some("a Qt type name");
+        }
+        const QT_TYPES: &[&str] = &[
+            "mousearea",
+            "rectangle",
+            "item",
+            "toolbutton",
+            "roundbutton",
+            "tabbutton",
+            "itemdelegate",
+            "delegate",
+            "control",
+            "abstractbutton",
+            "flickable",
+            "listview",
+            "gridview",
+            "repeater",
+            "loader",
+            "image",
+            "icon",
+        ];
+        if QT_TYPES.contains(&t.as_str()) {
+            return Some("a Qt type name");
+        }
+    }
+    if CONTROL_ROLES.contains(&t.as_str()) && t != "text" && t != "link" {
+        return Some("the role, not a name");
+    }
+    None
+}
+
+/// The controls of `nodes` a screen reader user cannot make out: on screen,
+/// operated (a control role, or a press action), not named by `except`.
+/// `english` — in a window of another language, the allowed English: a
+/// name [`looks_untranslated`] flags and it does not allow is a finding.
+pub fn find_inaccessible(
+    nodes: &[ControlView],
+    except: &[String],
+    english: Option<&EnglishAllow>,
+) -> Vec<AccessFinding> {
+    let mut out = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if !n.showing {
+            continue;
+        }
+        let control = CONTROL_ROLES.contains(&n.role.as_str());
+        let disguised = !control && n.acts && NOT_A_CONTROL_ROLES.contains(&n.role.as_str());
+        if !control && !disguised {
+            continue;
+        }
+        if !n.name.trim().is_empty() && except.iter().any(|x| excused(x, &n.name)) {
+            continue;
+        }
+        let mut push = |problem: &'static str, why: String, blocking: bool| {
+            out.push(AccessFinding {
+                node: i,
+                problem,
+                why,
+                blocking,
+            });
+        };
+        if disguised {
+            let role = if n.role.is_empty() {
+                "none"
+            } else {
+                n.role.as_str()
+            };
+            push(
+                "no role",
+                format!("clickable, but its role is \"{role}\": read as not a control"),
+                true,
+            );
+        }
+        let name = n.name.trim();
+        if name.is_empty() {
+            if n.description.trim().is_empty() {
+                push("no name", "a screen reader says only the role".into(), true);
+            } else {
+                push(
+                    "only a description",
+                    format!(
+                        "no name; the description \"{}\" is read late, after the role",
+                        n.description.trim()
+                    ),
+                    true,
+                );
+            }
+        } else if !name.chars().any(char::is_alphanumeric) {
+            push(
+                "symbols only",
+                format!("\"{name}\" is read as the symbol's name, not what it does"),
+                true,
+            );
+        } else if let Some(why) = looks_technical(name) {
+            push("technical name", format!("\"{name}\" is {why}"), true);
+        } else if let Some(allow) = english {
+            if let Some(reason) = looks_untranslated(name) {
+                if !allow.allows(name) {
+                    push("English", format!("\"{name}\" ({reason})"), true);
+                }
+            }
+        }
+        if control && n.sensitive && !n.focusable && n.role != "page tab" {
+            push(
+                "no keyboard focus",
+                "enabled, but Tab never reaches it".into(),
+                false,
+            );
+        }
+    }
+    out
+}
+
+// ============================================================================
 // Text read off the screen (OCR)
 // ============================================================================
 //
@@ -3475,43 +5053,6 @@ pub fn find_untranslated_ocr(
         out.push((l.clone(), reason));
     }
     out
-}
-
-/// Where a `[stand] share` path lives: the folder of the stand profile it is
-/// shown in (`home`, `config`, `data`, `cache`, `state`) and the path under
-/// it. `~/x` is under HOME; `$XDG_CACHE_HOME/x` (and CONFIG, DATA, STATE) under
-/// that folder — the stand gives the window its own XDG folders outside its
-/// HOME, so a live cache is shared there, not under `~/.cache`. `None` — not
-/// a share path.
-pub fn share_parts(s: &str) -> Option<(&'static str, &str)> {
-    if let Some(rel) = s.strip_prefix("~/") {
-        return Some(("home", rel));
-    }
-    [
-        ("$XDG_CONFIG_HOME/", "config"),
-        ("$XDG_DATA_HOME/", "data"),
-        ("$XDG_CACHE_HOME/", "cache"),
-        ("$XDG_STATE_HOME/", "state"),
-    ]
-    .iter()
-    .find_map(|(prefix, dir)| s.strip_prefix(prefix).map(|rel| (*dir, rel)))
-}
-
-/// The live folder behind a profile folder of [`share_parts`]: the person's
-/// `$XDG_*_HOME`, or its default under `home`.
-pub fn live_share_base(dir: &str, home: &std::path::Path) -> std::path::PathBuf {
-    let (var, default) = match dir {
-        "config" => ("XDG_CONFIG_HOME", ".config"),
-        "data" => ("XDG_DATA_HOME", ".local/share"),
-        "cache" => ("XDG_CACHE_HOME", ".cache"),
-        "state" => ("XDG_STATE_HOME", ".local/state"),
-        _ => return home.to_path_buf(),
-    };
-    std::env::var(var)
-        .ok()
-        .filter(|v| v.starts_with('/'))
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| home.join(default))
 }
 
 #[cfg(test)]
@@ -3937,6 +5478,242 @@ message = "window borders are returned separately"
     }
 
     #[test]
+    fn share_patterns() {
+        let p = "steam_profile_inventory_*.json";
+        assert!(name_matches(p, "steam_profile_inventory_7656.json"));
+        assert!(!name_matches(p, "steam_profile_inventory_7656.json.tmp"));
+        assert!(!name_matches(p, "steam_splash_items_7656.json"));
+        assert!(name_matches("a*b*c", "a-b-c"));
+        assert!(!name_matches("ab*ba", "aba"));
+        assert!(name_matches("plain", "plain"));
+        let bad = |sh: &str| {
+            parse(&format!(
+                "name = \"x\"\n[stand]\nshare = [\"{sh}\"]\n[[step]]\ndo = \"shot\"\n"
+            ))
+            .unwrap_err()
+        };
+        assert!(bad("$XDG_CACHE_HOME/re*/x").contains("last part"));
+        assert!(bad("$XDG_CACHE_HOME/rexon/*").contains("last part"));
+        assert!(parse("name = \"x\"\n[stand]\nshare = [\"$XDG_CACHE_HOME/rexon/a_*.json\"]\n[[step]]\ndo = \"shot\"\n").is_ok());
+    }
+
+    #[test]
+    fn share_binds_the_person_s_folders_into_the_stand_s() {
+        let env = |k: &str| match k {
+            "XDG_CACHE_HOME" => Some("/fast/cache/".to_string()),
+            "XDG_CONFIG_HOME" => Some("relative/config".to_string()),
+            _ => None,
+        };
+        let live = StandDirs::live("/home/p/", env);
+        assert_eq!(live.home, "/home/p");
+        assert_eq!(live.cache, "/fast/cache");
+        assert_eq!(
+            live.config, "/home/p/.config",
+            "a relative value does not count"
+        );
+        assert_eq!(live.data, "/home/p/.local/share");
+        assert_eq!(live.state, "/home/p/.local/state");
+        let stand = StandDirs {
+            home: "/t/home".into(),
+            config: "/t/config".into(),
+            data: "/t/data".into(),
+            cache: "/t/cache".into(),
+            state: "/t/state".into(),
+        };
+        let share = vec![
+            "~/.local/share/Steam".to_string(),
+            "$XDG_CACHE_HOME/rexon/steam_profile_bg".to_string(),
+            "$XDG_CACHE_HOME/../x".to_string(),
+        ];
+        assert_eq!(
+            share_binds(&share, &live, &stand),
+            vec![
+                (
+                    "~/.local/share/Steam",
+                    "/home/p/.local/share/Steam".to_string(),
+                    "/t/home/.local/share/Steam".to_string()
+                ),
+                (
+                    "$XDG_CACHE_HOME/rexon/steam_profile_bg",
+                    "/fast/cache/rexon/steam_profile_bg".to_string(),
+                    "/t/cache/rexon/steam_profile_bg".to_string()
+                ),
+            ]
+        );
+        let ok = |body: &str| parse(&format!("name = \"x\"\n{body}")).map(|s| s.stand.share);
+        assert_eq!(
+            ok("[stand]\nshare = [\"$XDG_CACHE_HOME/rexon/a.json\"]\n[[step]]\ndo = \"shot\"\n")
+                .unwrap(),
+            vec!["$XDG_CACHE_HOME/rexon/a.json".to_string()]
+        );
+        assert!(ok("[stand]\nshare = [\"$HOME/x\"]\n[[step]]\ndo = \"shot\"\n").is_err());
+    }
+
+    #[test]
+    fn position_judges_sides_overlap_and_the_window() {
+        let card = (55, 331, 800, 250);
+        let settings = (884, 331, 981, 19);
+        assert!(check_position(settings, Some((Side::RightOf, card)), 0, None).is_ok());
+        assert!(check_position(settings, Some((Side::RightOf, card)), 29, None).is_ok());
+        let e = check_position(settings, Some((Side::RightOf, card)), 30, None).unwrap_err();
+        assert!(e.contains("gap 29 px"), "{e}");
+        // Under the card, not beside it.
+        let under = (55, 600, 800, 200);
+        let e = check_position(under, Some((Side::RightOf, card)), 0, None).unwrap_err();
+        assert!(
+            e.contains("not right of") && e.contains("does not overlap"),
+            "{e}"
+        );
+        // Right of it but lower down: diagonal.
+        let e =
+            check_position((900, 600, 100, 50), Some((Side::RightOf, card)), 0, None).unwrap_err();
+        assert!(
+            e.contains("does not overlap") && e.contains("vertically"),
+            "{e}"
+        );
+        assert!(check_position(card, Some((Side::LeftOf, settings)), 0, None).is_ok());
+        assert!(check_position(under, Some((Side::Below, card)), 0, None).is_ok());
+        assert!(check_position(card, Some((Side::Above, under)), 0, None).is_ok());
+        let win = (0, 0, 1920, 1000);
+        assert!(check_position((1000, 300, 900, 700), None, 0, Some(win)).is_ok());
+        let e = check_position((1000, 300, 900, 760), None, 0, Some(win)).unwrap_err();
+        assert!(e.contains("bottom edge 60 px below"), "{e}");
+    }
+
+    #[test]
+    fn script_letters_and_steps() {
+        assert!(Script::Cyrillic.in_text("Last Autumn (Фон профиля)"));
+        assert!(!Script::Cyrillic.in_text("Special Delivery — 2024, №5"));
+        assert!(Script::Latin.in_text("Специальная доставка (Steam)"));
+        assert!(!Script::Latin.in_text("Специальная доставка — 2024"));
+        assert!(Script::Latin.in_text("Café"));
+        assert!(Script::Greek.in_text("Ωmega"));
+        assert!(Script::Cjk.in_text("桜"));
+        let one = |body: &str| parse(&format!("name = \"x\"\n[[step]]\ndo = \"script\"\n{body}"));
+        let s = one("script = \"cyrillic\"\nrole = \"list item\"\nmax_count = 0\n").unwrap();
+        match &s.steps[0].action {
+            Action::Script {
+                target,
+                script: Script::Cyrillic,
+                min: 0,
+                max: Some(0),
+            } => {
+                assert_eq!(target.window, WindowSel::Main);
+                assert_eq!(target.role, vec!["list item".to_string()]);
+            }
+            a => panic!("{a:?}"),
+        }
+        assert!(one("script = \"klingon\"\nmax_count = 0\n")
+            .unwrap_err()
+            .contains("cyrillic"));
+        assert!(one("script = \"latin\"\n")
+            .unwrap_err()
+            .contains("min_count or max_count"));
+        assert!(one("script = \"latin\"\nname = \"A\"\nmin_count = 1\n")
+            .unwrap_err()
+            .contains("not by name"));
+        assert!(one("script = \"latin\"\nmin_count = 3\nmax_count = 1\n")
+            .unwrap_err()
+            .contains("below"));
+        assert!(
+            parse("name = \"x\"\n[[step]]\ndo = \"shot\"\nmax_count = 0\n")
+                .unwrap_err()
+                .contains("only for script")
+        );
+    }
+
+    #[test]
+    fn not_blank_steps_parse() {
+        let one = |body: &str| {
+            parse(&format!(
+                "name = \"x\"\n[[step]]\ndo = \"not_blank\"\n{body}"
+            ))
+        };
+        let s = one("name = \"Preview\"\nrole = \"graphic\"\n").unwrap();
+        assert_eq!(s.steps[0].only, Only::Stand, "it reads the stand's screen");
+        match &s.steps[0].action {
+            Action::NotBlank {
+                min_colors,
+                max_share,
+                ..
+            } => {
+                assert_eq!(
+                    (*min_colors, *max_share),
+                    (DEFAULT_MIN_COLORS, DEFAULT_MAX_SHARE)
+                );
+            }
+            a => panic!("{a:?}"),
+        }
+        assert!(one("").unwrap_err().contains("needs"));
+        assert!(one("name = \"P\"\nmax_share = 1.0\n")
+            .unwrap_err()
+            .contains("max_share"));
+        assert!(one("name = \"P\"\nonly = \"live\"\n")
+            .unwrap_err()
+            .contains("stand only"));
+        let other = parse("name = \"x\"\n[[step]]\ndo = \"shot\"\nmin_colors = 3\n").unwrap_err();
+        assert!(other.contains("only for not_blank"), "{other}");
+    }
+
+    #[test]
+    fn position_steps_parse() {
+        let one = |body: &str| {
+            parse(&format!(
+                "name = \"x\"\n[[step]]\ndo = \"position\"\n{body}"
+            ))
+        };
+        let s = one("name = \"Settings\"\nright_of = { name = \"Card\", role = \"label\" }\nmin_gap = 8\nwithin = \"window\"\n").unwrap();
+        match &s.steps[0].action {
+            Action::Position {
+                target,
+                relation: Some((Side::RightOf, b)),
+                min_gap: 8,
+                within_window: true,
+            } => {
+                assert_eq!(target.name, vec!["Settings".to_string()]);
+                assert_eq!(b.role, vec!["label".to_string()]);
+            }
+            a => panic!("{a:?}"),
+        }
+        assert!(one("name = \"A\"\n")
+            .unwrap_err()
+            .contains("needs right_of"));
+        assert!(
+            one("name = \"A\"\nright_of = { name = \"B\" }\nbelow = { name = \"C\" }\n")
+                .unwrap_err()
+                .contains("one of")
+        );
+        assert!(one("right_of = { name = \"B\" }\n")
+            .unwrap_err()
+            .contains("needs name"));
+        assert!(one("name = \"A\"\nwithin = \"screen\"\n")
+            .unwrap_err()
+            .contains("window"));
+        let other = parse("name = \"x\"\n[[step]]\ndo = \"assert\"\nname = \"A\"\nmin_gap = 3\n")
+            .unwrap_err();
+        assert!(other.contains("only for position"), "{other}");
+        // `right_of` is one key for both steps: a plain name for `assert`
+        // and `position`, a region only for `position`.
+        match &one("name = \"A\"\nleft_of = \"B\"\n").unwrap().steps[0].action {
+            Action::Position {
+                relation: Some((Side::LeftOf, b)),
+                ..
+            } => assert_eq!(b.name, vec!["B".to_string()]),
+            a => panic!("{a:?}"),
+        }
+        let s = parse("name = \"x\"\n[[step]]\ndo = \"assert\"\nname = \"A\"\nright_of = \"B\"\n")
+            .unwrap();
+        assert!(
+            matches!(&s.steps[0].action, Action::Assert { beside, .. } if beside.right_of.as_deref() == Some("B"))
+        );
+        let e = parse(
+            "name = \"x\"\n[[step]]\ndo = \"assert\"\nname = \"A\"\nright_of = { name = \"B\" }\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("is for position"), "{e}");
+    }
+
+    #[test]
     fn scenario_errors_name_the_step() {
         let bad = |body: &str| parse(&format!("name = \"x\"\n{body}")).unwrap_err();
         assert!(bad("[[step]]\ndo = \"fly\"\n").contains("step 1"));
@@ -3959,9 +5736,6 @@ message = "window borders are returned separately"
             "name = \"s\"\n[stand]\nshare = [\"$XDG_CACHE_HOME/app/sources\"]\n[[step]]\ndo = \"shot\"\n"
         )
         .is_ok());
-        assert_eq!(share_parts("$XDG_CACHE_HOME/a/b"), Some(("cache", "a/b")));
-        assert_eq!(share_parts("~/x"), Some(("home", "x")));
-        assert_eq!(share_parts("$HOME/x"), None);
         assert!(
             bad("[stand]\nshare = [\"~/../x\"]\n[[step]]\ndo = \"shot\"\n").contains("plain path")
         );
@@ -4046,6 +5820,54 @@ message = "window borders are returned separately"
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn the_window_kind_is_read_from_the_window_path() {
+        use std::path::Path;
+        for w in [
+            "/rexon.AppImage",
+            "/home/u/out/Rexon-0.1.3-g32509251-x86_64.AppImage",
+            "Tool.appimage",
+        ] {
+            assert_eq!(
+                WindowKind::of_window(Path::new(w)),
+                WindowKind::AppImage,
+                "{w}"
+            );
+        }
+        for w in [
+            "/usr/lib/rexon/rexon-main-window",
+            "target/release/rexon-main-window",
+            "/opt/AppImage/bin/app",
+            "/x/app.AppImage.d/app",
+        ] {
+            assert_eq!(
+                WindowKind::of_window(Path::new(w)),
+                WindowKind::Package,
+                "{w}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_appimage_takes_its_own_golden_picture_when_there_is_one() {
+        use std::path::{Path, PathBuf};
+        let common = Path::new("/t/tools/robot-scenarios/golden/s/menta.png");
+        let own = PathBuf::from("/t/tools/robot-scenarios/golden/s/menta.appimage.png");
+        let kind = WindowKind::AppImage;
+        assert_eq!(golden_for_kind(common, kind, false, |p| p == own), own);
+        assert_eq!(
+            golden_for_kind(common, kind, false, |_| false),
+            common,
+            "none: the common one"
+        );
+        // --update-golden on an AppImage writes the AppImage's own picture.
+        assert_eq!(golden_for_kind(common, kind, true, |_| false), own);
+        // A package never takes the AppImage's picture.
+        let pkg = WindowKind::Package;
+        assert_eq!(golden_for_kind(common, pkg, false, |_| true), common);
+        assert_eq!(golden_for_kind(common, pkg, true, |_| true), common);
     }
 
     #[test]
@@ -4353,6 +6175,161 @@ message = "window borders are returned separately"
         assert!(pick(&nodes, &active_y).is_empty());
     }
 
+    fn seen(depth: usize, role: &str, name: &str, id: &str, rect: (i32, i32, i32, i32)) -> Seen {
+        Seen {
+            depth,
+            role: role.into(),
+            name: name.into(),
+            id: id.into(),
+            rect: Some(rect),
+            shown: true,
+        }
+    }
+
+    fn cards() -> Target {
+        Target {
+            role: vec!["list item".into()],
+            ..Target::default()
+        }
+    }
+
+    #[test]
+    fn a_card_waiting_for_its_picture_is_not_judged_by_pixels() {
+        let items = vec![
+            seen(
+                3,
+                "list item",
+                "Spinner",
+                "local:plymouth:spinner",
+                (100, 200, 300, 240),
+            ),
+            seen(4, "label", "⏳", "", (240, 250, 20, 20)),
+            seen(4, "label", "Готовлю превью…", "", (150, 280, 200, 20)),
+            seen(
+                3,
+                "list item",
+                "Solar",
+                "local:plymouth:solar",
+                (420, 200, 300, 240),
+            ),
+            seen(4, "push button", "Apply", "", (430, 400, 80, 30)),
+        ];
+        let got = judge_pictures(
+            &items,
+            &cards(),
+            &SizeReq::default(),
+            [0.0, 0.0, 1.0, 0.5],
+            &["готовлю превью".into()],
+        );
+        assert_eq!(
+            got,
+            vec![
+                CardPicture::Waiting {
+                    name: "Spinner".into()
+                },
+                // The top half of the card is its picture.
+                CardPicture::Area {
+                    name: "Solar".into(),
+                    rect: (420, 200, 300, 120)
+                },
+            ]
+        );
+        // The stand-in of a card does not leak to the next one.
+        let got = judge_pictures(
+            &items[3..],
+            &cards(),
+            &SizeReq::default(),
+            [0.0, 0.0, 1.0, 1.0],
+            &["готовлю".into()],
+        );
+        assert!(matches!(got[0], CardPicture::Area { .. }));
+    }
+
+    #[test]
+    fn a_size_keeps_the_side_panel_rows_out() {
+        // Side panel rows are list items too; the grid cards are the tall ones.
+        let items = vec![
+            seen(3, "list item", "Загруженные", "", (0, 150, 200, 40)),
+            seen(3, "list item", "Загруженные", "", (0, 150, 200, 40)),
+            seen(
+                3,
+                "list item",
+                "Spinner",
+                "local:plymouth:spinner",
+                (220, 230, 324, 285),
+            ),
+        ];
+        let tall = SizeReq {
+            min_height: Some(200),
+            ..SizeReq::default()
+        };
+        let got = judge_pictures(&items, &cards(), &tall, [0.0, 0.0, 1.0, 1.0], &[]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(check_unique_ids(&items, &cards(), &tall), (1, vec![]));
+        // Without a size the panel rows (no ids) spoil the step.
+        let (_, bad) = check_unique_ids(&items, &cards(), &SizeReq::default());
+        assert!(bad[0].contains("2 of 3"), "{bad:?}");
+        let sc = parse(
+            "name = \"t\"\n[[step]]\ndo = \"unique\"\nrole = \"list item\"\nmin_height = 200\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(&sc.steps[0].action, Action::Unique { size, .. } if size.min_height == Some(200))
+        );
+    }
+
+    #[test]
+    fn two_items_with_one_title_are_fine_one_item_twice_is_not() {
+        let tomo = |id: &str| {
+            seen(
+                3,
+                "list item",
+                "Tomo Plymouth Boot Splash",
+                id,
+                (0, 0, 10, 10),
+            )
+        };
+        // KDE Store: two uploads of one author under one title.
+        let (n, bad) = check_unique_ids(
+            &[tomo("ocs:2383021"), tomo("ocs:2383020")],
+            &cards(),
+            &SizeReq::default(),
+        );
+        assert_eq!((n, bad.len()), (2, 0));
+        let (_, bad) = check_unique_ids(
+            &[tomo("ocs:2383021"), tomo("ocs:2383021")],
+            &cards(),
+            &SizeReq::default(),
+        );
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].contains("shown 2 times"), "{bad:?}");
+        // Cards without ids cannot be told apart, and the step says so.
+        let (_, bad) = check_unique_ids(&[tomo(""), tomo("")], &cards(), &SizeReq::default());
+        assert!(bad[0].contains("no accessible id"), "{bad:?}");
+    }
+
+    #[test]
+    fn pictures_and_unique_steps_parse() {
+        let w = "name = \"t\"\n";
+        let sc = parse(&format!(
+            "{w}[[step]]\ndo = \"pictures\"\nrole = \"list item\"\npart = [0.0, 0.0, 1.0, 0.6]\nwaiting = [\"Preparing\"]\n\n[[step]]\ndo = \"unique\"\nrole = \"list item\"\n"
+        ))
+        .unwrap();
+        assert!(matches!(
+            &sc.steps[0].action,
+            Action::Pictures { part, flat, .. } if *part == [0.0, 0.0, 1.0, 0.6] && *flat == DEFAULT_FLAT_SHARE
+        ));
+        assert!(matches!(&sc.steps[1].action, Action::Unique { .. }));
+        for (text, err) in [
+            (format!("{w}[[step]]\ndo = \"pictures\"\nrole = \"list item\"\npart = [0.5, 0.0, 0.4, 1.0]\n"), "right > left"),
+            (format!("{w}[[step]]\ndo = \"pictures\"\n"), "pictures"),
+            (format!("{w}[[step]]\ndo = \"shot\"\nwaiting = [\"x\"]\n"), "only for pictures"),
+        ] {
+            let e = parse(&text).unwrap_err();
+            assert!(e.contains(err), "{e}");
+        }
+    }
+
     #[test]
     fn pick_by_title_and_description() {
         let mut a = n(1, "list item", "Bouncing logo");
@@ -4594,7 +6571,7 @@ message = "window borders are returned separately"
             .contains("no focused element"));
         assert_eq!(key_effect(0xff8d), Some(KeyEffect::FocusedOrDefault));
         // Keys that only move or close pass whatever is focused.
-        for k in ["Escape", "Tab", "Up", "Down", "Left", "Right"] {
+        for k in ["Escape", "Tab", "BackTab", "Up", "Down", "Left", "Right"] {
             assert!(
                 key_allowed(
                     k,
@@ -4748,6 +6725,149 @@ message = "window borders are returned separately"
         assert!(excused("Disable", "Disable"));
     }
 
+    fn laid(depth: usize, role: &str, name: &str, rect: (i32, i32, i32, i32)) -> Laid {
+        Laid {
+            depth,
+            role: role.into(),
+            name: name.into(),
+            rect: Some(rect),
+            visible: true,
+            showing: true,
+        }
+    }
+
+    fn role(r: &str) -> Target {
+        Target {
+            role: vec![r.into()],
+            ..Target::default()
+        }
+    }
+
+    #[test]
+    fn rows_flag_a_short_card_and_a_button_that_jumps() {
+        // Two cards in a row; the second has an extra note, so it is taller
+        // and its button stands lower. A third card alone in the next row.
+        let ragged = [
+            laid(0, "panel", "", (0, 0, 900, 900)),
+            laid(1, "panel", "Weather", (10, 100, 260, 150)),
+            laid(2, "label", "Weather", (20, 110, 200, 20)),
+            laid(2, "push button", "Add to panel", (150, 210, 110, 30)),
+            laid(1, "panel", "Radio", (282, 100, 260, 180)),
+            laid(2, "label", "Will be installed", (292, 200, 200, 20)),
+            laid(2, "push button", "Install and add", (400, 240, 130, 30)),
+            laid(1, "panel", "Dock", (10, 300, 260, 120)),
+            laid(2, "push button", "Add to panel", (150, 380, 110, 30)),
+        ];
+        let (judged, rows, bad) =
+            check_card_rows(&ragged, &role("panel"), Some(&role("push button")));
+        assert_eq!((judged, rows), (3, 1));
+        assert_eq!(bad.len(), 2, "{bad:?}");
+        assert!(bad[0].contains("differ in height") && bad[0].contains("\"Radio\" 180 px"));
+        assert!(bad[1].contains("not on one line") && bad[1].contains("at y 240"));
+
+        // The same row made even: one height, the buttons at the bottom.
+        let even = [
+            laid(1, "panel", "Weather", (10, 100, 260, 180)),
+            laid(2, "push button", "Add to panel", (150, 240, 110, 30)),
+            laid(1, "panel", "Radio", (282, 101, 260, 181)),
+            laid(2, "push button", "Install and add", (400, 241, 130, 30)),
+            laid(1, "panel", "Dock", (10, 300, 260, 120)),
+        ];
+        let (judged, rows, bad) =
+            check_card_rows(&even, &role("panel"), Some(&role("push button")));
+        assert_eq!((judged, rows), (3, 1));
+        assert!(bad.is_empty(), "{bad:?}");
+
+        // Height only (option cards without buttons); a card without a place
+        // is not judged, a nested match counts with its outer card.
+        let options = [
+            laid(1, "radio button", "Menu A", (10, 100, 260, 200)),
+            laid(2, "radio button", "inner", (20, 110, 20, 20)),
+            laid(1, "radio button", "Menu B", (282, 100, 260, 230)),
+            Laid {
+                depth: 1,
+                role: "radio button".into(),
+                name: "Hidden".into(),
+                ..Laid::default()
+            },
+        ];
+        let (judged, rows, bad) = check_card_rows(&options, &role("radio button"), None);
+        assert_eq!((judged, rows), (2, 1));
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].contains("\"Menu B\" 230 px"), "{bad:?}");
+    }
+
+    #[test]
+    fn placeholders_name_the_cards_without_their_picture() {
+        let items = [
+            laid(1, "panel", "Internet radio", (0, 0, 260, 150)),
+            laid(2, "label", "🧩", (10, 10, 40, 40)),
+            laid(2, "label", "Internet radio", (60, 10, 150, 20)),
+            laid(1, "panel", "Weather", (270, 0, 260, 150)),
+            laid(2, "image", "weather-storm", (280, 10, 40, 40)),
+            laid(2, "label", "Shows the 🧩 of the day", (280, 60, 200, 20)),
+        ];
+        let p = vec!["🧩".to_string()];
+        let (judged, bad) = check_placeholders(&items, &role("panel"), &p);
+        assert_eq!(judged, 2);
+        assert_eq!(
+            bad,
+            ["\"Internet radio\" shows the placeholder \"🧩\" instead of its picture"]
+        );
+        let (_, bad) = check_placeholders(&items[3..], &role("panel"), &p);
+        assert!(
+            bad.is_empty(),
+            "a word of the text is no placeholder: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn rows_placeholders_and_scroll_bars_steps_parse() {
+        let s = parse(
+            r#"
+name = "x"
+[[step]]
+do = "rows"
+role = "panel"
+inner = "push button"
+window = "main"
+[[step]]
+do = "placeholders"
+role = "panel"
+placeholder = ["🧩"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.steps[0].action,
+            Action::Rows {
+                target: Target {
+                    window: WindowSel::Main,
+                    ..role("panel")
+                },
+                inner: Some(role("push button")),
+            }
+        );
+        assert_eq!(
+            s.steps[1].action,
+            Action::Placeholders {
+                target: role("panel"),
+                placeholder: vec!["🧩".into()],
+            }
+        );
+        let e = parse("name = \"x\"\n[[step]]\ndo = \"rows\"\n").unwrap_err();
+        assert!(e.contains("needs name, contains or role"), "{e}");
+        let e =
+            parse("name = \"x\"\n[[step]]\ndo = \"placeholders\"\nrole = \"panel\"\n").unwrap_err();
+        assert!(e.contains("needs placeholder"), "{e}");
+        let e =
+            parse("name = \"x\"\n[[step]]\ndo = \"shot\"\ninner = \"push button\"\n").unwrap_err();
+        assert!(e.contains("only for rows"), "{e}");
+        let e =
+            parse("name = \"x\"\n[[step]]\ndo = \"shot\"\nplaceholder = [\"x\"]\n").unwrap_err();
+        assert!(e.contains("only for placeholders"), "{e}");
+    }
+
     #[test]
     fn align_step_parses() {
         let s = parse(
@@ -4898,6 +7018,159 @@ except = ["Restore"]
     }
 
     #[test]
+    fn technical_names() {
+        for s in [
+            "btn_apply",
+            "iconButton",
+            "QQuickMouseArea",
+            "ToolButton",
+            "MouseArea",
+            "undefined",
+            "Install %1",
+            "{name}",
+            "qrc:/qml/Main.qml",
+            "preview.png",
+            "push button",
+            "Button",
+        ] {
+            assert!(looks_technical(s).is_some(), "{s} must be flagged");
+        }
+        for s in [
+            "Apply",
+            "Install",
+            "Установить",
+            "Steam",
+            "FPS",
+            "Wallpaper Engine",
+            "KDE Plasma",
+            "4K",
+            "Open link",
+        ] {
+            assert_eq!(looks_technical(s), None, "{s} must pass");
+        }
+    }
+
+    fn control(role: &str, name: &str) -> ControlView {
+        ControlView {
+            role: role.into(),
+            name: name.into(),
+            showing: true,
+            acts: true,
+            sensitive: true,
+            focusable: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn inaccessible_controls_on_a_page() {
+        let mut hidden = control("push button", "");
+        hidden.showing = false;
+        let mut described = control("push button", "");
+        described.description = "Search".into();
+        let mut unfocusable = control("check box", "Loop");
+        unfocusable.focusable = false;
+        let mut plain_label = control("label", "Title");
+        plain_label.acts = false;
+        let nodes = vec![
+            control("push button", "Apply"),
+            control("push button", ""),
+            hidden,
+            described,
+            control("push button", "☰"),
+            control("filler", "Open"),
+            control("push button", "btn_apply"),
+            unfocusable,
+            plain_label,
+            control("push button", "Skip"),
+        ];
+        let f = find_inaccessible(&nodes, &["Skip".into()], None);
+        let got: Vec<(usize, &str)> = f.iter().map(|x| (x.node, x.problem)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, "no name"),
+                (3, "only a description"),
+                (4, "symbols only"),
+                (5, "no role"),
+                (6, "technical name"),
+                (7, "no keyboard focus"),
+            ]
+        );
+        assert!(!f[5].blocking && f[0].blocking);
+        // English counts in a window of another language only.
+        let en = vec![
+            control("push button", "Apply"),
+            control("push button", "Steam"),
+        ];
+        let f = find_inaccessible(&en, &[], Some(&EnglishAllow::default()));
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].problem, "English");
+        let allow = EnglishAllow::new(["Apply".to_string()]);
+        assert!(find_inaccessible(&en, &[], Some(&allow)).is_empty());
+    }
+
+    #[test]
+    fn accessible_step_parses() {
+        let s = parse(
+            "name = \"x\"\n[[step]]\ndo = \"accessible\"\nexcept = [\"☰\"]\nallow_english = [\"Steam\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            s.steps[0].action,
+            Action::Accessible {
+                window: WindowSel::Main,
+                except: vec!["☰".into()],
+                allow: vec!["Steam".into()]
+            }
+        );
+        assert!(
+            parse("name = \"x\"\n[[step]]\ndo = \"accessible\"\nrole = \"push button\"\n")
+                .unwrap_err()
+                .contains("whole window")
+        );
+        assert!(
+            parse("name = \"x\"\n[[step]]\ndo = \"shot\"\nexcept = [\"A\"]\n")
+                .unwrap_err()
+                .contains("except for align and accessible")
+        );
+    }
+
+    #[test]
+    fn tab_walk_cycle_and_missed_controls() {
+        let st = |r: &str, n: &str| Some((r.to_string(), n.to_string()));
+        let c = |r: &str, n: &str| (r.to_string(), n.to_string());
+        let stops = vec![
+            st("page tab", "Steam"),
+            st("push button", "Apply"),
+            None,
+            st("push button", ""),
+            st("page tab", "Steam"),
+            st("push button", "Apply"),
+        ];
+        let controls = vec![
+            c("page tab", "Steam"),
+            c("push button", "Apply"),
+            c("push button", "Apply"),
+            c("check box", "Loop"),
+        ];
+        let w = judge_tab_walk(&stops, &controls);
+        assert_eq!(w.cycle, Some(4));
+        assert_eq!((w.lost, w.unnamed), (1, 1));
+        assert_eq!(
+            w.unreached,
+            vec![
+                ("[push button] \"Apply\"".to_string(), 1),
+                ("[check box] \"Loop\"".to_string(), 1)
+            ]
+        );
+        // A walk that never comes back: every stop counts.
+        let w = judge_tab_walk(&stops[..3], &controls[..1]);
+        assert_eq!(w.cycle, None);
+        assert!(w.unreached.is_empty());
+    }
+
+    #[test]
     fn untranslated_step_parses() {
         let s = parse(
             "name = \"x\"\n[[step]]\ndo = \"untranslated\"\nallow_english = [\"Wallpaper Engine\"]\n",
@@ -4920,6 +7193,44 @@ except = ["Restore"]
                 .unwrap_err()
                 .contains("whole window")
         );
+    }
+
+    #[test]
+    fn fits_step_and_window_size_parse() {
+        let s =
+            parse("name = \"x\"\n[stand]\nwindow_size = [1920, 1000]\n[[step]]\ndo = \"fits\"\n")
+                .unwrap();
+        assert_eq!(s.stand.window_size, Some([1920, 1000]));
+        assert_eq!(
+            s.steps[0].action,
+            Action::Fits {
+                vertical: true,
+                horizontal: false
+            }
+        );
+        let h = parse("name = \"x\"\n[[step]]\ndo = \"fits\"\naxis = \"both\"\n").unwrap();
+        assert_eq!(
+            h.steps[0].action,
+            Action::Fits {
+                vertical: true,
+                horizontal: true
+            }
+        );
+        assert!(
+            parse("name = \"x\"\n[[step]]\ndo = \"fits\"\naxis = \"up\"\n")
+                .unwrap_err()
+                .contains("vertical, horizontal or both")
+        );
+        assert!(
+            parse("name = \"x\"\n[[step]]\ndo = \"fits\"\nrole = \"scroll bar\"\n")
+                .unwrap_err()
+                .contains("whole main window")
+        );
+        assert!(parse(
+            "name = \"x\"\n[stand]\nwindow_size = [4000, 1000]\n[[step]]\ndo = \"shot\"\n"
+        )
+        .unwrap_err()
+        .contains("window_size"));
     }
 
     #[test]
@@ -5378,4 +7689,107 @@ except = ["Restore"]
         let _ = std::fs::remove_dir_all(&dir);
     }
     // i18n-exempt-end
+}
+
+#[cfg(test)]
+mod home_path_tests {
+    use super::*;
+
+    #[test]
+    fn a_spelled_out_home_path_is_found() {
+        let h = "/tmp/brighella-7/home";
+        assert_eq!(
+            home_path_in("Найден: /tmp/brighella-7/home/.local/share/Steam", h).as_deref(),
+            Some("/tmp/brighella-7/home/.local/share/Steam")
+        );
+        assert_eq!(
+            home_path_in("in /tmp/brighella-7/home.", h).as_deref(),
+            Some("/tmp/brighella-7/home")
+        );
+        // Any /home/<name> counts: it is the same mistake on another machine.
+        assert_eq!(
+            home_path_in("Путь установки: /home/alexander/.local/share/fonts", h).as_deref(),
+            Some("/home/alexander/.local/share/fonts")
+        );
+        assert_eq!(
+            home_path_in("“/home/u”", "/home/u").as_deref(),
+            Some("/home/u")
+        );
+    }
+
+    #[test]
+    fn tilde_paths_and_neighbours_pass() {
+        let h = "/home/u";
+        for ok in [
+            "Найден: ~/.local/share/Steam",
+            "Путь установки: ~/.local/share/fonts",
+            "/usr/share/fonts",
+            "/srv/home/u/x",
+            "file:///home/u/x.png",
+            "the folder /home/ of the system",
+            "",
+        ] {
+            assert_eq!(home_path_in(ok, h), None, "{ok}");
+        }
+        // A neighbour of the stand HOME is not its home.
+        assert_eq!(home_path_in("/tmp/b/homeX/a", "/tmp/b/home"), None);
+    }
+
+    #[test]
+    fn findings_are_listed_once() {
+        let texts = vec![
+            "~/.fonts".to_string(),
+            "/home/u/a".to_string(),
+            "/home/u/a".to_string(),
+            "x /home/v/b y".to_string(),
+        ];
+        let f = find_home_paths(&texts, "/home/u");
+        assert_eq!(f.len(), 2);
+        assert_eq!((f[0].at, f[0].path.as_str()), (1, "/home/u/a"));
+        assert_eq!(f[1].path, "/home/v/b");
+    }
+
+    #[test]
+    fn the_step_reads_the_whole_window() {
+        let s = parse("name = \"x\"\n[[step]]\ndo = \"home_paths\"\n").unwrap();
+        assert!(matches!(
+            s.steps[0].action,
+            Action::HomePaths {
+                window: WindowSel::Main
+            }
+        ));
+        assert!(parse("name = \"x\"\n[[step]]\ndo = \"home_paths\"\nname = \"Steam\"\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod beside_tests {
+    use super::*;
+
+    #[test]
+    fn side_by_side_or_not() {
+        // A picture at 1219…1819 right of a text column at 226…1026.
+        assert_eq!(Beside::check(true, (1219, 600), (226, 800), "text"), None);
+        // The same picture above the text, centred over it: not beside.
+        let bad = Beside::check(true, (765, 600), (226, 1658), "text").unwrap();
+        assert!(bad.contains("right of \"text\""), "{bad}");
+        assert_eq!(Beside::check(false, (226, 800), (1219, 600), "pic"), None);
+        assert!(Beside::check(false, (226, 1658), (765, 600), "pic").is_some());
+    }
+
+    #[test]
+    fn right_of_is_read_for_assert_only() {
+        let s =
+            parse("name = \"x\"\n[[step]]\ndo = \"assert\"\nname = \"Pic\"\nright_of = \"Text\"\n")
+                .unwrap();
+        let Action::Assert { beside, .. } = &s.steps[0].action else {
+            panic!("an assert")
+        };
+        assert_eq!(beside.right_of.as_deref(), Some("Text"));
+        assert!(parse(
+            "name = \"x\"\n[[step]]\ndo = \"wait\"\nname = \"Pic\"\nright_of = \"Text\"\n"
+        )
+        .is_err());
+        assert!(parse("name = \"x\"\n[[step]]\ndo = \"assert\"\nname = \"Pic\"\ngone = true\nleft_of = \"Text\"\n").is_err());
+    }
 }

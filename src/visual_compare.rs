@@ -261,6 +261,14 @@ pub fn dominant_color(img: &Rgba) -> Option<[u8; 3]> {
         .map(|(c, _)| c.map(|v| v | 0x08))
 }
 
+/// The share of `img` in its most common colour, within
+/// [`DEFAULT_PIXEL_THRESHOLD`] of it (an empty picture: 1) — how "one
+/// colour" a picture is: a dark empty tile is 1.0, a logo on a background
+/// far less.
+pub fn flat_share(img: &Rgba) -> f64 {
+    dominant_color(img).map_or(1.0, |c| color_share(img, c, DEFAULT_PIXEL_THRESHOLD))
+}
+
 /// Reads a picture file (PNG; whatever `image` can open) as RGBA.
 pub fn load(path: &Path) -> Result<Rgba, String> {
     let img = image::open(path)
@@ -316,9 +324,68 @@ pub fn update_from_env(v: Option<&str>) -> bool {
     )
 }
 
+/// How varied a picture is: a drawn photo or artwork has many colours and
+/// none of them covers most of it; an empty frame, a one-colour fill or a
+/// placeholder glyph on a plain background does not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Variety {
+    /// Distinct colours after dropping the low 4 bits of each channel
+    /// (antialiasing noise does not count as variety).
+    pub colours: usize,
+    /// The share of the pixels (0…1) of the most common of those colours.
+    pub top_share: f64,
+    pub pixels: usize,
+}
+
+/// [`Variety`] of a picture; alpha is ignored.
+pub fn variety(img: &Rgba) -> Variety {
+    let mut counts = std::collections::HashMap::<u16, usize>::new();
+    for px in img.data.chunks_exact(4) {
+        let key = ((px[0] as u16 >> 4) << 8) | ((px[1] as u16 >> 4) << 4) | (px[2] as u16 >> 4);
+        *counts.entry(key).or_default() += 1;
+    }
+    let pixels = img.data.len() / 4;
+    let top = counts.values().copied().max().unwrap_or(0);
+    Variety {
+        colours: counts.len(),
+        top_share: if pixels == 0 {
+            1.0
+        } else {
+            top as f64 / pixels as f64
+        },
+        pixels,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variety_tells_a_picture_from_a_fill() {
+        let fill = solid(40, 30, [20, 24, 30, 255]);
+        let v = variety(&fill);
+        assert_eq!((v.colours, v.pixels), (1, 1200));
+        assert!((v.top_share - 1.0).abs() < 1e-9);
+        // A gradient: many colours, none covering much.
+        let mut grad = solid(64, 64, [0, 0, 0, 255]);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let i = ((y * 64 + x) * 4) as usize;
+                grad.data[i] = (x * 4) as u8;
+                grad.data[i + 1] = (y * 4) as u8;
+                grad.data[i + 2] = 128;
+            }
+        }
+        let v = variety(&grad);
+        assert_eq!(v.colours, 256);
+        assert!(v.top_share < 0.01, "{v:?}");
+        // Noise of a few levels in a fill stays one colour.
+        let mut noisy = solid(10, 10, [64, 64, 64, 255]);
+        noisy.data[0] = 70;
+        assert_eq!(variety(&noisy).colours, 1);
+        assert_eq!(variety(&solid(0, 0, [0; 4])).top_share, 1.0);
+    }
 
     fn solid(w: u32, h: u32, c: [u8; 4]) -> Rgba {
         Rgba {
@@ -331,6 +398,28 @@ mod tests {
     fn set(img: &mut Rgba, x: u32, y: u32, c: [u8; 4]) {
         let i = ((y * img.width + x) * 4) as usize;
         img.data[i..i + 4].copy_from_slice(&c);
+    }
+
+    #[test]
+    fn a_dark_empty_tile_is_flat_and_a_logo_is_not() {
+        let empty = solid(300, 170, [22, 32, 45, 255]);
+        assert_eq!(flat_share(&empty), 1.0);
+        // A logo of 40×40 on the same background: 3 % of the tile.
+        let mut logo = empty.clone();
+        for y in 60..100 {
+            for x in 130..170 {
+                set(&mut logo, x, y, [30, 120, 220, 255]);
+            }
+        }
+        assert!(flat_share(&logo) < 0.98);
+        // A small throbber (6×6) still counts as something at the default.
+        let mut dot = empty.clone();
+        for y in 80..86 {
+            for x in 150..156 {
+                set(&mut dot, x, y, [240, 240, 240, 255]);
+            }
+        }
+        assert!(flat_share(&dot) < 0.9995);
     }
 
     #[test]

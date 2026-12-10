@@ -21,8 +21,12 @@ acts like a person (switches section tabs, presses buttons, chooses in windows,
 types, presses keys) and writes down what it could not find. It has two jobs:
 
 * the **audit** (no `--scenario`): every section tab, the search field, the
-  search button, a Tab walk; the report lists controls without a name, controls
-  that cannot take keyboard focus, clickable things without a role;
+  search button, a Tab walk in every section; the report lists controls without
+  a name, controls that cannot take keyboard focus, clickable things without a
+  role, and per section the keyboard walk: how many Tab stops until the focus
+  comes back, stops without a name or a visible focus, whether one Shift+Tab
+  goes back a stop, the focusable controls on screen Tab never reached, and
+  what is clickable but takes no focus (mouse only);
 * a **scenario** (`--scenario FILE`): the steps of a live check of a change —
   "open Appearance → Global Themes, press Apply on Blue-Submarine, answer the
   window, check that the card says Active" — with a journal and a screenshot
@@ -85,10 +89,14 @@ shots = true                         # a screenshot after every step (default)
 
 [stand]                              # ignored in a live run
 env = { XDG_CURRENT_DESKTOP = "MATE" }   # the window's environment on the stand
-share = ["~/.local/share/Steam"]     # live paths shown READ-ONLY in the stand HOME
-                                     # ($XDG_CACHE_HOME/… etc.: in the stand's own XDG folder)
+share = ["~/.local/share/Steam"]     # live paths shown READ-ONLY in the stand HOME;
+                                     # "$XDG_CACHE_HOME/rexon/x" (and the other XDG roots):
+                                     # the person's folder shown in the stand's own one;
+                                     # a * in the last part binds every match ("…/inventory_*.json")
 offline = true                       # the window gets no network (bwrap --unshare-net)
 expect_blocked = true                # the window will call pkexec (a stub): go on, do not stop
+window_size = [1920, 1000]           # the window size instead of the whole 1920×1200 stand screen:
+                                     # maximized on 1920×1080 minus a panel and the title bar
 
 [[stand.file]]                       # a file written into the stand profile first
 path = "~/.config/conky/W/conky.conf"   # ~/ or $XDG_{CONFIG,DATA,CACHE,STATE}_HOME/
@@ -133,31 +141,100 @@ do = "align"                         # every button at the start of its line, no
 role = "push button"
 window = "main"
 except = ["Restore"]                 # row actions of a list line up at the row end
+
+[[step]]
+do = "rows"                          # the cards of a row: one height, their buttons on one line
+role = "panel"                       # the cards (named elements of this role)
+inner = "push button"                # optional: the element of each card that lines up
+window = "main"
+
+[[step]]
+do = "placeholders"                  # no card shows the stand-in of a missing picture
+role = "panel"
+placeholder = ["🧩"]
+
+[[step]]
+do = "scroll_bars"                   # every scroll bar in view runs along its view
+min_length = 40                      # optional (default 40 px)
 ```
 
 Steps (`do`): `open` (`section`, `sub`), `press`, `choose` (an option: radio
 button, list item, check box; the robot reports whether it shows as selected),
-`type` (`text`, then Enter), `key` (`Escape`, `Return`, `Tab`, `space`, arrows),
+`type` (`text`, then Enter), `key` (`Escape`, `Return`, `Tab`, `BackTab` — Shift+Tab, `space`, arrows),
 `wait` (until the element appears; `gone = true` — until it disappears; `seconds` with it —
 and stays away that long: a grid rebuilt on every update is empty for a moment), `assert`
 (on screen now, `state = ["checked", "!selected", …]`; `min_width`/`max_width`/
 `min_height`/`max_height` — limits of its rectangle in pixels, measured over
 AT-SPI: a combo box that must not run across a wide window; `min_count` — at
 least that many matching elements on screen: every card of a grid, not only the
-first), `order` (`first`, optional
+first; `right_of`/`left_of` — the name
+of another element it must stand beside, its left edge at or past that one's right edge
+(or the reverse): a picture next to the text, not above it), `order` (`first`, optional
 `names`), `align` (every element of the main window that matches — usually
 `role = "push button"` — stands at the start of its line: flush with the text
 above it or right after the control before it; the empty gap may not exceed
 `max_gap` pixels, default 24; `except` — names not judged, such as the row
 actions of a list; an entry ending in `*` is a prefix: `"Disable ·*"` spares the
-style rows' «Disable · Bold» but still judges the family's «Disable»), `shot`, `compare` (the picture of an element against a golden one —
+style rows' «Disable · Bold» but still judges the family's «Disable»), `pictures`
+(every card on screen — `role = "list item"` — shows something: an element whose
+name holds one of `waiting`, the stand-in the window draws while the picture is
+made, or a picture — `part = [left, top, right, bottom]`, shares of the card —
+that is not one colour: less than `flat` of it, default 0.998, near its most
+common colour; an empty card's picture is kept as `NN-<step>-empty-K.png`;
+`min_width`/`max_width`/`min_height`/`max_height` keep only cards of that size —
+the rows of a side panel are list items too),
+`unique` (no two matching cards carry one `AccessibleId` — Qt Quick
+`Accessible.id`: two items may share a title, one item shown twice is a defect;
+cards without ids fail, they cannot be told apart; the same size limits), `rows`
+(the named elements of the main window that match — the cards — are grouped in
+rows by their top edge; the cards of a row must have one height within 2 px, and
+with `inner` the first such element inside each card — its action button — one top
+edge: a card with an extra note is no taller than its neighbours, its button no
+lower; cards scrolled out of view are judged by their rectangle), `placeholders`
+(no matched card holds a drawn element named one of `placeholder` — the stand-in a
+window draws when the card's own picture is missing; a stand-in kept hidden behind
+the real picture does not count; only cards whose contents are published — in
+view — are judged), `scroll_bars` (every scroll bar of the main window in view is
+at least `min_length` pixels long: a bar nobody laid out keeps its own 12 px size
+in a corner of its view), `shot`, `compare` (the picture of an element against a golden one —
 see "Visual comparison" below), `sleep` (`seconds`), `note` (`message` — a line into the report
-for what the robot cannot check), `journal` (the text areas of the window read as a person
-reads them — see "Progress journal" below); on the stand also `click_at`, `remember`,
+for what the robot cannot check), `fits` (no vertical scroll bar of the main window is
+shown: the page fits without scrolling — with `[stand] window_size`, a maximized window
+of that screen; the report names every bar that is there; `axis = "horizontal"` judges
+the horizontal bars instead — in a narrow window nothing runs past the right edge —
+and `axis = "both"` all of them), `position` (where an element stands: `right_of`, `left_of`, `above` or `below` = `{ name, role, in }` or a plain name
+of another — at least `min_gap` pixels apart (default 0) and overlapping it on the other axis,
+side by side and not diagonal — and/or `within = "window"`: its whole rectangle inside the
+main window, nothing cut off below; both rectangles are read over AT-SPI and written into
+the report), `not_blank` (stand only: the element's picture on the stand's screen is drawn —
+at least `min_colors` distinct colours, default 64, and none covering more than `max_share`
+of it, default 0.9; a preview left empty, black or showing only a placeholder fails; the
+picture is kept as `NN-<step>-picture.png`), `script` (elements on screen — all, or those of
+`role`, `contains`, `in` = an ancestor of that name; default window `main` — whose name or
+description has a letter of `script = "cyrillic" | "latin" | "greek" | "cjk"`: at least
+`min_count` and at most `max_count` of them, polled within the timeout, the list in
+`NN-<step>-script.txt`; an English window shows no Cyrillic titles: `max_count = 0`), `journal` (the text areas of the window read as a person
+reads them — see "Progress journal" below), `home_paths` (no path in a home folder is
+spelled out on screen: the names, descriptions and text areas of the window read
+`~/…`, not the window's HOME — the stand profile's on the stand — nor any
+`/home/<name>/…`; a whole path only, so `/home/uX` is not `/home/u`, and
+`file:///home/u` or `/srv/home/u` are not homes; the findings go to
+`NN-<step>-home-paths.txt`); on the stand also `click_at`, `remember`,
 `changed`/`unchanged` and `log` — see "Desktop stand" below. Every step may have `label`, `timeout`,
 `settle` (the pause after its action; `0` when the next step must catch a
 short-lived message), `shot = false`, `optional = true` (a failure is reported but does not stop the run)
 and `only = "stand" | "live"`.
+
+The kind of window. One application can be checked as a binary of the tree or
+of a distribution package and as an AppImage; the AppImage brings its own Qt,
+fonts and antialiasing. The robot takes the kind from `--window`: a file named
+`*.AppImage` (any case) is an AppImage, anything else is a package; a live run
+attaches to the person's own window and counts as a package. The file name is
+the sign because it is what an AppImage is run as and what `appimagetool` and a
+release check name it — known before the window starts, the same on the stand
+and in CI, nothing read from the running process. The journal names a kind other than a
+package. `compare` takes
+the kind's own golden picture (see "Visual comparison").
 
 Finding an element: `name` — the whole name, any of a list, compared without case,
 outer spaces, a trailing "…" and the icons around the words ("🎨 Appearance" is
@@ -264,6 +341,35 @@ widget is stopped by its own button.
 A scenario is written for a change, and it stays: one scenario per toggling action
 ("Start → Stop", "Enable → Disable", "Apply → Active"), so a regression in any of
 them shows up in the next run of all of them.
+
+## Roles and names: `accessible`
+
+`do = "accessible"` fails when a control on screen (the window `window`
+selects, the main one by default) is something a screen reader user cannot
+make out. A screen reader says a control's role and name and nothing else, so
+the step looks at every element on screen with a control role (button, check
+box, slider, combo box, field, tab, menu item, link) or with a press action,
+the items of a grid card included, and flags (rules and tests in
+`scenario::find_inaccessible` and `scenario::looks_technical`):
+
+* **no role** — clickable, but its role is filler, panel, label, image or none:
+  read as not a control at all;
+* **no name** — only the role is said ("slider"); **only a description** — the
+  name is empty and the description comes late, after the role;
+* **symbols only** — "☰", "✕": read as the symbol's name, not what it does;
+* **technical name** — an identifier (`btn_apply`, `iconButton`), a Qt type
+  (`QQuickMouseArea`, `ToolButton`), a file or resource path, the role itself
+  ("button"), an unfilled placeholder (`undefined`, `%1`, `{name}`);
+* **English** — in a window of another language, a name `untranslated` would
+  flag (the shared allow file next to the scenario and `allow_english` apply);
+* **no keyboard focus** (a warning, does not fail the step) — an enabled
+  control Tab never stops at.
+
+`except` — names not judged (an entry ending in `*` is a prefix). Repeats (the
+same button in every card) are one line with a count; the list goes into the
+report and `NN-…-accessible.txt`. One such step after every `open` of a
+scenario that walks all sections and subsections is the accessibility check
+of a whole application.
 
 ## Untranslated text and OCR: `untranslated`, `ocr = true`, `scroll`
 
@@ -411,7 +517,10 @@ nothing about AT-SPI — two RGBA buffers in, a verdict and a diff out:
 
 How the picture is taken (stand only — `compare` defaults to `only = "stand"` and
 refuses `"live"`: a live desktop has its own theme, fonts and wallpaper): the
-element is found as for `press`, its rectangle is read over AT-SPI, the stand's
+element is found as for `press` (an element only partly in view — a card
+half under the edge of its scrolled area, which the toolkit still marks SHOWING —
+is first scrolled into the middle of the area, else its rectangle would cut out
+the page above it), its rectangle is read over AT-SPI, the stand's
 screen is captured and the rectangle cut out of it; this repeats every 0.5 s
 until two looks in a row are identical (at most 10 s; the report says "steady
 after N looks" or "NOT steady"). The report line of the step has the share of
@@ -430,6 +539,15 @@ purpose:
 $R --scenario tools/robot-scenarios/release-0.1.3-mate.toml --window … --update-golden
 REXON_UPDATE_GOLDEN=1 $R --all --window …      # every scenario (the flag works with --all too)
 ```
+
+An AppImage window (see "The kind of window" above) takes its own golden picture
+`<what>.appimage.png` next to `<what>.png` when there is one, else the common
+picture; `--update-golden` with an AppImage writes `<what>.appimage.png` and
+leaves the package's picture alone. The tolerance stays the same for both: a
+kind that draws differently gets a picture of its own, not a wider margin.
+Measured (Rexon 0.1.3, `release-0.1.3-mate`, 07.12.2026): the AppImage's Menta
+card differed from the package's golden picture by 9.4 % of its pixels (other
+font files and hinting), against its own picture by 0 %.
 
 With the flag a `compare` step writes what it sees and passes with "golden
 created" / "golden updated"; look at the new PNG before committing it. Without
@@ -685,7 +803,11 @@ The stand (default) — nothing on the live desktop is touched:
   (`REXON_FIRST_RUN=never`) and the tutorial (`onboarding_enabled=false`) are off.
   Applying a theme there writes only into that profile (dconf of the private bus);
 * bubblewrap (`bwrap`): the window sees the whole system as it is, but the live HOME
-  READ-ONLY; `[stand] share` paths are bound read-only into the stand HOME;
+  READ-ONLY; `[stand] share` paths are bound read-only into the stand HOME
+  (`~/…`) or into the stand's own XDG folders (`$XDG_CACHE_HOME/…` — the person's
+  `$XDG_CACHE_HOME`, else `~/.cache`; the same for CONFIG, DATA, STATE), so a
+  scenario can show the window a real account's cache without letting it write
+  there (`scenario::share_binds`);
   `pkexec`, `sudo`, `su`, `run0`, `doas`, `paru`, `yay`, `pikaur`, `trizen`, `pamac`
   are replaced by a stub (also in `PATH`) that writes the call into the report and
   fails. Without `bwrap` the stand still runs (only the `PATH` stubs), and says so;
