@@ -885,6 +885,8 @@ struct RawStep {
     #[serde(default)]
     max_height: Option<i32>,
     #[serde(default)]
+    min_count: Option<usize>,
+    #[serde(default)]
     names: Vec<String>,
     #[serde(default)]
     first: Option<String>,
@@ -933,6 +935,10 @@ struct RawStep {
     /// `scroll`: mouse wheel notches, down (negative: up).
     #[serde(default)]
     notches: Option<i32>,
+    /// `scroll` with `ocr = true`: keep turning the wheel, `notches` at a
+    /// time, until a line containing this text is on screen.
+    #[serde(default)]
+    until: Option<String>,
     /// `click_at`: the point of the screen.
     #[serde(default)]
     x: Option<i32>,
@@ -945,6 +951,10 @@ struct RawStep {
     /// `click_at` with `point = "empty"`: the spot nearest to `[x, y]`.
     #[serde(default)]
     near: Option<[i32; 2]>,
+    #[serde(default)]
+    dx: Option<i32>,
+    #[serde(default)]
+    dy: Option<i32>,
     /// `click_at`: `left` (default), `middle` or `right`.
     #[serde(default)]
     button: Option<String>,
@@ -1160,16 +1170,23 @@ pub enum Action {
     /// A key press: "Escape", "Return", "Tab", "space".
     Key(String),
     /// Wait until the target appears (or, with `gone`, disappears).
+    /// `hold` (`seconds`, with `gone` only): it must also stay away that
+    /// long — a grid rebuilt on every update is empty for a moment, and that
+    /// moment is not "gone".
     Wait {
         target: Target,
         gone: bool,
+        hold: Duration,
     },
     /// The target is on screen now (or is not, with `gone`) and has the states.
+    /// `min_count`: at least that many elements match on screen (every card
+    /// of a grid, not only the first one).
     Assert {
         target: Target,
         gone: bool,
         states: Vec<StateReq>,
         size: SizeReq,
+        min_count: Option<usize>,
     },
     /// `first` comes before every other of `names` (empty: before every
     /// sibling of its role, e.g. the other cards); names not on screen are
@@ -1216,10 +1233,12 @@ pub enum Action {
     },
     /// The mouse wheel over the target, `notches` down (negative: up): a list
     /// the tree does not publish a scroll bar for (the waywallen details
-    /// panel).
+    /// panel). With `until`, the wheel turns `notches` at a time until that
+    /// text is on screen (OCR) — a page whose length differs from run to run.
     Scroll {
         target: Target,
         notches: i32,
+        until: Option<Target>,
     },
     /// A mouse click at a point of the stand's screen (XTest), as a person's
     /// hand does it: not through AT-SPI, so whatever window is under the
@@ -1295,6 +1314,14 @@ pub enum ClickPoint {
     },
     /// The middle of an element found over AT-SPI (an icon of the desktop).
     Element(Target),
+    /// A point `dx`, `dy` pixels from the middle of a text read on screen
+    /// (`ocr = true`): a control that reads neither over AT-SPI nor with
+    /// OCR itself, next to a line that does.
+    Text {
+        target: Target,
+        dx: i32,
+        dy: i32,
+    },
 }
 
 impl ClickPoint {
@@ -1306,6 +1333,9 @@ impl ClickPoint {
                 format!("the empty spot of the desktop nearest to {x},{y}")
             }
             ClickPoint::Element(t) => format!("the middle of {}", t.describe()),
+            ClickPoint::Text { target, dx, dy } => {
+                format!("{dx:+},{dy:+} from the text {} (OCR)", target.describe())
+            }
         }
     }
 }
@@ -1496,16 +1526,18 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         }
     }
     for s in &raw.stand.share {
-        let rel = s
-            .strip_prefix("~/")
-            .ok_or_else(|| format!("scenario: share \"{s}\" must start with ~/"))?;
+        let (_, rel) = share_parts(s).ok_or_else(|| {
+            format!(
+                "scenario: share \"{s}\" must start with ~/ or $XDG_{{CONFIG,DATA,CACHE,STATE}}_HOME/"
+            )
+        })?;
         if rel.is_empty()
             || rel
                 .split('/')
                 .any(|p| p == ".." || p.is_empty() || p == ".")
         {
             return Err(format!(
-                "scenario: share \"{s}\" is not a plain path under ~/"
+                "scenario: share \"{s}\" is not a plain path under its folder"
             ));
         }
     }
@@ -1575,9 +1607,14 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 format!("scenario: [stand] window = true: the wallpaper is picked in {}, not by the stand (no wallpaper)", app().name()),
             );
         }
-        if !raw.stand.store_items.is_empty() || !raw.stand.share.is_empty() {
+        if !raw.stand.store_items.is_empty() {
+            return Err("scenario: [stand] desktop: no store_item".to_string());
+        }
+        // `share` is bound into the application window's view of HOME: only
+        // a desktop stand with the window has someone to show it to.
+        if !raw.stand.window && !raw.stand.share.is_empty() {
             return Err(format!(
-                "scenario: [stand] desktop has no {} window: no store_item or share",
+                "scenario: [stand] desktop has no {} window: share needs window = true",
                 app().name()
             ));
         }
@@ -1638,7 +1675,13 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             "wait" => {
                 need_target(&target)?;
-                Action::Wait { target, gone: r.gone }
+                if r.seconds.is_some() && !r.gone {
+                    return Err(format!(
+                        "step {n} (wait): seconds is how long it stays gone (gone = true)"
+                    ));
+                }
+                let hold = secs(r.seconds.unwrap_or(0.0), &format!("step {n}: seconds"))?;
+                Action::Wait { target, gone: r.gone, hold }
             }
             "assert" => {
                 need_target(&target)?;
@@ -1663,7 +1706,21 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                         "step {n} (assert): a size is checked on screen, not with gone"
                     ));
                 }
-                Action::Assert { target, gone: r.gone, states: states_of(r, n)?, size }
+                if r.min_count == Some(0) {
+                    return Err(format!("step {n} (assert): min_count is at least 1"));
+                }
+                if r.gone && r.min_count.is_some() {
+                    return Err(format!(
+                        "step {n} (assert): min_count counts on screen, not with gone"
+                    ));
+                }
+                Action::Assert {
+                    target,
+                    gone: r.gone,
+                    states: states_of(r, n)?,
+                    size,
+                    min_count: r.min_count,
+                }
             }
             "order" => {
                 let first = r.first.clone().ok_or_else(|| format!("step {n} (order): needs first"))?;
@@ -1687,7 +1744,19 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 if notches == 0 || notches.abs() > 50 {
                     return Err(format!("step {n} (scroll): notches is 1…50 down or -1…-50 up"));
                 }
-                Action::Scroll { target, notches }
+                let until = match r.until.as_deref().map(str::trim) {
+                    None => None,
+                    Some("") => return Err(format!("step {n} (scroll): until is empty")),
+                    Some(_) if !r.ocr => {
+                        return Err(format!("step {n} (scroll): until reads the screen, needs ocr = true"))
+                    }
+                    Some(u) => Some(Target {
+                        contains: vec![u.to_string()],
+                        window: target.window,
+                        ..Target::default()
+                    }),
+                };
+                Action::Scroll { target, notches, until }
             }
             "journal" => {
                 if !target.name.is_empty() || !target.contains.is_empty() || !target.role.is_empty() || !target.inside.is_empty() {
@@ -1797,8 +1866,11 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
-        if !matches!(action, Action::Scroll { .. }) && r.notches.is_some() {
-            return Err(format!("step {n} ({}): notches is only for scroll", r.kind));
+        if !matches!(action, Action::Scroll { .. }) && (r.notches.is_some() || r.until.is_some()) {
+            return Err(format!(
+                "step {n} ({}): notches and until are only for scroll",
+                r.kind
+            ));
         }
         if !matches!(action, Action::Untranslated { .. }) && !r.allow_english.is_empty() {
             return Err(format!(
@@ -1867,6 +1939,12 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
+        if !matches!(action, Action::Assert { .. }) && r.min_count.is_some() {
+            return Err(format!(
+                "step {n} ({}): min_count is only for assert",
+                r.kind
+            ));
+        }
         if !matches!(action, Action::Align { .. }) && (r.max_gap.is_some() || !r.except.is_empty())
         {
             return Err(format!(
@@ -1899,15 +1977,21 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     target: t,
                     states,
                     size,
+                    min_count,
                     ..
                 } => {
                     t.role.is_empty()
                         && t.inside.is_empty()
                         && states.is_empty()
                         && size.is_empty()
+                        && min_count.is_none()
                         && !(t.name.is_empty() && t.contains.is_empty())
                 }
                 Action::Untranslated { .. } => true,
+                Action::ClickAt {
+                    point: ClickPoint::Text { target: t, .. },
+                    ..
+                } => t.role.is_empty() && t.inside.is_empty(),
                 _ => false,
             };
             if !fits {
@@ -2004,7 +2088,7 @@ fn default_label(a: &Action) -> String {
         Action::Choose(t) => format!("choose {}", t.describe()),
         Action::Type { target, text } => format!("type \"{text}\" into {}", target.describe()),
         Action::Key(k) => format!("key {k}"),
-        Action::Wait { target, gone } => format!(
+        Action::Wait { target, gone, .. } => format!(
             "wait {}{}",
             if *gone { "until gone " } else { "" },
             target.describe()
@@ -2030,11 +2114,19 @@ fn default_label(a: &Action) -> String {
         Action::Note(_) => "note".to_string(),
         Action::Journal { .. } => "the progress journal reads well".to_string(),
         Action::Untranslated { .. } => "no untranslated English on screen".to_string(),
-        Action::Scroll { target, notches } => format!(
-            "scroll {} {} over {}",
+        Action::Scroll {
+            target,
+            notches,
+            until,
+        } => format!(
+            "scroll {} {} over {}{}",
             notches.abs(),
             if *notches > 0 { "down" } else { "up" },
-            target.describe()
+            target.describe(),
+            until
+                .as_ref()
+                .map(|u| format!(" until {} is on screen", u.describe()))
+                .unwrap_or_default()
         ),
         Action::ClickAt {
             point,
@@ -2109,6 +2201,11 @@ fn click_of(r: &RawStep, own: &Target, desktop: bool, n: usize) -> Result<Action
         (None, Some(p), false) => {
             return Err(format!("step {n} (click_at): point = \"{p}\" (empty)"))
         }
+        (None, None, true) if r.ocr => ClickPoint::Text {
+            target: own.clone(),
+            dx: r.dx.unwrap_or(0),
+            dy: r.dy.unwrap_or(0),
+        },
         (None, None, true) => ClickPoint::Element(own.clone()),
         (None, None, false) => {
             return Err(format!(
@@ -2121,6 +2218,18 @@ fn click_of(r: &RawStep, own: &Target, desktop: bool, n: usize) -> Result<Action
             ))
         }
     };
+    if (r.dx.is_some() || r.dy.is_some()) && !matches!(point, ClickPoint::Text { .. }) {
+        return Err(format!(
+            "step {n} (click_at): dx/dy are for a text read with ocr = true"
+        ));
+    }
+    if matches!(point, ClickPoint::Text { .. })
+        && (r.double || r.button.as_deref().is_some_and(|b| b != "left"))
+    {
+        return Err(format!(
+            "step {n} (click_at): a click by a read text is a single left click"
+        ));
+    }
     if r.near.is_some() && !matches!(point, ClickPoint::EmptyDesktop { .. }) {
         return Err(format!(
             "step {n} (click_at): near is for point = \"empty\""
@@ -2568,8 +2677,17 @@ fn looks_like_title(name: &str) -> bool {
     ];
     // i18n-exempt-end
     let n = core_name(name);
-    !BADGES.contains(&n.as_str()) && n.chars().any(char::is_alphabetic)
+    // A paragraph is not a title: the body text of a pop-up question sits
+    // between its title and its buttons and must not end that "card" (a
+    // card title is a few words; a question is sentences).
+    let paragraph = n.split_whitespace().count() > TITLE_MAX_WORDS;
+    !paragraph && !BADGES.contains(&n.as_str()) && n.chars().any(char::is_alphabetic)
 }
+
+/// The longest name, in words, that still reads as a card title in
+/// [`looks_like_title`]: long game names ("The Elder Scrolls V: Skyrim Special
+/// Edition") fit, the sentences of a question's text do not.
+const TITLE_MAX_WORDS: usize = 12;
 
 /// `Ok(())` when `first` is on screen and comes before the others: the
 /// elements named in `names`, or — when `names` is empty — every sibling of
@@ -3359,6 +3477,43 @@ pub fn find_untranslated_ocr(
     out
 }
 
+/// Where a `[stand] share` path lives: the folder of the stand profile it is
+/// shown in (`home`, `config`, `data`, `cache`, `state`) and the path under
+/// it. `~/x` is under HOME; `$XDG_CACHE_HOME/x` (and CONFIG, DATA, STATE) under
+/// that folder — the stand gives the window its own XDG folders outside its
+/// HOME, so a live cache is shared there, not under `~/.cache`. `None` — not
+/// a share path.
+pub fn share_parts(s: &str) -> Option<(&'static str, &str)> {
+    if let Some(rel) = s.strip_prefix("~/") {
+        return Some(("home", rel));
+    }
+    [
+        ("$XDG_CONFIG_HOME/", "config"),
+        ("$XDG_DATA_HOME/", "data"),
+        ("$XDG_CACHE_HOME/", "cache"),
+        ("$XDG_STATE_HOME/", "state"),
+    ]
+    .iter()
+    .find_map(|(prefix, dir)| s.strip_prefix(prefix).map(|rel| (*dir, rel)))
+}
+
+/// The live folder behind a profile folder of [`share_parts`]: the person's
+/// `$XDG_*_HOME`, or its default under `home`.
+pub fn live_share_base(dir: &str, home: &std::path::Path) -> std::path::PathBuf {
+    let (var, default) = match dir {
+        "config" => ("XDG_CONFIG_HOME", ".config"),
+        "data" => ("XDG_DATA_HOME", ".local/share"),
+        "cache" => ("XDG_CACHE_HOME", ".cache"),
+        "state" => ("XDG_STATE_HOME", ".local/state"),
+        _ => return home.to_path_buf(),
+    };
+    std::env::var(var)
+        .ok()
+        .filter(|v| v.starts_with('/'))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(default))
+}
+
 #[cfg(test)]
 mod tests {
     // i18n-exempt-begin: recognition data, Russian interface names the safety door judges
@@ -3800,6 +3955,13 @@ message = "window borders are returned separately"
         );
         assert!(bad("[stand]\nenv = { HOME = \"/\" }\n[[step]]\ndo = \"shot\"\n").contains("HOME"));
         assert!(bad("[stand]\nshare = [\"/etc\"]\n[[step]]\ndo = \"shot\"\n").contains("~/"));
+        assert!(parse(
+            "name = \"s\"\n[stand]\nshare = [\"$XDG_CACHE_HOME/app/sources\"]\n[[step]]\ndo = \"shot\"\n"
+        )
+        .is_ok());
+        assert_eq!(share_parts("$XDG_CACHE_HOME/a/b"), Some(("cache", "a/b")));
+        assert_eq!(share_parts("~/x"), Some(("home", "x")));
+        assert_eq!(share_parts("$HOME/x"), None);
         assert!(
             bad("[stand]\nshare = [\"~/../x\"]\n[[step]]\ndo = \"shot\"\n").contains("plain path")
         );
@@ -3862,6 +4024,28 @@ message = "window borders are returned separately"
         assert!(bad("do = \"wait\"\nname = \"a\"\nmax_width = 1").contains("only for assert"));
         assert!(bad("do = \"assert\"\nname = \"a\"\nmax_width = -1").contains("negative"));
         assert!(bad("do = \"assert\"\nname = \"a\"\ngone = true\nmax_width = 9").contains("gone"));
+        assert!(bad("do = \"wait\"\nname = \"a\"\nmin_count = 2").contains("only for assert"));
+        assert!(bad("do = \"wait\"\nname = \"a\"\nseconds = 2").contains("gone = true"));
+        let held = parse(
+            "name = \"x\"\n[[step]]\ndo = \"wait\"\nname = \"a\"\ngone = true\nseconds = 2\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            held.steps[0].action,
+            Action::Wait { gone: true, hold, .. } if hold == Duration::from_secs(2)
+        ));
+        assert!(bad("do = \"assert\"\nname = \"a\"\nmin_count = 0").contains("at least 1"));
+        assert!(bad("do = \"assert\"\nname = \"a\"\ngone = true\nmin_count = 2").contains("gone"));
+        let counted =
+            parse("name = \"x\"\n[[step]]\ndo = \"assert\"\ncontains = \"a\"\nmin_count = 20\n")
+                .unwrap();
+        assert!(matches!(
+            counted.steps[0].action,
+            Action::Assert {
+                min_count: Some(20),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -4113,6 +4297,32 @@ message = "window borders are returned separately"
             pick(&nodes, &active).is_empty(),
             "the badge of another card is not this card's"
         );
+    }
+
+    #[test]
+    fn pick_in_a_pop_up_question() {
+        // A question pop-up inside the main window: its title, the text (a
+        // paragraph, not another card's title), then its buttons. The tiles
+        // behind it have their own Apply.
+        let nodes = vec![
+            n(0, "frame", "Rexon"),
+            n(1, "label", "Like SteamOS"),
+            n(1, "push button", "Apply"),
+            n(1, "dialog", ""),
+            n(2, "label", "Apply “Like SteamOS”?"),
+            n(
+                2,
+                "label",
+                "The look Like SteamOS will be applied to your desktop. What will \
+                 change: colours, icons, cursors. Will be built from AUR: x.",
+            ),
+            n(2, "push button", "Apply"),
+            n(2, "push button", "Cancel"),
+        ];
+        assert_eq!(pick(&nodes, &apply_in("Apply “Like SteamOS”?")), vec![6]);
+        assert!(looks_like_title(
+            "The Elder Scrolls V: Skyrim Special Edition"
+        ));
     }
 
     #[test]
@@ -4782,6 +4992,34 @@ except = ["Restore"]
             .unwrap_err()
             .contains("ocr is for"));
     }
+    #[test]
+    fn scroll_until_a_text_reads_the_screen() {
+        let s = parse(
+            "name = \"x\"\n[[step]]\ndo = \"scroll\"\ncontains = \"Skin\"\nnotches = 10\nuntil = \"From a file\"\nocr = true\n",
+        )
+        .unwrap();
+        match &s.steps[0].action {
+            Action::Scroll {
+                notches,
+                until: Some(u),
+                ..
+            } => {
+                assert_eq!(*notches, 10);
+                assert_eq!(u.contains, vec!["From a file".to_string()]);
+            }
+            a => panic!("{a:?}"),
+        }
+        let e = parse(
+            "name = \"x\"\n[[step]]\ndo = \"scroll\"\ncontains = \"Skin\"\nnotches = 10\nuntil = \"From a file\"\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("needs ocr"), "{e}");
+        let e = parse(
+            "name = \"x\"\n[[step]]\ndo = \"wait\"\ncontains = \"Skin\"\nuntil = \"From a file\"\nocr = true\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("only for scroll"), "{e}");
+    }
     const DESK: &str = "name = \"d\"\n[stand]\ndesktop = \"mate\"\nwallpaper = \"3999999001\"\n";
 
     fn desk(steps: &str) -> Result<Scenario, String> {
@@ -4803,6 +5041,18 @@ except = ["Restore"]
         // No Rexon window there: no section to open, no window to compare.
         let e = desk("[[step]]\ndo = \"open\"\nsection = \"Steam\"\n").unwrap_err();
         assert!(e.contains(&format!("no {} window", app().name())), "{e}");
+        // Live folders for the window: only with the window.
+        let e = parse(&format!(
+            "{DESK}share = [\"~/.steam\"]\n[[step]]\ndo = \"shot\"\n"
+        ))
+        .unwrap_err();
+        assert!(e.contains("window = true"), "{e}");
+        let with_window = "name = \"d\"\n[stand]\ndesktop = \"mate\"\nwindow = true\n\
+                           share = [\"~/.steam\"]\n[[step]]\ndo = \"shot\"\n";
+        assert_eq!(
+            parse(with_window).unwrap().stand.share,
+            vec!["~/.steam".to_string()]
+        );
     }
 
     #[test]
@@ -4838,6 +5088,30 @@ except = ["Restore"]
         ));
         // Clicks at the screen are the stand's only.
         assert!(s.steps.iter().all(|st| st.only == Only::Stand));
+        // Beside a text read on screen: an offset from its middle.
+        let t =
+            desk("[[step]]\ndo = \"click_at\"\ncontains = \"From a file\"\nocr = true\ndy = -38\n")
+                .unwrap();
+        assert!(matches!(
+            &t.steps[0].action,
+            Action::ClickAt { point: ClickPoint::Text { target, dx: 0, dy: -38 }, .. }
+                if target.contains == ["From a file"]
+        ));
+        for (step, word) in [
+            ("x = 1\ny = 2\ndy = 3", "dx/dy are for"),
+            ("name = \"Trash\"\ndx = 3", "dx/dy are for"),
+            (
+                "contains = \"a\"\nocr = true\ndouble = true",
+                "single left click",
+            ),
+            (
+                "contains = \"a\"\nocr = true\nbutton = \"right\"",
+                "single left click",
+            ),
+        ] {
+            let e = desk(&format!("[[step]]\ndo = \"click_at\"\n{step}\n")).unwrap_err();
+            assert!(e.contains(word), "{step}: {e}");
+        }
         assert!(s.steps[0].label.contains("right click at 10,20"));
         for (step, word) in [
             ("x = 1", "both x and y"),

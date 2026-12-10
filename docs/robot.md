@@ -86,6 +86,7 @@ shots = true                         # a screenshot after every step (default)
 [stand]                              # ignored in a live run
 env = { XDG_CURRENT_DESKTOP = "MATE" }   # the window's environment on the stand
 share = ["~/.local/share/Steam"]     # live paths shown READ-ONLY in the stand HOME
+                                     # ($XDG_CACHE_HOME/… etc.: in the stand's own XDG folder)
 offline = true                       # the window gets no network (bwrap --unshare-net)
 expect_blocked = true                # the window will call pkexec (a stub): go on, do not stop
 
@@ -137,10 +138,13 @@ except = ["Restore"]                 # row actions of a list line up at the row 
 Steps (`do`): `open` (`section`, `sub`), `press`, `choose` (an option: radio
 button, list item, check box; the robot reports whether it shows as selected),
 `type` (`text`, then Enter), `key` (`Escape`, `Return`, `Tab`, `space`, arrows),
-`wait` (until the element appears; `gone = true` — until it disappears), `assert`
+`wait` (until the element appears; `gone = true` — until it disappears; `seconds` with it —
+and stays away that long: a grid rebuilt on every update is empty for a moment), `assert`
 (on screen now, `state = ["checked", "!selected", …]`; `min_width`/`max_width`/
 `min_height`/`max_height` — limits of its rectangle in pixels, measured over
-AT-SPI: a combo box that must not run across a wide window), `order` (`first`, optional
+AT-SPI: a combo box that must not run across a wide window; `min_count` — at
+least that many matching elements on screen: every card of a grid, not only the
+first), `order` (`first`, optional
 `names`), `align` (every element of the main window that matches — usually
 `role = "push button"` — stands at the start of its line: flush with the text
 above it or right after the control before it; the empty gap may not exceed
@@ -190,6 +194,10 @@ An area WITHOUT a scroll bar (a list or a flickable: the Appearance side panel) 
 scrolled with the mouse wheel in the target's own column, over the nearest ancestor
 that clips the target (or the window when the tree names none); the first notches
 measure how far the target moves per notch, the next ones bring it to the middle.
+A flat tree is one such case: Qt 6.8 puts the items of a QML list straight under
+the window, without the list itself, so an item below the fold has neither a bar
+nor a clipping ancestor; the window is then the clipped area, and the wheel turns
+in the item's own column.
 The same wheel takes over when a bar does not move the target in two steps: Qt
 Quick flattens the tree, and the bar of the page content passes for the bar of the
 side panel next to it.
@@ -292,7 +300,14 @@ Russian label cannot be found by name.
 
 `do = "scroll"` turns the mouse wheel over the target, `notches` down
 (negative: up) — for a list without a published scroll bar (the waywallen
-details panel: `name = "Отражение"`, `ocr = true`, `notches = 15`).
+details panel: `name = "Отражение"`, `ocr = true`, `notches = 15`). The notches
+go 15 ms apart: sent back to back they reach Qt as one burst and most are lost
+(40 of them scrolled a settings page by about 200 px instead of about 2400).
+With `until = "text"` (`ocr = true` only) the wheel turns `notches` at a time,
+at the point where the target was read, until a line containing that text is
+on screen (or the step's timeout runs out): for a long page whose length
+differs from run to run, where a fixed number of notches lands in a different
+place each time (Rexon's Settings tab after a wallpaper is applied).
 
 The first such scenario: `we-tab-translations` (needs the person's Steam
 library: `share = ["~/.local/share/Steam"]`; the cards it opens are this
@@ -515,7 +530,12 @@ gone = true                          # … has NO such line
 ```
 
 `click_at` with `name`/`role`/`contains` clicks the middle of an element found over
-AT-SPI (a desktop icon: Caja is the application the steps look into). `assert …
+AT-SPI (a desktop icon: Caja is the application the steps look into); with
+`ocr = true` it clicks `dx`/`dy` pixels from the middle of a text read on screen — a
+control of the application window that reads neither way, next to a line that does
+(Rexon's `desktop-steam-animated-apply`: «Stop Live Wallpaper» just above «From a
+file», `dy = -38`). A fixed point does not do: the scroll position differs from run
+to run. `assert …
 state = "selected"` also asks the element's container (`Selection.IsChildSelected`):
 a GTK icon view — Caja's desktop — keeps the selection there and never marks the
 icon itself SELECTED. The point
@@ -559,7 +579,10 @@ desktop, as a person opens it: Rexon starts the daemon itself (its output file
 is linked as `daemon.log`, a copy stays after the run), and the wallpaper is picked
 in the Wallpaper Engine tab — the stand applies nothing, so no `wallpaper`. The
 steps still look into Caja over AT-SPI; the Rexon window is driven with
-`ocr = true` (the waywallen pages publish nothing to AT-SPI). Two more steps:
+`ocr = true` (the waywallen pages publish nothing to AT-SPI). `[stand] share`
+works here too, only with `window = true`: the live folders are bound read-only
+into the window's HOME (the Steam tab over a real desktop needs `~/.steam`); a
+desktop stand without the window refuses it. Two more steps:
 
 ```toml
 [[step]]

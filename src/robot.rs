@@ -86,6 +86,32 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 /// An AT-SPI object reference: (bus name, object path) — D-Bus `(so)`.
 type ObjRef = (String, OwnedObjectPath);
 
+/// An element with no scroll bar and no clipping ancestor, yet outside the
+/// window: in a flat tree (Qt 6.8 puts the items of a QML list straight
+/// under the window, without the list) the window is the clipped area. Only
+/// an element in the window's own column with a real place: one beside the
+/// window or with an empty rectangle is not below the fold of the window.
+fn window_clips_flat_item(rect: (i32, i32, i32, i32), window: (i32, i32, i32, i32)) -> bool {
+    let (x, y, w, h) = rect;
+    let (wx, wy, ww, wh) = window;
+    let (cx, cy) = (x + w / 2, y + h / 2);
+    let in_window = cx >= wx && cy >= wy && cx < wx + ww && cy < wy + wh;
+    !in_window && cx >= wx && cx < wx + ww && w > 0 && h > 0
+}
+
+/// The pause between two wheel notches of a `scroll` step (see `wheel_at`).
+const WHEEL_NOTCH_PAUSE: Duration = Duration::from_millis(15);
+
+/// The pause before wheel notch `i` of a step: none before the first, so a
+/// one-notch step costs nothing; [`WHEEL_NOTCH_PAUSE`] between two notches.
+fn notch_pause(i: u32) -> Duration {
+    if i == 0 {
+        Duration::ZERO
+    } else {
+        WHEEL_NOTCH_PAUSE
+    }
+}
+
 const IFACE_ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const IFACE_ACTION: &str = "org.a11y.atspi.Action";
 const IFACE_COMPONENT: &str = "org.a11y.atspi.Component";
@@ -2178,8 +2204,10 @@ fn bwrap_args(
         a.extend(["--bind".into(), s(dir), s(dir)]);
     }
     for sh in share {
-        let rel = sh.trim_start_matches("~/");
-        let src = home.join(rel);
+        let Some((dir, rel)) = sc::share_parts(sh) else {
+            continue;
+        };
+        let src = sc::live_share_base(dir, &home).join(rel);
         if !src.exists() {
             notes.push(format!(
                 "share {sh}: {} does not exist, skipped",
@@ -2187,12 +2215,8 @@ fn bwrap_args(
             ));
             continue;
         }
-        a.extend([
-            "--ro-bind".into(),
-            s(&src),
-            s(&profile.join("home").join(rel)),
-        ]);
-        notes.push(format!("share {sh}: read-only in the stand HOME"));
+        a.extend(["--ro-bind".into(), s(&src), s(&profile.join(dir).join(rel))]);
+        notes.push(format!("share {sh}: read-only in the stand profile"));
     }
     for c in BLOCKED_COMMANDS {
         for dir in ["/usr/bin", "/usr/local/bin"] {
@@ -2836,6 +2860,21 @@ impl Session {
                     break;
                 }
             }
+        }
+        // No bar and no clipping ancestor, yet outside the window: a flat tree
+        // (Qt 6.8 puts the items of a list straight under the window, without
+        // the list itself). The window clips it, and the wheel goes in the
+        // element's own column.
+        if area.is_none() && !had_bar && window_clips_flat_item((x, y, w, h), (wx, wy, ww, wh)) {
+            port = Some((wy, wy + wh));
+            area = Some((
+                Node {
+                    obj: Some(win.obj.clone()),
+                    role: "frame".into(),
+                    ..Default::default()
+                },
+                (wx, wy, ww, wh),
+            ));
         }
         // Wholly inside the visible span when it fits there, else its middle.
         let in_port = port.is_none_or(|(top, bottom)| {
@@ -3998,7 +4037,14 @@ impl Run<'_> {
             self.s.ensure_active()?;
         }
         let button = if up { "b4c" } else { "b5c" };
-        for _ in 0..notches {
+        for i in 0..notches {
+            // Back-to-back clicks reach the toolkit as one burst and most are
+            // lost (40 notches scrolled the Settings page by ~200 px, not
+            // ~2400): a short pause lets each one be a wheel step of its own.
+            let pause = notch_pause(i);
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
+            }
             self.s
                 .at
                 .call::<_, ()>(
@@ -4777,6 +4823,10 @@ impl Run<'_> {
                     format!(" (the middle of {})", node.short()),
                 ))
             }
+            // Read on screen: the step goes through `ocr_step`.
+            ClickPoint::Text { .. } => Err(Outcome::Fail(
+                "internal: a click by a read text needs ocr = true".into(),
+            )),
         }
     }
 
@@ -5163,7 +5213,46 @@ impl Run<'_> {
                     Err(e) => Outcome::Fail(e),
                 }
             }
-            Action::Wait { target, gone } => match self.wait_for(target, *gone, s.timeout) {
+            Action::Wait {
+                target,
+                gone: true,
+                hold,
+            } if !hold.is_zero() => {
+                // Gone, and staying gone for `hold`; a comeback starts the
+                // watch again, all within the step's timeout.
+                let t0 = Instant::now();
+                let mut comebacks = 0;
+                loop {
+                    let left = s.timeout.saturating_sub(t0.elapsed());
+                    if let Err(o) = self.wait_for(target, true, left) {
+                        return o;
+                    }
+                    let away = Instant::now();
+                    let mut back = false;
+                    while away.elapsed() < *hold {
+                        std::thread::sleep(Duration::from_millis(250));
+                        if !self.s.find(target).is_empty() {
+                            back = true;
+                            break;
+                        }
+                    }
+                    if !back {
+                        break Outcome::Pass(format!(
+                            "gone and stayed away {:.1} s ({comebacks} comeback(s))",
+                            hold.as_secs_f64()
+                        ));
+                    }
+                    comebacks += 1;
+                    if t0.elapsed() >= s.timeout {
+                        break Outcome::Fail(format!(
+                            "kept coming back for {:.0} s ({comebacks} time(s)): {}",
+                            s.timeout.as_secs_f64(),
+                            target.describe()
+                        ));
+                    }
+                }
+            }
+            Action::Wait { target, gone, .. } => match self.wait_for(target, *gone, s.timeout) {
                 Ok(Some((n, c))) => Outcome::Pass(format!("{} {}", n.short(), ctx(&c))),
                 Ok(None) => Outcome::Pass("gone".into()),
                 Err(o) => o,
@@ -5173,9 +5262,30 @@ impl Run<'_> {
                 gone,
                 states,
                 size,
+                min_count,
             } => {
                 // A short grace: the window may still be redrawing after the last action.
                 let grace = s.timeout.min(Duration::from_secs(5));
+                if let Some(want) = *min_count {
+                    // Counted on screen, every window the target allows; the
+                    // first match is then judged by the states and size below.
+                    let t0 = Instant::now();
+                    let mut have = self.s.find(target).len();
+                    while have < want && t0.elapsed() < grace {
+                        std::thread::sleep(Duration::from_millis(250));
+                        have = self.s.find(target).len();
+                    }
+                    if have < want {
+                        return Outcome::Fail(format!(
+                            "{have} on screen, at least {want} wanted: {}",
+                            target.describe()
+                        ));
+                    }
+                    self.drv.log(format!(
+                        "{have} on screen (at least {want}): {}",
+                        target.describe()
+                    ));
+                }
                 match self.wait_for(target, *gone, grace) {
                     Ok(None) => Outcome::Pass("not on screen, as expected".into()),
                     Ok(Some((n, c))) => {
@@ -5277,7 +5387,9 @@ impl Run<'_> {
             Action::Note(m) => Outcome::Pass(format!("NOTE: {m}")),
             Action::Journal { window } => self.journal(s, *window),
             Action::Untranslated { window, allow } => self.untranslated(s, *window, allow),
-            Action::Scroll { target, notches } => {
+            Action::Scroll {
+                target, notches, ..
+            } => {
                 let (node, _) = found!(self.wait_for(target, false, s.timeout));
                 let Some((x, y, w, h)) = self.s.at.extents(&node) else {
                     return Outcome::Fail(format!("{} has no place on screen", node.short()));
@@ -5406,7 +5518,11 @@ impl Run<'_> {
         // poll faster.
         let pause = Duration::from_millis(700);
         match &s.action {
-            Action::Scroll { target, notches } => {
+            Action::Scroll {
+                target,
+                notches,
+                until,
+            } => {
                 let mut attempt = 0;
                 let found = loop {
                     let lines = match self.ocr_read(attempt) {
@@ -5431,7 +5547,91 @@ impl Run<'_> {
                     std::thread::sleep(pause);
                 };
                 let what = format!("\"{}\" (OCR)", found.text);
-                self.scroll_at(what, found.center(), *notches, settle)
+                let Some(until) = until else {
+                    return self.scroll_at(what, found.center(), *notches, settle);
+                };
+                // The anchor may scroll away: the wheel keeps turning at the
+                // point where it was read, which stays inside the same area.
+                let at = found.center();
+                let mut rounds = 0u32;
+                loop {
+                    let lines = match self.ocr_read(attempt) {
+                        Ok(l) => l,
+                        Err(e) => return Outcome::Fail(e),
+                    };
+                    attempt += 1;
+                    if let Some(l) = lines
+                        .into_iter()
+                        .filter(|l| l.conf >= sc::OCR_MIN_CONF)
+                        .find(|l| sc::ocr_line_matches(l, until))
+                    {
+                        return Outcome::Pass(format!(
+                            "{what}: {} round(s) of {} notch(es) {}, then \"{}\" at {},{} (OCR)",
+                            rounds,
+                            notches.unsigned_abs(),
+                            if *notches > 0 { "down" } else { "up" },
+                            l.text,
+                            l.x,
+                            l.y
+                        ));
+                    }
+                    if t0.elapsed() >= s.timeout {
+                        return Outcome::Fail(format!(
+                            "{what}: {} round(s) of {} notch(es), and still not on screen in {:.0} s: {} (OCR)",
+                            rounds,
+                            notches.unsigned_abs(),
+                            s.timeout.as_secs_f64(),
+                            until.describe()
+                        ));
+                    }
+                    if let Outcome::Fail(e) = self.scroll_at(what.clone(), at, *notches, settle) {
+                        return Outcome::Fail(e);
+                    }
+                    rounds += 1;
+                }
+            }
+            Action::ClickAt {
+                point: ClickPoint::Text { target, dx, dy },
+                ..
+            } => {
+                let mut attempt = 0;
+                let found = loop {
+                    let lines = match self.ocr_read(attempt) {
+                        Ok(l) => l,
+                        Err(e) => return Outcome::Fail(e),
+                    };
+                    if let Some(l) = lines
+                        .into_iter()
+                        .filter(|l| l.conf >= sc::OCR_MIN_CONF)
+                        .find(|l| sc::ocr_line_matches(l, target))
+                    {
+                        break l;
+                    }
+                    if t0.elapsed() >= s.timeout {
+                        return Outcome::Fail(format!(
+                            "not on screen in {:.0} s: {} (OCR)",
+                            s.timeout.as_secs_f64(),
+                            target.describe()
+                        ));
+                    }
+                    attempt += 1;
+                    std::thread::sleep(pause);
+                };
+                let (cx, cy) = found.center();
+                let (x, y) = (cx + dx, cy + dy);
+                let at = format!(
+                    "{x},{y}: {dx:+},{dy:+} from \"{}\" at {},{} (OCR, {:.0} %)",
+                    found.text, found.x, found.y, found.conf
+                );
+                let res = self.s.at.click(x, y);
+                self.drv.log(format!("click {at}: {res:?}"));
+                match res {
+                    Ok(()) => {
+                        std::thread::sleep(settle);
+                        Outcome::Pass(format!("clicked {at}"))
+                    }
+                    Err(e) => Outcome::Fail(e),
+                }
             }
             Action::Press(t)
             | Action::Wait { target: t, .. }
@@ -6433,6 +6633,32 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_clips_the_items_of_a_flat_list() {
+        let win = (0, 0, 800, 600);
+        // Below the fold in the window's column: the window clips it.
+        assert!(window_clips_flat_item((100, 900, 200, 40), win));
+        // Above it too (a list scrolled down).
+        assert!(window_clips_flat_item((100, -300, 200, 40), win));
+        // On screen: nothing to scroll.
+        assert!(!window_clips_flat_item((100, 100, 200, 40), win));
+        // Beside the window: not its column.
+        assert!(!window_clips_flat_item((900, 900, 200, 40), win));
+        // No place at all (an item hidden with visible: false).
+        assert!(!window_clips_flat_item((100, 900, 0, 0), win));
+    }
+
+    #[test]
+    fn wheel_notches_are_spaced_but_the_first_is_not_delayed() {
+        assert_eq!(notch_pause(0), Duration::ZERO);
+        assert_eq!(notch_pause(1), WHEEL_NOTCH_PAUSE);
+        assert_eq!(notch_pause(39), WHEEL_NOTCH_PAUSE);
+        // Long enough to be separate wheel events, short enough that a
+        // 50-notch step stays well under a second.
+        assert!(WHEEL_NOTCH_PAUSE >= Duration::from_millis(10));
+        assert!(WHEEL_NOTCH_PAUSE * 49 < Duration::from_secs(1));
+    }
 
     #[test]
     fn role_numbers_have_the_role_names() {
