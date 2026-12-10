@@ -917,7 +917,7 @@ tolerance = 0.05                     # pixel_threshold, mask: as in compare
 
 [[step]]
 do = "log"                           # a log of the stand has a line with `contains`
-log = "daemon"                       # daemon (with the display client's lines) | desktop | wm |
+log = "daemon"                       # daemon (with the display client's lines) | client | desktop | wm |
 contains = "pointer button"          # host | window | xvfb | dbus
 mark = "a"                           # only what was written after that remember
 gone = true                          # … has NO such line
@@ -1006,6 +1006,46 @@ It catches a window of ours painted black over the desktop's background (a
 DESKTOP-type window of a wallpaper or widget host) without knowing what the
 wallpaper looks like.
 
+### When the session with the daemon ends: `display_spawn`, `stand_process`, `x_window`
+
+A display client the daemon starts dies with the daemon (the daemon gives it
+`PR_SET_PDEATHSIG`), so what such a client does when its session ends never
+shows on a stand the daemon runs. `[stand] display_spawn = "stand"` makes the
+stand start the client itself, as a session or a person would (the manifest
+says `spawn = "external"`, the client gets `--socket` of the daemon in the
+stand's runtime folder, its output is the `client` log): it outlives the
+daemon. `[stand] background = "#208080"` gives the desktop a background of its
+own (a root pixmap in `_XROOTPMAP_ID`, as a desktop sets it; the compositing
+Marco paints the root black without one), so "the window went away" is a
+colour on screen.
+
+```toml
+[stand]
+desktop = "mate"
+wallpaper = "3999999002"
+display_spawn = "stand"              # the client outlives the daemon (log "client")
+background = "#208080"               # the desktop's own background
+
+[[step]]
+do = "stand_process"                 # a process of the stand: daemon | client
+process = "daemon"
+stop = "TERM"                        # TERM | KILL to the process itself, not its group;
+                                     # or start = true: the same command line, the log goes on
+
+[[step]]
+do = "x_window"                      # every X window of this WM_CLASS (instance or class)
+x_class = "waywallen-x11"
+state = "withdrawn"                  # normal | iconic | withdrawn (by WM_STATE; withdrawn
+                                     # is also not viewable), polled until the timeout
+```
+
+A stopped daemon's group members still there 2 s after it exited are
+stopped and named in the step's line (the renderers it started should go
+with it by themselves). After `start = true` the daemon shows the wallpaper
+it showed before (its own restore); a step waits for the client's
+`first frame` line. Example: `desktop-x11-session-end` (kept with the
+waywallen-display check, not in a project tree).
+
 `[[stand.file]] from = "tools/robot-scenarios/media/robot-green.mp4"` copies a file of
 the tree (a path from the tree root, as `golden`) instead of `text`.
 
@@ -1024,6 +1064,192 @@ restore → the picture card (`Robot Magenta`, the waywallen image source,
 `desktop-wallpaper-clicks-packaged`: the web wallpaper of `desktop-wallpaper-clicks`
 applied from Rexon with packages only, the web page's colour checked on the desktop
 before the clicks (a)–(c). Time: about a minute each.
+
+## A virtual machine: `[stand] vm`, `[stand.deliver]`
+
+A scenario may run inside a virtual machine instead of this machine's stand: a
+live session of another distribution, the application as a person there gets it.
+
+```toml
+[stand]
+vm = "lmde"                     # <vms>/lmde/brighella-vm.toml; <vms> = $BRIGHELLA_VM_DIR or ~/VMs
+distro = "lmde"                 # used when the same file runs on this machine's stand (--no-vm)
+
+[stand.deliver]
+appimage = "~/build/rexon-appimage/out/Rexon-*-x86_64.AppImage"   # a * takes the newest match
+# package = "~/build/out/rexon_*_amd64.deb"   # installed with the machine's install_package
+# run = "/usr/lib/rexon/rexon-main-window"    # the window binary the package installs
+collect = ["~/.cache/rexon", "/tmp/rexon-*.log"]   # guest files brought back (collected/)
+```
+
+`--window PATH` delivers that file instead of `[stand.deliver]`. The machine
+describes itself in its own folder, `brighella-vm.toml`:
+
+```toml
+name = "LMDE 7 Cinnamon, live session"
+iso = "lmde-7-cinnamon-64bit.iso"          # files of the machine's folder only
+iso_sha256 = "520b9de3…"                    # checked once, remembered by size and time
+# disk = "disk.qcow2"                       # attached with -snapshot: never written
+# kernel = "boot/vmlinuz"  initrd = "boot/initrd.img"  append = "…"   # direct boot
+memory = 6144                               # MiB (default 4096)
+cpus = 4                                    # (default 2)
+resolution = [1280, 800]                    # the guest screen (default)
+boot_seconds = 360                          # the boot to a still desktop may take (default 300)
+settle_seconds = 45                         # the screen is not looked at before (default 40)
+terminal = ["ctrl+alt+t"]                   # keys that open a terminal in the session
+setup = ["sudo apt-get update -qq", "sudo apt-get install -y -qq xdotool imagemagick tesseract-ocr tesseract-ocr-rus"]
+install_package = "sudo apt-get install -y {file}"
+# guest_robot = "bin/robot-old-glibc"       # a robot built for an older C library
+# debs = "debs"                             # packages delivered BEFORE setup (offline install)
+# gpu = "venus"                             # virtio-vga-gl through the host's GPU
+                                            # ("virgl": OpenGL; "venus": + Vulkan), -display egl-headless
+```
+
+`debs` names a folder of the machine's folder whose `*.deb`/`*.rpm` come into
+`~/brighella/debs/` before `setup` (sha256 checked): the robot's programs
+installed without the network — a live session has no package lists, and on
+a slow or shared line `apt-get update` alone took over 20 minutes (10.12.2026,
+three machines at once). `~/VMs/lmde-venus` installs the missing ones of 52
+Debian 13 packages (xdotool, ImageMagick and their libraries) with `dpkg -i`;
+its first `setup` line also turns the screensaver and the lock off (a long
+setup otherwise leaves the session at the lock screen, and every colour step
+sees the clock).
+
+`gpu` gives the guest a render node (what the waywallen renderers need: on a
+plain `virtio-vga` they get none). It is a machine of its own folder — the
+same ISO linked there (`~/VMs/lmde-venus`) — so the plain one stays as it is.
+QMP `screendump` has no surface for such a device (qemu 11.1, egl-headless):
+the robot then reads the frame over the machine's own VNC socket (raw RFB,
+`vnc_grab`), so the boot is still watched and `vm-final.png` still taken; with
+neither, the boot goes on blind and the agent's line decides.
+
+What happens (`src/vm_stand.rs`):
+
+1. The machine is taken: an exclusive `flock` on `<vm>/brighella.lock`, and no
+   other qemu may use the machine — its folder (also as the working folder of a
+   qemu started with relative paths, like a hand-made `start-vm.sh`), its ISO or
+   disk. A busy machine is waited for with `--vm-wait SECONDS` (looked at once a
+   minute) or the scenario is SKIPPED (exit code 5) and the report names the
+   PIDs of the qemu that holds it. ⛔ Somebody else's qemu is never stopped.
+2. The robot starts its own qemu: KVM, user networking only (`-netdev user`,
+   no `hostfwd`/`guestfwd`), the disk with `-snapshot`, no window; QMP, VNC
+   (`vnc.sock`, to watch it), the serial log and the pidfile in
+   `<vm>/brighella/`. The qemu dies with the robot (`PR_SET_PDEATHSIG`) and is
+   quit over QMP at the end.
+3. The boot: QMP `screendump`s until the screen is graphical and still
+   (`boot.png`); then the `terminal` keys and ONE typed line start the guest
+   agent from the robot's channel — a small HTTP server on `127.0.0.1` at a
+   free port, `10.0.2.2` for the guest. The agent asks for commands and posts
+   their output back; nothing in the guest listens. No agent → up to five tries
+   (`bootstrap-failed.png`).
+4. `setup` (each command must succeed), then the delivery: the robot binary
+   itself (`guest_robot` if given), the scenario and the application, each
+   checked with sha256; a package is installed.
+5. The robot runs INSIDE the guest: `--vm-guest` attaches to the guest
+   session's accessibility bus like a live run, starts `--window` there
+   (`QT_FORCE_STDERR_LOGGING=1`, the output in `window.log`), and treats the
+   guest's whole screen as the stand's: every step works — `open`, `press`,
+   `assert`, `full_text`, `not_blank`, `color`/`not_black`, `compare`, `log`,
+   screenshots of the whole guest screen; `only = "stand"` steps run, `only =
+   "live"` ones are skipped. `[[stand.file]]`, `distro` and the other stand
+   preparations are for this machine's stand: the guest is the real system.
+6. Before the machine goes down (a live session forgets everything): the
+   guest's output folder, `collect` and the journals (`collected/journal-user.txt`,
+   `journal-warnings.txt`) come back over the channel into `--out`; the last
+   screen is `vm-final.png`; `vm.txt` is the host's journal of the machine
+   (boot, agent, setup, delivery). `report.txt` starts with these lines, then
+   the guest robot's report. The exit code is the guest robot's.
+
+`--no-vm` runs a `[stand] vm` scenario on this machine's stand (the AppImage
+or `--window` as usual); `--all` does that for every such scenario unless
+`--with-vm` is given — a whole run does not boot machines by itself.
+Needs: `/dev/kvm`, `qemu-system-x86_64` (else SKIPPED), `sha256sum`, `tar`.
+In the guest: `bash`, `curl`, a terminal on a key, and what `setup` installs.
+The guest robot is this binary: its C library must be as old as the guest's or
+older (a build on glibc 2.39 runs on Debian 13; for Debian 12 give `guest_robot`).
+The window is found as everywhere: by its binary's name (the application's
+facts; with `brighella --window PATH` — the delivered file's name) under the
+process the guest robot started. A window that never reaches the guest's bus
+is reported with the reason when its Qt has no AT-SPI bridge (an AppImage
+whose bundled Qt was built without it: no screen reader sees it either).
+Time on LMDE 7 live: about 1.5 min to a desktop, then `setup` (`apt-get
+update` and the robot's programs: minutes on a slow line), then the scenario.
+Rexon: `tools/robot-scenarios/brighella/vm-lmde-appimage-smoke.toml`.
+
+### The session's own desktop: `desktop = "cinnamon"` with `vm`
+
+A desktop scenario inside a machine checks the wallpaper on the real
+desktop of its session (Cinnamon: Muffin composites, Nemo draws the icons),
+not on a desktop the robot raises:
+
+```toml
+[stand]
+vm = "lmde-venus"
+desktop = "cinnamon"            # the guest session's (only with vm)
+wallpaper = "3999999002"
+display_client = "waywallen-x11-new"     # next to the scenario, delivered with it
+display_spawn = "stand"         # or the daemon starts it (default)
+background = "#208080"          # the session's own plain background (gsettings)
+
+[stand.deliver]
+appimage = "~/build/rexon-host/waywallen-0.6.3-x86_64.AppImage"   # the daemon
+files = ["waywallen-x11-new", "clip.mp4"]   # plain names next to the scenario
+```
+
+Inside the guest the robot writes `[[stand.file]]` into the guest's home (the
+live session is thrown away with the machine), sets `background` with the
+desktop's own settings (`org.cinnamon.desktop.background`: no picture, a
+solid colour — what Muffin paints where no wallpaper window covers it),
+unpacks the delivered AppImage beside it (the daemon is then the process a
+`stand_process` step signals, no FUSE runtime in between), writes the display
+manifest of `display_client`, starts the daemon (`daemon.log`) and, with
+`display_spawn = "stand"`, the client (`client.log`), shows `wallpaper` and
+attaches to the desktop's icon window (`nemo-desktop`). `show_wallpaper`
+looks for the libraries again while the wallpaper is not found (the daemon
+skips a library found before its plugin is registered), and `wallpaper` may
+be an absolute file of a library (the video plugin's `~/Videos/Wallpapers`)
+where the application's protocol supports it. `click_at` with `point =
+"empty"` finds Nemo's icon window by its class (Nemo names none on the root),
+but Nemo's desktop icons are not on the accessibility bus by name: click
+them by `x`/`y`. Every desktop step
+works there: `click_at`, `color`/`not_black`, `log`, `stand_process`,
+`x_window`. The daemon and the client are stopped when the run ends.
+`--no-vm` skips such a scenario: this machine's stand has no Cinnamon.
+
+### The host's package cache: `<vms>/pkg-cache.toml`
+
+A live session downloads the robot's programs and the package's dependencies
+again on every run. One cache on the host serves every machine whose guest
+has `apt-get`:
+
+```toml
+# ~/VMs/pkg-cache.toml
+[[cache]]
+kind = "apt"                    # apt-cacher-ng; dnf/zypper are refused for now
+port = 3142                     # 127.0.0.1 on the host, 10.0.2.2 in the guest
+seed = ["~/build/pkg-ci/dl/pkgcache/debian-trixie"]   # .deb files the host already has
+```
+
+* Before the machine boots, the robot brings the cache up: the image
+  `localhost/brighella-pkg-cache:apt` (Debian with apt-cacher-ng, built once
+  with podman; nothing is installed on the host), the container
+  `brighella-pkg-cache-apt` with its data in `<vms>/.pkg-cache/apt` and the
+  seed folders read-only. The container stays up for the next run
+  (`podman stop brighella-pkg-cache-apt`); a container made with other
+  arguments (another seed, port) is made again.
+* In the guest, before `setup`: apt goes through the proxy
+  (`/etc/apt/apt.conf.d/00brighella-cache`), `https://` sources are rewritten
+  to apt-cacher-ng's `http://HTTPS///host/…` so they are cached too (the
+  release files stay signed). A guest that cannot reach the cache runs without
+  it, and `vm.txt` says so.
+* The seed: `/usr/local/sbin/apt-get` (first in sudo's path) asks apt which
+  files an `install`/`upgrade` would download and puts those the seed has into
+  `/var/cache/apt/archives/` from the cache's `/brighella-seed/<n>/`; apt checks
+  their sums and downloads only the rest. `vm.txt` counts them
+  (`taken from the seed`). The seed is used by `apt-get`, not by `apt`.
+* With a cache, one `setup` command or the installation may take up to 3 h:
+  the first run fills the cache on a slow line, the next ones take it from
+  the host. `vm-setup.log` and `vm-install.log` keep the commands' output.
 
 ## All scenarios: `--all`
 

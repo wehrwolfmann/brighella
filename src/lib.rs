@@ -24,11 +24,13 @@
 pub mod app;
 pub mod desktop_entry;
 pub mod desktop_stand;
+pub mod pkg_cache;
 mod robot;
 pub mod scenario;
 pub mod stand_system;
 pub mod tray;
 pub mod visual_compare;
+pub mod vm_stand;
 pub mod window_log;
 
 pub use app::{App, DaemonRequest, Generic, WallpaperEngine, WebPageHost};

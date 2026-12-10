@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+- `[stand] vm = "lmde"`: the scenario runs inside a virtual machine of its
+  own (`<vms>/<name>/brighella-vm.toml`: ISO with its sha256, disk with
+  `-snapshot`, memory, screen, the terminal keys, `setup`). The robot boots
+  it with user networking only, takes it with a `flock` and never touches a
+  qemu of somebody else (`--vm-wait` waits, otherwise SKIPPED), starts a
+  guest agent through one typed line, delivers itself, the scenario and
+  `[stand.deliver]` (`appimage`/`package`, the newest of a `*`, sha256
+  checked) and runs the scenario inside (`--vm-guest`: the guest session's
+  accessibility bus, its whole screen as the stand's). The guest's output,
+  `collect` files and journals come back before the machine goes down.
+  `--no-vm` runs such a scenario on this machine's stand; `--all` does so
+  unless `--with-vm`.
+- A VM machine may have `debs = "folder"`: packages delivered before
+  `setup`, for an offline install of the robot's programs. QMP without a
+  picture (egl-headless) falls back to the machine's VNC socket.
+- A VM machine may have `gpu = "virgl"|"venus"` (virtio-vga-gl through the
+  host's GPU, `-display egl-headless`). `[stand.deliver] files`: more files
+  next to the scenario delivered beside it. `desktop = "cinnamon"` with
+  `[stand] vm`: the guest session's own desktop is the stand — the robot
+  inside writes `[[stand.file]]` into the guest's home, sets the session's
+  plain `background`, starts the delivered waywallen (an AppImage unpacked)
+  and the display client, and runs the desktop steps there.
+- The VM stand's package cache, `<vms>/pkg-cache.toml`: apt-cacher-ng in a
+  podman container of its own (nothing installed on the host), data in
+  `<vms>/.pkg-cache/apt`; the guest's apt goes through it, https sources
+  included. `seed` folders of packages the host already has are handed to
+  the guest's apt before it downloads.
+- A window that never reaches the accessibility bus is reported with the
+  reason when its Qt GUI library has no AT-SPI bridge (an AppImage's
+  bundled Qt built without it).
+- Desktop stand: `[stand] display_spawn = "stand"` — the robot starts the
+  display client itself (the manifest says `spawn = "external"`), so it
+  outlives the daemon; its output is the new `client` log. `[stand]
+  background = "#rrggbb"` sets the desktop's own background as a root pixmap
+  (`_XROOTPMAP_ID`; a compositing window manager paints the root black
+  without one). New steps `stand_process` (`process = "daemon"|"client"`,
+  `stop = "TERM"|"KILL"` to that process only, or `start = true` with the
+  same command line and log) and `x_window` (every X window of `x_class` is
+  `normal`/`iconic`/`withdrawn` by its `WM_STATE`; a withdrawn one is not
+  viewable).
 - `color` takes `absent = true`: the colour must stay below `share` of the
   area at every look until the timeout; `not_black` is that for black (a
   black window over the desktop's wallpaper).

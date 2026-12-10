@@ -633,6 +633,32 @@ pub struct StandConfig {
     /// (`do = "tray"`). See [`crate::tray`].
     #[serde(default)]
     pub tray: bool,
+    /// The stand is a virtual machine (`vm = "lmde"`): the machine described
+    /// in `<vms>/lmde/brighella-vm.toml` boots its live session and the
+    /// robot runs the scenario inside it ([`crate::vm_stand`]). `--no-vm`
+    /// (and `--all` without `--with-vm`) runs the same scenario on this
+    /// machine's stand instead; `distro` then shows the window the guest's
+    /// `os-release`.
+    #[serde(default)]
+    pub vm: Option<String>,
+    /// What goes into the machine (`[stand.deliver]`): the application as an
+    /// AppImage or a package, and the guest files brought back.
+    #[serde(default)]
+    pub deliver: Option<crate::vm_stand::Deliver>,
+    /// Desktop stand: who starts the display client. `"daemon"` (default):
+    /// the daemon, as its child — it dies with the daemon. `"stand"`: the
+    /// robot starts it as a process of its own (the manifest says `spawn =
+    /// "external"`), so it outlives a daemon stopped by `stand_process` — a
+    /// client started by the session or by hand, or one whose daemon went
+    /// away. Its output is the `client` log.
+    #[serde(default)]
+    pub display_spawn: Option<String>,
+    /// Desktop stand: the desktop's own background, `"#rrggbb"` — a root
+    /// pixmap named in `_XROOTPMAP_ID`, as a desktop sets it (a compositing
+    /// window manager paints the root black without one). What shows where
+    /// no wallpaper window covers the screen.
+    #[serde(default)]
+    pub background: Option<String>,
 }
 
 impl StandConfig {
@@ -986,6 +1012,12 @@ fn check_stand_system(stand: &StandConfig) -> Result<(), String> {
                 .to_string(),
         );
     }
+    crate::vm_stand::check_stand(
+        stand.vm.as_deref(),
+        stand.deliver.as_ref(),
+        stand.desktop.as_deref(),
+    )
+    .map_err(|e| format!("scenario: {e}"))?;
     if stand.desktop.is_some() && stand.changes_system() {
         return Err(
             "scenario: [stand] distro, os_release, system_file and hold_lock are for the application window, not a desktop stand"
@@ -1247,6 +1279,19 @@ struct RawStep {
     /// `log`: which log of the stand ([`STAND_LOGS`]).
     #[serde(default)]
     log: Option<String>,
+    /// `stand_process`: which process of a desktop stand
+    /// ([`STAND_PROCESSES`]).
+    #[serde(default)]
+    process: Option<String>,
+    /// `stand_process`: stop it with this signal, `"TERM"` or `"KILL"`.
+    #[serde(default)]
+    stop: Option<String>,
+    /// `stand_process`: start it again (the same command line).
+    #[serde(default)]
+    start: bool,
+    /// `x_window`: the X windows whose `WM_CLASS` (instance or class) is this.
+    #[serde(default)]
+    x_class: Option<String>,
     /// `color`: the wanted colour, `"#rrggbb"`.
     #[serde(default)]
     color: Option<String>,
@@ -1790,6 +1835,21 @@ pub enum Action {
         /// look until the timeout (a black window over the wallpaper).
         absent: bool,
     },
+    /// Stops (`stop`: `"TERM"`/`"KILL"` to that process only, not its
+    /// group — the daemon's children go as they would on a person's
+    /// machine) or starts again (`stop: None`) a process of the desktop
+    /// stand, [`STAND_PROCESSES`].
+    StandProcess {
+        process: String,
+        stop: Option<String>,
+    },
+    /// Every X window of `WM_CLASS` `class` on the stand is in `state`
+    /// ([`X_WINDOW_STATES`], from `WM_STATE`; none = withdrawn) within the
+    /// timeout; a withdrawn one is also not viewable.
+    XWindow {
+        class: String,
+        state: String,
+    },
     /// Every card (`target`) on screen shows something: a stand-in named one
     /// of `waiting`, or a picture (the `part` of the card) that is not one
     /// colour — less than `flat` of it within a few levels of its most common
@@ -1962,7 +2022,15 @@ impl MouseButton {
 /// the daemon's (with its display client's lines), the wallpaper host's
 /// (`[stand] web_page`), the desktop's, the window manager's, the
 /// application window's.
-pub const STAND_LOGS: &[&str] = &["daemon", "host", "desktop", "wm", "window", "xvfb", "dbus"];
+pub const STAND_LOGS: &[&str] = &[
+    "daemon", "client", "host", "desktop", "wm", "window", "xvfb", "dbus",
+];
+
+/// The processes of a desktop stand a `stand_process` step stops and starts.
+pub const STAND_PROCESSES: &[&str] = &["daemon", "client"];
+
+/// `x_window`: the states of an X window judged by its `WM_STATE`.
+pub const X_WINDOW_STATES: &[&str] = &["normal", "iconic", "withdrawn"];
 
 /// How long `unchanged` watches by default, seconds.
 pub const DEFAULT_HOLD_S: f64 = 3.0;
@@ -2266,10 +2334,14 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
     }
     let desktop = raw.stand.desktop.as_deref();
     if let Some(d) = desktop {
-        if !crate::desktop_stand::DESKTOP_KINDS.contains(&d) {
+        let session = crate::desktop_stand::SESSION_KINDS.contains(&d);
+        if raw.stand.vm.is_some() != session
+            || !(session || crate::desktop_stand::DESKTOP_KINDS.contains(&d))
+        {
             return Err(format!(
-                "scenario: [stand] desktop = \"{d}\" ({})",
-                crate::desktop_stand::DESKTOP_KINDS.join(", ")
+                "scenario: [stand] desktop = \"{d}\" ({} on this machine's stand; {} with [stand] vm: the guest session's own)",
+                crate::desktop_stand::DESKTOP_KINDS.join(", "),
+                crate::desktop_stand::SESSION_KINDS.join(", ")
             ));
         }
         let web_page = raw.stand.web_page.as_deref().map(str::trim);
@@ -2309,6 +2381,29 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         if !raw.stand.store_items.is_empty() {
             return Err("scenario: [stand] desktop: no store_item".to_string());
         }
+        match raw.stand.display_spawn.as_deref() {
+            None | Some("daemon") => {}
+            Some("stand") => {
+                if web_page.is_some() || raw.stand.window {
+                    return Err("scenario: [stand] display_spawn = \"stand\": the stand starts the display client of the daemon it starts (no web_page, no window)".to_string());
+                }
+                if raw.stand.display_client.as_deref() == Some(crate::desktop_stand::PACKAGED) {
+                    return Err("scenario: [stand] display_spawn = \"stand\" writes a display manifest; display_client = \"packaged\" writes none".to_string());
+                }
+            }
+            Some(o) => {
+                return Err(format!(
+                    "scenario: [stand] display_spawn = \"{o}\" (daemon, stand)"
+                ))
+            }
+        }
+        if let Some(b) = raw.stand.background.as_deref() {
+            if parse_rgb(b).is_none() {
+                return Err(format!(
+                    "scenario: [stand] background = \"{b}\" is not #rrggbb"
+                ));
+            }
+        }
         // `share` is bound into the application window's view of HOME: only
         // a desktop stand with the window has someone to show it to.
         if !raw.stand.window && !raw.stand.share.is_empty() {
@@ -2321,9 +2416,11 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         || raw.stand.web_page.is_some()
         || raw.stand.display_client.is_some()
         || raw.stand.window
+        || raw.stand.display_spawn.is_some()
+        || raw.stand.background.is_some()
     {
         return Err(
-            "scenario: [stand] wallpaper, web_page, display_client and window are for a desktop stand (desktop = ...)"
+            "scenario: [stand] wallpaper, web_page, display_client, display_spawn, background and window are for a desktop stand (desktop = ...)"
                 .to_string(),
         );
     }
@@ -2667,8 +2764,11 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 if !STAND_LOGS.contains(&log.as_str()) {
                     return Err(format!("step {n} (log): log = \"{log}\" ({})", STAND_LOGS.join(", ")));
                 }
-                if desktop.is_none() && matches!(log.as_str(), "daemon" | "host" | "desktop") {
+                if desktop.is_none() && matches!(log.as_str(), "daemon" | "client" | "host" | "desktop") {
                     return Err(format!("step {n} (log): the {log} log is a desktop stand's"));
+                }
+                if log == "client" && raw.stand.display_spawn.as_deref() != Some("stand") {
+                    return Err(format!("step {n} (log): the client log is the stand's display client's, with [stand] display_spawn = \"stand\""));
                 }
                 let contains = r.contains.list();
                 if contains.is_empty() {
@@ -2714,6 +2814,39 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     return Err(format!("step {n} ({k}): share {share} is not in (0, 1]"));
                 }
                 Action::Color { area, rgb, threshold, share, absent }
+            }
+            "stand_process" => {
+                if desktop.is_none() {
+                    return Err(format!("step {n} (stand_process): needs a desktop stand"));
+                }
+                let process = r.process.clone().ok_or_else(|| format!("step {n} (stand_process): needs process ({})", STAND_PROCESSES.join(", ")))?;
+                if !STAND_PROCESSES.contains(&process.as_str()) {
+                    return Err(format!("step {n} (stand_process): process = \"{process}\" ({})", STAND_PROCESSES.join(", ")));
+                }
+                if process == "client" && raw.stand.display_spawn.as_deref() != Some("stand") {
+                    return Err(format!("step {n} (stand_process): the client is the stand's with [stand] display_spawn = \"stand\" only"));
+                }
+                match (&r.stop, r.start) {
+                    (Some(sig), false) if sig == "TERM" || sig == "KILL" => {}
+                    (Some(sig), false) => return Err(format!("step {n} (stand_process): stop = \"{sig}\" (TERM, KILL)")),
+                    (None, true) => {}
+                    _ => return Err(format!("step {n} (stand_process): one of stop = \"TERM\"|\"KILL\" or start = true")),
+                }
+                Action::StandProcess { process, stop: r.stop.clone() }
+            }
+            "x_window" => {
+                if desktop.is_none() {
+                    return Err(format!("step {n} (x_window): needs a desktop stand"));
+                }
+                let class = r.x_class.clone().filter(|c| !c.trim().is_empty()).ok_or_else(|| format!("step {n} (x_window): needs x_class (the WM_CLASS)"))?;
+                let state = r.state.list();
+                let [state] = state.as_slice() else {
+                    return Err(format!("step {n} (x_window): needs one state ({})", X_WINDOW_STATES.join(", ")));
+                };
+                if !X_WINDOW_STATES.contains(&state.as_str()) {
+                    return Err(format!("step {n} (x_window): state = \"{state}\" ({})", X_WINDOW_STATES.join(", ")));
+                }
+                Action::XWindow { class, state: state.clone() }
             }
             "file" | "desktop_entry" => {
                 let path = r.path.clone().ok_or_else(|| format!("step {n} ({}): needs path", r.kind))?;
@@ -2816,7 +2949,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, rows, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, accessible, scroll, click_at, remember, changed, unchanged, log, color, not_black, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, rows, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, accessible, scroll, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore)"
                 ))
             }
         };
@@ -2940,8 +3073,27 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
-        if !matches!(action, Action::Assert { .. }) && !r.state.list().is_empty() {
-            return Err(format!("step {n} ({}): state is only for assert", r.kind));
+        if !matches!(action, Action::Assert { .. } | Action::XWindow { .. })
+            && !r.state.list().is_empty()
+        {
+            return Err(format!(
+                "step {n} ({}): state is only for assert and x_window",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::StandProcess { .. })
+            && (r.process.is_some() || r.stop.is_some() || r.start)
+        {
+            return Err(format!(
+                "step {n} ({}): process, stop and start are only for stand_process",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::XWindow { .. }) && r.x_class.is_some() {
+            return Err(format!(
+                "step {n} ({}): x_class is only for x_window",
+                r.kind
+            ));
         }
         if !matches!(
             action,
@@ -3101,6 +3253,8 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 | Action::Changed { .. }
                 | Action::Log { .. }
                 | Action::Color { .. }
+                | Action::StandProcess { .. }
+                | Action::XWindow { .. }
                 | Action::Minimize { .. }
                 | Action::NotBlank { .. }
                 | Action::FullText { .. }
@@ -3400,6 +3554,15 @@ fn default_label(a: &Action) -> String {
             "the area {}x{} at {},{} is not #{:02x}{:02x}{:02x}",
             area.w, area.h, area.x, area.y, rgb[0], rgb[1], rgb[2]
         ),
+        Action::StandProcess {
+            process,
+            stop: Some(sig),
+        } => format!("SIG{sig} to the stand's {process}"),
+        Action::StandProcess {
+            process,
+            stop: None,
+        } => format!("start the stand's {process} again"),
+        Action::XWindow { class, state } => format!("X windows of class {class} are {state}"),
         Action::Minimize { restore: false } => format!("minimize the {} window", app().name()),
         Action::Minimize { restore: true } => format!("restore the {} window", app().name()),
     }
@@ -8607,6 +8770,21 @@ mod stand_system_tests {
     }
 
     #[test]
+    fn a_vm_stand_with_its_delivery() {
+        let s = stand(
+            "vm = \"lmde\"\ndistro = \"lmde\"\n[stand.deliver]\nappimage = \"~/out/*.AppImage\"\ncollect = [\"~/.cache/rexon\"]\n",
+        )
+        .unwrap();
+        assert_eq!(s.stand.vm.as_deref(), Some("lmde"));
+        let d = s.stand.deliver.unwrap();
+        assert_eq!(d.appimage.as_deref(), Some("~/out/*.AppImage"));
+        let e = stand("[stand.deliver]\nappimage = \"x.AppImage\"\n").unwrap_err();
+        assert!(e.contains("without [stand] vm"), "{e}");
+        assert!(stand("vm = \"../x\"\n").is_err());
+        assert!(stand("vm = \"lmde\"\n[stand.deliver]\nimage = \"x\"\n").is_err());
+    }
+
+    #[test]
     fn a_known_distro_gives_its_os_release() {
         let s = stand("distro = \"lmde\"\n").unwrap();
         let text = s.stand.os_release_text().unwrap();
@@ -8915,6 +9093,83 @@ mod stand_system_tests {
         assert!(parse(&format!(
             "name = \"d\"\n[[step]]\ndo = \"not_black\"\n{area}"
         ))
+        .is_err());
+    }
+    #[test]
+    fn a_stand_client_outlives_its_daemon() {
+        let d = "name = \"d\"\n[stand]\ndesktop = \"mate\"\nwallpaper = \"1\"\ndisplay_client = \"/c/waywallen-x11\"\ndisplay_spawn = \"stand\"\nbackground = \"#208080\"\n";
+        let s = parse(&format!(
+            "{d}[[step]]\ndo = \"stand_process\"\nprocess = \"daemon\"\nstop = \"KILL\"\n\
+             [[step]]\ndo = \"log\"\nlog = \"client\"\ncontains = \"unmapping\"\n\
+             [[step]]\ndo = \"x_window\"\nx_class = \"waywallen-x11\"\nstate = \"withdrawn\"\n\
+             [[step]]\ndo = \"stand_process\"\nprocess = \"daemon\"\nstart = true\n"
+        ))
+        .unwrap();
+        assert_eq!(s.stand.display_spawn.as_deref(), Some("stand"));
+        assert_eq!(
+            s.steps[0].action,
+            Action::StandProcess {
+                process: "daemon".into(),
+                stop: Some("KILL".into())
+            }
+        );
+        assert_eq!(s.steps[0].label, "SIGKILL to the stand's daemon");
+        assert_eq!(
+            s.steps[2].action,
+            Action::XWindow {
+                class: "waywallen-x11".into(),
+                state: "withdrawn".into()
+            }
+        );
+        assert_eq!(
+            s.steps[3].action,
+            Action::StandProcess {
+                process: "daemon".into(),
+                stop: None
+            }
+        );
+        let bad = |steps: &str| parse(&format!("{d}{steps}")).is_err();
+        assert!(bad(
+            "[[step]]\ndo = \"stand_process\"\nprocess = \"daemon\"\n"
+        ));
+        assert!(bad(
+            "[[step]]\ndo = \"stand_process\"\nprocess = \"daemon\"\nstop = \"HUP\"\n"
+        ));
+        assert!(bad("[[step]]\ndo = \"stand_process\"\nprocess = \"daemon\"\nstop = \"TERM\"\nstart = true\n"));
+        assert!(bad(
+            "[[step]]\ndo = \"stand_process\"\nprocess = \"caja\"\nstart = true\n"
+        ));
+        assert!(bad(
+            "[[step]]\ndo = \"x_window\"\nx_class = \"x\"\nstate = \"gone\"\n"
+        ));
+        assert!(bad("[[step]]\ndo = \"x_window\"\nstate = \"normal\"\n"));
+        assert!(bad(
+            "[[step]]\ndo = \"note\"\nmessage = \"x\"\nx_class = \"x\"\n"
+        ));
+        assert!(bad(
+            "[[step]]\ndo = \"note\"\nmessage = \"x\"\nstop = \"TERM\"\n"
+        ));
+        // The client log and the client process need the stand's own client.
+        let daemon_child = "name = \"d\"\n[stand]\ndesktop = \"mate\"\nwallpaper = \"1\"\n";
+        assert!(parse(&format!(
+            "{daemon_child}[[step]]\ndo = \"log\"\nlog = \"client\"\ncontains = \"x\"\n"
+        ))
+        .is_err());
+        assert!(parse(&format!("{daemon_child}[[step]]\ndo = \"stand_process\"\nprocess = \"client\"\nstop = \"TERM\"\n")).is_err());
+        assert!(parse(&format!("{daemon_child}[[step]]\ndo = \"stand_process\"\nprocess = \"daemon\"\nstop = \"TERM\"\n")).is_ok());
+        // Stand settings of a desktop only, with known values.
+        assert!(parse("name = \"d\"\n[stand]\ndisplay_spawn = \"stand\"\n").is_err());
+        assert!(parse("name = \"d\"\n[stand]\nbackground = \"#208080\"\n").is_err());
+        assert!(parse(&format!("{daemon_child}display_spawn = \"session\"\n")).is_err());
+        assert!(parse(&format!("{daemon_child}background = \"teal\"\n")).is_err());
+        assert!(parse(&format!(
+            "{daemon_child}display_spawn = \"stand\"\ndisplay_client = \"packaged\"\n"
+        ))
+        .is_err());
+        // Live runs never stop processes.
+        assert!(parse(
+            "name = \"d\"\n[[step]]\ndo = \"x_window\"\nx_class = \"x\"\nstate = \"normal\"\n"
+        )
         .is_err());
     }
 }

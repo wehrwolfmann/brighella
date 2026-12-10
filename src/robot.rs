@@ -50,7 +50,11 @@
 //! <robot> --scenario FILE [--out DIR] [--window PATH] [--language LANG]
 //!     [--update-golden] [--display-client PATH]
 //!     [--live --i-understand-this-changes-the-desktop]
+//!     [--no-vm] [--vm-wait SECONDS]
 //! ```
+//! A scenario with `[stand] vm` runs inside that virtual machine
+//! ([`crate::vm_stand`]); `--no-vm` runs it on this machine's stand, `--all`
+//! does so unless `--with-vm` is given.
 //! `--update-golden` (or `BRIGHELLA_UPDATE_GOLDEN=1`): `compare` steps write
 //! what they see as the golden picture instead of comparing with it.
 //! Exit codes: 0 — the run finished (audit) / every step passed (scenario);
@@ -804,6 +808,50 @@ fn exe_name(pid: u32) -> String {
         .unwrap_or_default()
 }
 
+/// Whether a Qt GUI library carries the AT-SPI bridge: it names the
+/// accessibility bus (`org.a11y.Bus`). A Qt built without it
+/// (`-no-feature-accessibility-atspi-bridge`, seen in an AppImage of
+/// 08.12.2026) shows no window to a screen reader, nor to the robot.
+fn has_atspi_bridge(lib: &[u8]) -> bool {
+    lib.windows(12).any(|w| w == b"org.a11y.Bus")
+}
+
+/// Why a window that runs is not on the accessibility bus, when its Qt
+/// says so: the Qt GUI library mapped by `root` or a process under it.
+fn missing_bridge_hint(root: u32) -> String {
+    let mut pids = vec![root];
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            if let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() {
+                if p != root && is_descendant(p, root) {
+                    pids.push(p);
+                }
+            }
+        }
+    }
+    for pid in pids {
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+        let Some(lib) = maps
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(5))
+            .find(|p| p.contains("libQt6Gui.so") || p.contains("libQt5Gui.so"))
+        else {
+            continue;
+        };
+        // Read through the process: an AppImage's mount may be private.
+        let bytes = std::fs::read(format!("/proc/{pid}/root{lib}"))
+            .or_else(|_| std::fs::read(lib))
+            .unwrap_or_default();
+        if !bytes.is_empty() && !has_atspi_bridge(&bytes) {
+            return format!(
+                "; its Qt ({lib}, pid {pid}) is built without the AT-SPI bridge: no screen reader sees this window"
+            );
+        }
+        return String::new();
+    }
+    String::new()
+}
+
 fn which(cmd: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -943,6 +991,10 @@ struct Stand {
     window: Option<Child>,
     /// A desktop stand's desktop and wallpaper daemon (stopped before the buses).
     desktop: Vec<Child>,
+    /// A desktop stand's daemon and (`[stand] display_spawn = "stand"`) its
+    /// display client, shared with the run: `stand_process` stops and starts
+    /// them. Stopped first, before `desktop`.
+    procs: StandProcsRef,
     profile: PathBuf,
     runtime: PathBuf,
     env: Vec<(String, String)>,
@@ -1356,6 +1408,7 @@ impl Stand {
             wm: None,
             window: None,
             desktop: Vec::new(),
+            procs: Default::default(),
             profile,
             runtime,
             env,
@@ -1625,7 +1678,11 @@ impl Stand {
                 std::fs::create_dir_all(&displays).map_err(|e| format!("displays: {e}"))?;
                 std::fs::write(
                     displays.join("x11.toml"),
-                    ds::display_manifest(&client.to_string_lossy(), kind),
+                    ds::display_manifest(
+                        &client.to_string_lossy(),
+                        kind,
+                        config.display_spawn.as_deref() == Some("stand"),
+                    ),
                 )
                 .map_err(|e| format!("display manifest: {e}"))?;
                 self.notes.push(format!(
@@ -1653,6 +1710,13 @@ impl Stand {
         })
         .map_err(|_| format!("{} did not start in 15 s (see wm.log)", wm[0]))?;
         self.notes.push(format!("window manager: {}", wm.join(" ")));
+        if let Some(rgb) = config.background.as_deref().and_then(sc::parse_rgb) {
+            set_root_background(&display, rgb)?;
+            self.notes.push(format!(
+                "desktop background: #{:02x}{:02x}{:02x} (root pixmap, _XROOTPMAP_ID)",
+                rgb[0], rgb[1], rgb[2]
+            ));
+        }
 
         let desk = ds::desktop_command(kind);
         let mut cmd = self.command(&desk);
@@ -1749,20 +1813,39 @@ impl Stand {
         {
             argv.extend(["--plugin".into(), engine.to_string_lossy().into_owned()]);
         }
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let child = self
-            .command(&refs)
-            .stdout(log_file(out, "daemon.log")?)
-            .stderr(log_file(out, "daemon.log")?)
-            .spawn()
-            .map_err(|e| format!("{}: {e}", daemon.display()))?;
-        self.desktop.push(child);
+        {
+            let mut procs = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+            procs.env = self.env.clone();
+            procs.wrap = self.wrap.clone();
+            procs.out = out.to_path_buf();
+            procs.daemon_argv = argv.clone();
+            procs.daemon_port = port;
+            procs.start("daemon")?;
+        }
         self.notes
             .push(format!("wallpaper daemon: {}", argv.join(" ")));
         wait_until(Duration::from_secs(30), || {
             std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
         })
         .map_err(|_| "the wallpaper daemon did not listen in 30 s (see daemon.log)".to_string())?;
+        if config.display_spawn.as_deref() == Some("stand") {
+            let Shows::Daemon {
+                client: Some(client),
+                ..
+            } = shows
+            else {
+                return Err("[stand] display_spawn = \"stand\" needs a display client path".into());
+            };
+            let argv =
+                ds::stand_client_argv(&client.to_string_lossy(), &self.runtime.to_string_lossy());
+            let mut procs = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+            procs.client_argv = argv.clone();
+            procs.start("client")?;
+            self.notes.push(format!(
+                "display client started by the stand (outlives the daemon; client.log): {}",
+                argv.join(" ")
+            ));
+        }
         let shown = show_wallpaper(port, wallpaper).map_err(|e| {
             let log = std::fs::read_to_string(out.join("daemon.log")).unwrap_or_default();
             match ds::last_daemon_error(&log) {
@@ -1772,6 +1855,308 @@ impl Stand {
         })?;
         self.notes.push(format!("wallpaper {wallpaper}: {shown}"));
         Ok(owner)
+    }
+}
+
+/// [`StandProcs`] shared by the stand and the run.
+type StandProcsRef = std::sync::Arc<std::sync::Mutex<StandProcs>>;
+
+/// The wallpaper daemon of a desktop stand and the display client the stand
+/// starts itself: their command lines and environment, so a `stand_process`
+/// step stops one and starts it again the same way, its output going on in
+/// the same log.
+#[derive(Default)]
+struct StandProcs {
+    env: Vec<(String, String)>,
+    wrap: Vec<String>,
+    out: PathBuf,
+    daemon_argv: Vec<String>,
+    /// The daemon's control plane port (`--ws-port`): it listens again there.
+    daemon_port: u16,
+    daemon: Option<Child>,
+    client_argv: Vec<String>,
+    client: Option<Child>,
+}
+
+impl StandProcs {
+    fn slot(&mut self, which: &str) -> (&mut Option<Child>, &[String]) {
+        if which == "client" {
+            (&mut self.client, &self.client_argv)
+        } else {
+            (&mut self.daemon, &self.daemon_argv)
+        }
+    }
+
+    /// Starts `which` ("daemon" | "client"), its output appended to
+    /// `<which>.log`, in a process group of its own. Returns its pid.
+    fn start(&mut self, which: &str) -> Result<u32, String> {
+        let (env, wrap, out) = (self.env.clone(), self.wrap.clone(), self.out.clone());
+        let (slot, argv) = self.slot(which);
+        if argv.is_empty() {
+            return Err(format!("the stand has no {which} to start"));
+        }
+        if let Some(c) = slot.as_mut() {
+            if matches!(c.try_wait(), Ok(None)) {
+                return Err(format!("the {which} runs already (pid {})", c.id()));
+            }
+        }
+        let mut cmd = if wrap.is_empty() {
+            Command::new(&argv[0])
+        } else {
+            let mut c = Command::new(&wrap[0]);
+            c.args(&wrap[1..]).arg("--").arg(&argv[0]);
+            c
+        };
+        let log = format!("{which}.log");
+        let child = cmd
+            .args(&argv[1..])
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(Stdio::null())
+            .stdout(log_file(&out, &log)?)
+            .stderr(log_file(&out, &log)?)
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("{}: {e}", argv[0]))?;
+        let pid = child.id();
+        *slot = Some(child);
+        Ok(pid)
+    }
+
+    /// Sends `signal` ("TERM" | "KILL") to `which` itself — not to its
+    /// group: what it started goes the way it would on a person's machine
+    /// (the daemon's children by its own cleanup or their parent-death
+    /// signal) — and waits up to 10 s for it to exit. Members of its group
+    /// still there 2 s later are stopped (the group cannot belong to anyone
+    /// else while it has members) and named in the answer.
+    fn stop(&mut self, which: &str, signal: &str) -> Result<String, String> {
+        let (slot, _) = self.slot(which);
+        let Some(mut child) = slot.take() else {
+            return Err(format!("the stand's {which} is not running"));
+        };
+        let pid = child.id() as i32;
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!(
+                "the stand's {which} (pid {pid}) had exited already: {st}"
+            ));
+        }
+        let sig = if signal == "KILL" {
+            libc::SIGKILL
+        } else {
+            libc::SIGTERM
+        };
+        // SAFETY: a signal to our own child, by its pid.
+        unsafe {
+            libc::kill(pid, sig);
+        }
+        let t = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.to_string(),
+                _ if t.elapsed() > Duration::from_secs(10) => {
+                    stop_group(&mut child);
+                    return Err(format!(
+                        "the {which} (pid {pid}) did not exit within 10 s of SIG{signal}; its group was stopped"
+                    ));
+                }
+                _ => std::thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        std::thread::sleep(Duration::from_secs(2));
+        let left = group_members(pid);
+        if !left.is_empty() {
+            // SAFETY: the group still has members, so it is still the one
+            // our child led.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        Ok(format!(
+            "SIG{signal} to the {which} (pid {pid}): {status}{}",
+            if left.is_empty() {
+                String::new()
+            } else {
+                format!("; left in its group and stopped: {}", left.join(", "))
+            }
+        ))
+    }
+}
+
+/// The processes of process group `pgid` (`pid comm`), from /proc.
+fn group_members(pgid: i32) -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| {
+            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // pid (comm) state ppid pgrp …; comm may hold spaces and ')'.
+            let close = stat.rfind(')')?;
+            let comm = stat.get(stat.find('(')? + 1..close)?.to_string();
+            let mut rest = stat[close + 1..].split_whitespace();
+            let pgrp: i32 = rest.nth(2)?.parse().ok()?;
+            (pgrp == pgid).then(|| format!("{pid} {comm}"))
+        })
+        .collect()
+}
+
+/// Sets the desktop background of the stand's display the way a desktop
+/// does: a root pixmap of colour `rgb`, named in `_XROOTPMAP_ID` and
+/// `ESETROOT_PMAP_ID` (a compositing window manager paints it; without it the
+/// root is black) and set as the root's background; the pixmap outlives this
+/// connection (`RetainPermanent`).
+fn set_root_background(display: &str, rgb: [u8; 3]) -> Result<(), String> {
+    use x11_dl::xlib;
+    let lib = xlib::Xlib::open().map_err(|e| format!("libX11: {e}"))?;
+    let name = std::ffi::CString::new(display).map_err(|e| e.to_string())?;
+    // SAFETY: the display is opened and closed here; every resource made is
+    // the stand's root background.
+    unsafe {
+        let dpy = (lib.XOpenDisplay)(name.as_ptr());
+        if dpy.is_null() {
+            return Err(format!("cannot open the display {display}"));
+        }
+        let screen = (lib.XDefaultScreen)(dpy);
+        let root = (lib.XRootWindow)(dpy, screen);
+        let (w, h) = (
+            (lib.XDisplayWidth)(dpy, screen) as u32,
+            (lib.XDisplayHeight)(dpy, screen) as u32,
+        );
+        let depth = (lib.XDefaultDepth)(dpy, screen) as u32;
+        let mut color: xlib::XColor = std::mem::zeroed();
+        color.red = u16::from(rgb[0]) * 257;
+        color.green = u16::from(rgb[1]) * 257;
+        color.blue = u16::from(rgb[2]) * 257;
+        color.flags = (xlib::DoRed | xlib::DoGreen | xlib::DoBlue) as std::os::raw::c_char;
+        (lib.XAllocColor)(dpy, (lib.XDefaultColormap)(dpy, screen), &mut color);
+        let pixmap = (lib.XCreatePixmap)(dpy, root, w, h, depth);
+        let gc = (lib.XCreateGC)(dpy, pixmap, 0, std::ptr::null_mut());
+        (lib.XSetForeground)(dpy, gc, color.pixel);
+        (lib.XFillRectangle)(dpy, pixmap, gc, 0, 0, w, h);
+        (lib.XFreeGC)(dpy, gc);
+        let id = pixmap as std::os::raw::c_ulong;
+        for atom in [c"_XROOTPMAP_ID", c"ESETROOT_PMAP_ID"] {
+            let a = (lib.XInternAtom)(dpy, atom.as_ptr(), xlib::False);
+            (lib.XChangeProperty)(
+                dpy,
+                root,
+                a,
+                xlib::XA_PIXMAP,
+                32,
+                xlib::PropModeReplace,
+                (&id as *const std::os::raw::c_ulong).cast(),
+                1,
+            );
+        }
+        (lib.XSetWindowBackgroundPixmap)(dpy, root, pixmap);
+        (lib.XClearWindow)(dpy, root);
+        (lib.XSetCloseDownMode)(dpy, xlib::RetainPermanent);
+        (lib.XSync)(dpy, xlib::False);
+        (lib.XCloseDisplay)(dpy);
+    }
+    Ok(())
+}
+
+/// One X window of the stand as `x_window` sees it.
+#[derive(Debug)]
+struct XWin {
+    id: u64,
+    /// `WM_STATE`: "normal", "iconic", "withdrawn" (none or 0).
+    state: String,
+    viewable: bool,
+}
+
+/// The X windows of `display` whose `WM_CLASS` instance or class is
+/// `class`, anywhere in the tree (a reparenting window manager puts them
+/// into its frames).
+fn x_windows(display: &str, class: &str) -> Result<Vec<XWin>, String> {
+    use x11_dl::xlib;
+    let lib = xlib::Xlib::open().map_err(|e| format!("libX11: {e}"))?;
+    let name = std::ffi::CString::new(display).map_err(|e| e.to_string())?;
+    unsafe extern "C" fn quiet(_: *mut xlib::Display, _: *mut xlib::XErrorEvent) -> i32 {
+        0
+    }
+    // SAFETY: the display is opened and closed here; every reply is freed
+    // with XFree; errors about a vanished window are silenced.
+    unsafe {
+        let dpy = (lib.XOpenDisplay)(name.as_ptr());
+        if dpy.is_null() {
+            return Err(format!("cannot open the display {display}"));
+        }
+        let prev = (lib.XSetErrorHandler)(Some(quiet));
+        let wm_state = (lib.XInternAtom)(dpy, c"WM_STATE".as_ptr(), xlib::False);
+        let mut found = Vec::new();
+        let mut todo = vec![(lib.XDefaultRootWindow)(dpy)];
+        while let Some(w) = todo.pop() {
+            let (mut root, mut parent) = (0, 0);
+            let mut kids: *mut xlib::Window = std::ptr::null_mut();
+            let mut n = 0u32;
+            if (lib.XQueryTree)(dpy, w, &mut root, &mut parent, &mut kids, &mut n) != 0
+                && !kids.is_null()
+            {
+                todo.extend_from_slice(std::slice::from_raw_parts(kids, n as usize));
+                (lib.XFree)(kids.cast());
+            }
+            let mut hint: xlib::XClassHint = std::mem::zeroed();
+            if (lib.XGetClassHint)(dpy, w, &mut hint) == 0 {
+                continue;
+            }
+            let text = |p: *mut std::os::raw::c_char| {
+                if p.is_null() {
+                    String::new()
+                } else {
+                    let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+                    (lib.XFree)(p.cast());
+                    s
+                }
+            };
+            let (inst, cls) = (text(hint.res_name), text(hint.res_class));
+            if inst != class && cls != class {
+                continue;
+            }
+            let mut attrs: xlib::XWindowAttributes = std::mem::zeroed();
+            let viewable = (lib.XGetWindowAttributes)(dpy, w, &mut attrs) != 0
+                && attrs.map_state == xlib::IsViewable;
+            let (mut kind, mut format, mut items, mut after) = (0, 0, 0, 0);
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let mut state = "withdrawn";
+            if (lib.XGetWindowProperty)(
+                dpy,
+                w,
+                wm_state,
+                0,
+                2,
+                xlib::False,
+                wm_state,
+                &mut kind,
+                &mut format,
+                &mut items,
+                &mut after,
+                &mut data,
+            ) == 0
+                && !data.is_null()
+            {
+                if format == 32 && items >= 1 {
+                    state = match *(data as *const std::os::raw::c_ulong) {
+                        1 => "normal",
+                        3 => "iconic",
+                        _ => "withdrawn",
+                    };
+                }
+                (lib.XFree)(data.cast());
+            }
+            found.push(XWin {
+                id: w as u64,
+                state: state.into(),
+                viewable,
+            });
+        }
+        (lib.XSync)(dpy, xlib::False);
+        (lib.XSetErrorHandler)(prev);
+        (lib.XCloseDisplay)(dpy);
+        found.sort_by_key(|w| w.id);
+        Ok(found)
     }
 }
 
@@ -1877,6 +2262,173 @@ fn free_port() -> Result<u16, String> {
 /// The daemon finds the libraries of the stand HOME, rescans them, and shows
 /// `wallpaper` (a source id) on every display — the apply is repeated until
 /// the scan has found it and the display client has registered (60 s).
+/// The daemon and the display client a VM guest's robot started: stopped
+/// (their process groups, by pid) when the run ends.
+struct GuestProcs(StandProcsRef);
+
+impl Drop for GuestProcs {
+    fn drop(&mut self) {
+        let mut procs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = procs.client.as_mut() {
+            stop_group(c);
+        }
+        if let Some(c) = procs.daemon.as_mut() {
+            stop_group(c);
+        }
+    }
+}
+
+/// The desktop of a VM guest's live session (`[stand] vm` with `desktop =
+/// "cinnamon"`): the session's own window manager and desktop window are
+/// the stand. The robot writes `[[stand.file]]` into the guest's home, gives
+/// the desktop its plain `background` (the session's own setting), starts the
+/// delivered waywallen (`--window`, an AppImage is unpacked beside it first)
+/// with the display manifest of the scenario's client, the client itself with
+/// `display_spawn = "stand"`, shows the wallpaper and attaches to the
+/// desktop's icon window.
+fn start_guest_desktop(
+    a: &Args,
+    config: &sc::StandConfig,
+    scenario: &Path,
+    kind: &str,
+    at: Atspi,
+    journal: &mut Journal,
+) -> Result<(Session, GuestProcs), String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dirs = sc::StandDirs::live(&home, |k| std::env::var(k).ok());
+    let mut notes = Vec::new();
+    write_stand_files(&dirs, config, &mut notes)?;
+    if let Some(rgb) = config.background.as_deref().and_then(sc::parse_rgb) {
+        for (schema, key, value) in ds::session_background(kind, rgb) {
+            let st = Command::new("gsettings")
+                .args(["set", schema, key, &value])
+                .status()
+                .map_err(|e| format!("gsettings: {e}"))?;
+            if !st.success() {
+                return Err(format!("gsettings set {schema} {key} {value} failed"));
+            }
+        }
+        notes.push(format!(
+            "desktop background: #{:02x}{:02x}{:02x} (the session's own setting)",
+            rgb[0], rgb[1], rgb[2]
+        ));
+    }
+    // The daemon: the delivered waywallen; an AppImage runs unpacked, so the
+    // daemon is the process the robot signals (no FUSE runtime in between).
+    let beside = scenario.parent().unwrap_or(Path::new("."));
+    let daemon = if a.window.extension().is_some_and(|e| e == "AppImage") {
+        let dir = a.window.parent().unwrap_or(Path::new("."));
+        let root = dir.join("squashfs-root");
+        if !root.join("AppRun").is_file() {
+            let st = Command::new(&a.window)
+                .arg("--appimage-extract")
+                .current_dir(dir)
+                .stdout(Stdio::null())
+                .stderr(log_file(&a.out, "daemon.log")?)
+                .status()
+                .map_err(|e| format!("{}: {e}", a.window.display()))?;
+            if !st.success() {
+                return Err(format!("{} --appimage-extract failed", a.window.display()));
+            }
+        }
+        notes.push(format!("waywallen: {} unpacked", a.window.display()));
+        root.join("AppRun")
+    } else {
+        a.window.clone()
+    };
+    let client = a
+        .display_client
+        .clone()
+        .or_else(|| config.display_client.as_deref().map(user_path))
+        .map(|c| if c.is_relative() { beside.join(c) } else { c })
+        .ok_or("[stand] display_client: the display client to run")?;
+    // Absolute: the manifest's `bin` and the command line (not a PATH lookup).
+    let client = std::fs::canonicalize(&client).unwrap_or(client);
+    if !client.is_file() {
+        return Err(format!("{}: no display client there", client.display()));
+    }
+    let external = config.display_spawn.as_deref() == Some("stand");
+    let displays = PathBuf::from(&dirs.data).join("waywallen").join("displays");
+    std::fs::create_dir_all(&displays).map_err(|e| format!("displays: {e}"))?;
+    std::fs::write(
+        displays.join("x11.toml"),
+        ds::display_manifest(&client.to_string_lossy(), kind, external),
+    )
+    .map_err(|e| format!("display manifest: {e}"))?;
+    notes.push(format!(
+        "display client (manifest {}/x11.toml, spawn {}): {}",
+        displays.display(),
+        if external { "external" } else { "daemon" },
+        client.display()
+    ));
+    let wallpaper = config.wallpaper.as_deref().ok_or("no wallpaper")?;
+    let port = free_port()?;
+    let argv: Vec<String> = vec![
+        daemon.to_string_lossy().into_owned(),
+        "--no-ui".into(),
+        "--no-tray".into(),
+        "--ws-port".into(),
+        port.to_string(),
+    ];
+    let procs: StandProcsRef = Default::default();
+    let guard = GuestProcs(procs.clone());
+    {
+        let mut p = procs.lock().unwrap_or_else(|e| e.into_inner());
+        p.env = std::env::vars().collect();
+        p.out = a.out.clone();
+        p.daemon_argv = argv.clone();
+        p.daemon_port = port;
+        p.start("daemon")?;
+    }
+    notes.push(format!("wallpaper daemon: {}", argv.join(" ")));
+    wait_until(Duration::from_secs(30), || {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    })
+    .map_err(|_| "the wallpaper daemon did not listen in 30 s (see daemon.log)".to_string())?;
+    if external {
+        let runtime = std::env::var("XDG_RUNTIME_DIR").map_err(|_| "no XDG_RUNTIME_DIR")?;
+        let argv = ds::stand_client_argv(&client.to_string_lossy(), &runtime);
+        procs.lock().unwrap_or_else(|e| e.into_inner()).client_argv = argv.clone();
+        procs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .start("client")?;
+        notes.push(format!(
+            "display client started by the robot (outlives the daemon; client.log): {}",
+            argv.join(" ")
+        ));
+    }
+    let shown = show_wallpaper(port, wallpaper).map_err(|e| {
+        let log = std::fs::read_to_string(a.out.join("daemon.log")).unwrap_or_default();
+        match ds::last_daemon_error(&log) {
+            Some(l) => format!("{e}; the daemon's last error: {l}"),
+            None => e,
+        }
+    })?;
+    notes.push(format!("wallpaper {wallpaper}: {shown}"));
+    for n in &notes {
+        journal.line(&format!("guest desktop: {n}"));
+    }
+    // The session's desktop window: its process is the owner.
+    let exe = ds::desktop_exe(kind);
+    let owner = std::fs::read_dir("/proc")
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .find(|p| exe_name(*p) == exe)
+        .ok_or_else(|| format!("no {exe} runs in the session"))?;
+    let (bus, pid, win) =
+        find_desktop(&at, owner, exe, Duration::from_secs(60)).ok_or_else(|| {
+            format!("{exe} (pid {owner}) did not appear on the accessibility bus in 60 s")
+        })?;
+    journal.line(&format!(
+        "guest desktop: {kind}, icons of {exe} (pid {pid})"
+    ));
+    Ok((Session::new(at, bus, pid, win), guard))
+}
+
 fn show_wallpaper(port: u16, wallpaper: &str) -> Result<String, String> {
     let request = |r: DaemonRequest, id: u64| {
         app().daemon_request(&r, id).ok_or_else(|| {
@@ -1900,7 +2452,17 @@ fn show_wallpaper(port: u16, wallpaper: &str) -> Result<String, String> {
                     "the daemon did not show wallpaper {wallpaper} in 60 s: {e} (see daemon.log)"
                 ))
             }
-            Err(_) => std::thread::sleep(Duration::from_secs(1)),
+            Err(_) => {
+                std::thread::sleep(Duration::from_secs(1));
+                // A library found before its plugin was registered is
+                // skipped by the daemon: look for libraries again.
+                if id % 5 == 0 {
+                    id += 1;
+                    let _ = ws.call(id, &request(DaemonRequest::LibraryAutoDetect, id)?);
+                    id += 1;
+                    let _ = ws.call(id, &request(DaemonRequest::WallpaperScan, id)?);
+                }
+            }
         }
         id += 1;
     }
@@ -1980,8 +2542,48 @@ impl DaemonControl {
 }
 
 /// The desktop's icon window on `display`: the one Caja names in
-/// `CAJA_DESKTOP_WINDOW_ID` on the root window, and its depth.
+/// The desktop's icon window and its depth: Caja's (named on the root
+/// window, `CAJA_DESKTOP_WINDOW_ID`), else Nemo's (a viewable window of
+/// class `nemo-desktop`; Nemo names none on the root).
 fn icon_window(display: &str) -> Result<(u64, u8), String> {
+    match caja_icon_window(display) {
+        Ok(w) => Ok(w),
+        Err(e) => {
+            let nemo = x_windows(display, "nemo-desktop").unwrap_or_default();
+            nemo.iter()
+                .filter(|w| w.viewable)
+                .find_map(|w| window_depth(display, w.id).map(|d| (w.id, d)))
+                .ok_or(e)
+        }
+    }
+}
+
+/// The depth of X window `id`, `None` when it is gone.
+fn window_depth(display: &str, id: u64) -> Option<u8> {
+    use x11_dl::xlib;
+    let lib = xlib::Xlib::open().ok()?;
+    let name = std::ffi::CString::new(display).ok()?;
+    unsafe extern "C" fn quiet(_: *mut xlib::Display, _: *mut xlib::XErrorEvent) -> i32 {
+        0
+    }
+    // SAFETY: the display is opened and closed here; errors are silenced.
+    unsafe {
+        let dpy = (lib.XOpenDisplay)(name.as_ptr());
+        if dpy.is_null() {
+            return None;
+        }
+        let prev = (lib.XSetErrorHandler)(Some(quiet));
+        let mut attrs: xlib::XWindowAttributes = std::mem::zeroed();
+        let ok = (lib.XGetWindowAttributes)(dpy, id as xlib::Window, &mut attrs) != 0;
+        (lib.XSync)(dpy, xlib::False);
+        (lib.XSetErrorHandler)(prev);
+        (lib.XCloseDisplay)(dpy);
+        ok.then(|| attrs.depth.clamp(0, 255) as u8)
+    }
+}
+
+/// `CAJA_DESKTOP_WINDOW_ID` on the root window, and its depth.
+fn caja_icon_window(display: &str) -> Result<(u64, u8), String> {
     use x11_dl::xlib;
     let lib = xlib::Xlib::open().map_err(|e| format!("libX11: {e}"))?;
     let name = std::ffi::CString::new(display).map_err(|e| e.to_string())?;
@@ -2272,7 +2874,16 @@ fn seed_profile(
     config: &sc::StandConfig,
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
-    let dirs = stand_dirs(profile);
+    write_stand_files(&stand_dirs(profile), config, notes)
+}
+
+/// `[[stand.file]]` into the folders `dirs` names: the stand profile's, or
+/// a VM guest's own (its live session is thrown away with the machine).
+fn write_stand_files(
+    dirs: &sc::StandDirs,
+    config: &sc::StandConfig,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
     for f in &config.files {
         let target = dirs
             .resolve(&f.path)
@@ -2670,8 +3281,16 @@ impl Drop for Stand {
         if let Some(w) = self.window.as_mut() {
             kids.push(w);
         }
-        // The daemon (and the display client and renderers it started, in its
-        // process group) first, then the desktop.
+        // The stand's display client and the daemon (with the client and
+        // renderers it started, in its process group) first, then the desktop.
+        let mut procs = self.procs.lock().unwrap_or_else(|e| e.into_inner());
+        let procs = &mut *procs;
+        if let Some(c) = procs.client.as_mut() {
+            kids.push(c);
+        }
+        if let Some(c) = procs.daemon.as_mut() {
+            kids.push(c);
+        }
         for c in self.desktop.iter_mut().rev() {
             kids.push(c);
         }
@@ -3632,6 +4251,17 @@ struct Args {
     /// A desktop stand's display client (`--display-client`), over the
     /// scenario's `[stand] display_client`.
     display_client: Option<PathBuf>,
+    /// `--vm-guest`: the robot runs INSIDE a VM stand's live session (the
+    /// host's robot starts it there): attached to the session like a live
+    /// run, the whole session screen counts as the stand's screen.
+    vm_guest: bool,
+    /// `--no-vm`: a `[stand] vm` scenario runs on this machine's stand.
+    no_vm: bool,
+    /// `--with-vm`: `--all` runs the `[stand] vm` scenarios in their machines
+    /// too (without it they run on this machine's stand).
+    with_vm: bool,
+    /// `--vm-wait SECONDS`: how long a busy machine is waited for.
+    vm_wait: Duration,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -3655,6 +4285,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         keep_size: false,
         update_golden: visual_compare::update_from_env(env_var("UPDATE_GOLDEN").as_deref()),
         display_client: None,
+        vm_guest: false,
+        no_vm: false,
+        with_vm: false,
+        vm_wait: Duration::ZERO,
     };
     let mut confirmed = false;
     let mut it = args.iter();
@@ -3703,6 +4337,15 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 a.all = Some(dir);
             }
             "--live" => a.live = true,
+            "--vm-guest" => {
+                a.live = true;
+                a.vm_guest = true;
+            }
+            "--no-vm" => a.no_vm = true,
+            "--with-vm" => a.with_vm = true,
+            "--vm-wait" => {
+                a.vm_wait = Duration::from_secs(val()?.parse().map_err(|_| "--vm-wait: seconds")?)
+            }
             "--keep-size" => a.keep_size = true,
             "--update-golden" => a.update_golden = true,
             "--display-client" => a.display_client = Some(PathBuf::from(val()?)),
@@ -4284,6 +4927,9 @@ struct Run<'a> {
     /// A desktop stand: its window manager keeps the desktop windows in
     /// order, and the robot must not lower them.
     desktop_stand: bool,
+    /// The run is inside a VM stand (`--vm-guest`): the session's own
+    /// window manager keeps desktop windows below.
+    vm_guest: bool,
     /// The application window's pid on a desktop stand with `[stand] window`.
     app_window: Option<u32>,
     /// Its X windows a `minimize` step hid (for `restore`).
@@ -4302,6 +4948,8 @@ struct Run<'a> {
     tray: Option<(crate::tray::Registered, String)>,
     /// The window's HOME and XDG folders (`file`, `desktop_entry` paths).
     dirs: sc::StandDirs,
+    /// A desktop stand's daemon and display client (`stand_process`).
+    procs: Option<StandProcsRef>,
 }
 
 /// What a `remember` step kept.
@@ -4347,7 +4995,8 @@ impl Run<'_> {
     /// window manager does it there); a window lowered for the first time
     /// goes into the actions list.
     fn keep_desktop_below(&mut self) {
-        if self.desktop_stand {
+        // A VM's session has its own window manager.
+        if self.desktop_stand || self.vm_guest {
             return;
         }
         let Some(d) = self.display.clone() else {
@@ -5751,6 +6400,88 @@ impl Run<'_> {
                     std::thread::sleep(Duration::from_millis(500));
                 }
             }
+            Action::StandProcess { process, stop } => {
+                let Some(procs) = self.procs.clone() else {
+                    return Outcome::Fail("stand_process runs on a desktop stand only".into());
+                };
+                let mut procs = procs.lock().unwrap_or_else(|e| e.into_inner());
+                let done = match stop {
+                    Some(sig) => procs.stop(process, sig),
+                    None => procs.start(process).and_then(|pid| {
+                        if process != "daemon" {
+                            return Ok(format!("the {process} started again: pid {pid}"));
+                        }
+                        let port = procs.daemon_port;
+                        wait_until(Duration::from_secs(30), || {
+                            std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+                        })
+                        .map(|_| {
+                            format!("the daemon started again: pid {pid}, listening on {port}")
+                        })
+                        .map_err(|_| {
+                            format!(
+                                "the daemon (pid {pid}) did not listen in 30 s (see daemon.log)"
+                            )
+                        })
+                    }),
+                };
+                drop(procs);
+                match done {
+                    Ok(m) => {
+                        std::thread::sleep(settle);
+                        Outcome::Pass(m)
+                    }
+                    Err(e) => Outcome::Fail(e),
+                }
+            }
+            Action::XWindow { class, state } => {
+                let Some(d) = self.display.clone() else {
+                    return Outcome::Fail("x_window runs on the stand only".into());
+                };
+                let t = Instant::now();
+                loop {
+                    let wins = match x_windows(&d, class) {
+                        Ok(w) => w,
+                        Err(e) => return Outcome::Fail(e),
+                    };
+                    let good = !wins.is_empty()
+                        && wins
+                            .iter()
+                            .all(|w| w.state == *state && (state != "withdrawn" || !w.viewable));
+                    let seen = if wins.is_empty() {
+                        format!("no X window of class {class}")
+                    } else {
+                        wins.iter()
+                            .map(|w| {
+                                format!(
+                                    "0x{:x} {} ({})",
+                                    w.id,
+                                    w.state,
+                                    if w.viewable {
+                                        "viewable"
+                                    } else {
+                                        "not viewable"
+                                    }
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    if good {
+                        return Outcome::Pass(format!(
+                            "{seen} after {:.1} s",
+                            t.elapsed().as_secs_f64()
+                        ));
+                    }
+                    if t.elapsed() >= s.timeout {
+                        return Outcome::Fail(format!(
+                            "wanted {state}; {seen} after {:.0} s",
+                            s.timeout.as_secs_f64()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
             Action::Minimize { restore } => {
                 let (Some(d), Some(pid)) = (self.display.clone(), self.app_window) else {
                     return Outcome::Fail("no app window on this desktop stand".into());
@@ -6389,6 +7120,8 @@ impl Run<'_> {
             | Action::Changed { .. }
             | Action::Log { .. }
             | Action::Color { .. }
+            | Action::StandProcess { .. }
+            | Action::XWindow { .. }
             | Action::Minimize { .. } => self.desk_step(s),
         }
     }
@@ -8136,10 +8869,13 @@ fn attach_live(
                 a.window.display(),
                 child.id()
             ));
-            find_app(&at, Some(child.id()), None, Duration::from_secs(60)).ok_or(
-                "the started app window did not appear on the accessibility bus in 60 s \
-                 (another copy running without accessibility takes the start over: close it)",
-            )?
+            find_app(&at, Some(child.id()), None, Duration::from_secs(60)).ok_or_else(|| {
+                format!(
+                    "the started app window did not appear on the accessibility bus in 60 s \
+                     (another copy running without accessibility takes the start over: close it){}",
+                    missing_bridge_hint(child.id())
+                )
+            })?
         }
     };
     journal.line(&format!(
@@ -8158,6 +8894,19 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     let mut scen: Scenario = sc::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     sc::resolve_stand_files(path, &mut scen.stand);
     clean_out(&a.out)?;
+    // A VM stand: the machine boots and the robot runs inside it.
+    if let (Some(vm), false, false) = (scen.stand.vm.as_deref(), a.live, a.no_vm) {
+        return crate::vm_stand::run(&crate::vm_stand::VmRun {
+            scenario: path,
+            vm,
+            deliver: scen.stand.deliver.as_ref(),
+            out: &a.out,
+            language: a.language.as_deref(),
+            window: a.window_given.then_some(a.window.as_path()),
+            wait: a.vm_wait,
+            update_golden: a.update_golden,
+        });
+    }
     let language = a.language.clone().or_else(|| scen.language.clone());
     let mut journal = Journal {
         file: log_file(&a.out, "journal.txt")?,
@@ -8167,8 +8916,22 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         "scenario \"{}\" ({}) — {}",
         scen.name,
         path.display(),
-        if a.live { "LIVE session" } else { "stand" }
+        if a.vm_guest {
+            "inside a VM stand"
+        } else if a.live {
+            "LIVE session"
+        } else {
+            "stand"
+        }
     ));
+    if a.vm_guest && scen.stand.desktop.is_some() {
+        journal
+            .line("VM stand: the session's desktop; [[stand.file]] goes into the guest's own home");
+    } else if a.vm_guest && (!scen.stand.files.is_empty() || scen.stand.changes_system()) {
+        journal.line(
+            "VM stand: [[stand.file]], distro and system files are for this machine's stand; the guest is the real system",
+        );
+    }
     if let Some(b) = &scen.branch {
         journal.line(&format!("written for: {b}"));
     }
@@ -8199,16 +8962,29 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     let mut stand: Option<Stand> = None;
     let mut live_a11y: Option<LiveA11y> = None;
     let desktop = scen.stand.desktop.clone();
-    if desktop.is_some() && a.live {
+    if desktop.is_some() && a.live && !a.vm_guest {
         return Err("a desktop scenario runs on the stand only (it raises its own desktop)".into());
     }
+    // A VM session's desktop: the daemon and the client the robot starts.
+    let mut guest_procs: Option<GuestProcs> = None;
     // The application window of a desktop stand with `[stand] window` (its pid).
     let mut app_window: Option<u32> = None;
     // When the window started (epoch seconds): times of blocked calls.
     let mut window_epoch = epoch_now();
-    let session = if let Some(kind) = desktop.as_deref() {
+    let session = if let (Some(kind), true) = (desktop.as_deref(), a.vm_guest) {
+        let (guard, at) = LiveA11y::connect()?;
+        live_a11y = Some(guard);
+        let (session, procs) = start_guest_desktop(a, &scen.stand, path, kind, at, &mut journal)?;
+        guest_procs = Some(procs);
+        session
+    } else if let Some(kind) = desktop.as_deref() {
         // What the desktop needs; without it the scenario is skipped, not failed.
         let mut lacking = ds::missing(&ds::programs(kind), &|p| which(p).is_some());
+        if ds::SESSION_KINDS.contains(&kind) {
+            lacking.push(format!(
+                "a {kind} session (the desktop of a [stand] vm machine)"
+            ));
+        }
         // A web page is shown by the application's wallpaper host; a
         // Wallpaper Engine wallpaper — by the waywallen daemon.
         let web_host = match &scen.stand.web_page {
@@ -8376,9 +9152,13 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             a.window.display(),
             language.as_deref().unwrap_or("as the session")
         ));
-        let (bus, pid, win) = find_app(&at, Some(owner), None, Duration::from_secs(60)).ok_or(
-            "the app window did not appear on the accessibility bus in 60 s (see window.log)",
-        )?;
+        let (bus, pid, win) = find_app(&at, Some(owner), None, Duration::from_secs(60))
+            .ok_or_else(|| {
+                format!(
+                    "the app window did not appear on the accessibility bus in 60 s (see window.log){}",
+                    missing_bridge_hint(owner)
+                )
+            })?;
         if !a.keep_size {
             journal.line(&format!(
                 "stand: {}",
@@ -8391,7 +9171,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     std::thread::sleep(scen.settle.max(Duration::from_secs(2)));
     // Live, the robot attaches to the window that runs: the person's own,
     // the package's kind.
-    let window_kind = if a.live {
+    let window_kind = if a.live && !a.vm_guest {
         sc::WindowKind::Package
     } else {
         sc::WindowKind::of_window(&a.window)
@@ -8414,7 +9194,12 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         },
         out: a.out.clone(),
         live: a.live,
-        display: stand.as_ref().map(|s| s.display.clone()),
+        // Inside a VM stand the guest's whole screen is the stand's.
+        display: stand
+            .as_ref()
+            .map(|s| s.display.clone())
+            .or_else(|| a.vm_guest.then(|| std::env::var("DISPLAY").ok()).flatten()),
+        vm_guest: a.vm_guest,
         blocked_log: stand.as_ref().map(|s| s.blocked_log.clone()),
         blocked_seen: 0,
         blocked_stops: sc::blocked_call_stops(&scen.stand, a.live),
@@ -8439,6 +9224,10 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         prev_step_started: None,
         lock_releases: stand.as_ref().map(|s| s.released.clone()),
         started_epoch: window_epoch,
+        procs: stand
+            .as_ref()
+            .map(|st| st.procs.clone())
+            .or_else(|| guest_procs.as_ref().map(|g| g.0.clone())),
         dirs: match &stand {
             Some(st) => stand_dirs(&st.profile),
             None => sc::StandDirs::live(&std::env::var("HOME").unwrap_or_default(), |k| {
@@ -8462,8 +9251,8 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     for (i, s) in scen.steps.iter().enumerate() {
         let n = i + 1;
         let skip = match s.only {
-            Only::Stand if a.live => Some("stand only"),
-            Only::Live if !a.live => Some("live only"),
+            Only::Stand if a.live && !a.vm_guest => Some("stand only"),
+            Only::Live if !a.live || a.vm_guest => Some("live only"),
             _ => None,
         };
         let outcome = match skip {
@@ -8583,7 +9372,8 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     let late = run.password_prompt();
     // `[stand] warnings`: the window's whole output, judged once at the end.
     let mut warnings_line = None;
-    if let (Some(mode), false) = (scen.stand.warnings.as_deref(), a.live || stand.is_none()) {
+    let own_window_log = a.vm_guest || !(a.live || stand.is_none());
+    if let (Some(mode), true) = (scen.stand.warnings.as_deref(), own_window_log) {
         let found = window_warnings(&a.out, 0, &scen.stand.warnings_allow);
         if found.is_empty() {
             warnings_line = Some("window output: no toolkit warnings".to_string());
@@ -8631,7 +9421,9 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     let _ = writeln!(
         r,
         "mode: {}",
-        if a.live {
+        if a.vm_guest {
+            "inside a VM stand (the guest's live session, its whole screen)"
+        } else if a.live {
             "LIVE session"
         } else {
             "stand (Xvfb, own buses and HOME)"
@@ -8798,6 +9590,11 @@ fn run_all(a: &Args, dir: &Path, args: &[String]) -> i32 {
             _ => pass.push(k.clone()),
         }
     }
+    // The machines of `[stand] vm` boot only when asked for: a whole run
+    // takes the same scenarios on this machine's stand.
+    if !a.with_vm {
+        pass.push("--no-vm".into());
+    }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(app().tool_name()));
     let mut results = Vec::new();
     for (i, file) in names.iter().enumerate() {
@@ -8851,7 +9648,7 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
             }
             let r = app().tool_name();
             eprintln!(
-                "usage: {r} [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       {r} --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--live {}]\n       {r} --all[=DIR] [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH]",
+                "usage: {r} [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       {r} --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--live {}] [--no-vm] [--vm-wait S]\n       {r} --all[=DIR] [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--with-vm]",
                 sc::LIVE_CONFIRM_FLAG
             );
             std::process::exit(2);
@@ -8901,6 +9698,13 @@ mod tests {
         assert!(!window_clips_flat_item((900, 900, 200, 40), win));
         // No place at all (an item hidden with visible: false).
         assert!(!window_clips_flat_item((100, 900, 0, 0), win));
+    }
+
+    #[test]
+    fn a_qt_without_the_bridge_is_told_apart() {
+        assert!(has_atspi_bridge(b"..\0org.a11y.Bus\0.."));
+        assert!(!has_atspi_bridge(b"org.gnome.desktop.a11y.interface"));
+        assert!(!has_atspi_bridge(b""));
     }
 
     #[test]

@@ -18,6 +18,12 @@
 /// The desktops the stand can raise.
 pub const DESKTOP_KINDS: &[&str] = &["mate"];
 
+/// The desktops of a virtual machine's live session (`[stand] vm` with
+/// `desktop = "cinnamon"`): the robot inside the guest raises nothing, the
+/// session's own window manager and desktop window are the stand's; it only
+/// starts the waywallen daemon and the display client there.
+pub const SESSION_KINDS: &[&str] = &["cinnamon"];
+
 /// Programs a desktop stand of `kind` needs (looked up in PATH). A machine
 /// without one of them (a CI image with no MATE) skips the scenario.
 pub fn programs(kind: &str) -> Vec<&'static str> {
@@ -65,6 +71,7 @@ pub fn settings(kind: &str) -> Vec<(&'static str, &'static str, &'static str)> {
 pub fn current_desktop(kind: &str) -> &'static str {
     match kind {
         "mate" => "MATE",
+        "cinnamon" => "X-Cinnamon",
         _ => "X-Generic",
     }
 }
@@ -94,6 +101,7 @@ pub const DESKTOP_DATA_LIMIT: u64 = 2 << 30;
 pub fn desktop_exe(kind: &str) -> &'static str {
     match kind {
         "mate" => "caja",
+        "cinnamon" => "nemo-desktop",
         _ => "",
     }
 }
@@ -101,13 +109,60 @@ pub fn desktop_exe(kind: &str) -> &'static str {
 /// A display manifest (`$XDG_DATA_HOME/waywallen/displays/<name>.toml`): the
 /// daemon starts `bin` as the display client of an X11 desktop of `kind`.
 /// Its priority is above the built-in backends, so the stand decides which
-/// client runs (the released one or a build with a fix).
-pub fn display_manifest(bin: &str, kind: &str) -> String {
+/// client runs (the released one or a build with a fix). `external`
+/// (`[stand] display_spawn = "stand"`): the daemon starts nothing, the
+/// client is started by the stand and outlives the daemon.
+pub fn display_manifest(bin: &str, kind: &str, external: bool) -> String {
     format!(
-        "[display]\nname = \"x11\"\nbin = {}\nde = [{}]\npriority = 50\nrequires = [\"x11\"]\n",
+        "[display]\nname = \"x11\"\nbin = {}\nde = [{}]\npriority = 50\nrequires = [\"x11\"]\nspawn = \"{}\"\n",
         toml_string(bin),
-        toml_string(kind)
+        toml_string(&manifest_de(kind)),
+        if external { "external" } else { "daemon" }
     )
+}
+
+/// The `de` token of a display manifest for a desktop of `kind`: the first
+/// token of its `XDG_CURRENT_DESKTOP`, lower-cased, as the daemon matches it
+/// (`x-cinnamon`).
+pub fn manifest_de(kind: &str) -> String {
+    match current_desktop(kind) {
+        "X-Generic" => kind.to_string(),
+        d => d.to_ascii_lowercase(),
+    }
+}
+
+/// The settings that give a VM session's desktop its own plain background
+/// (`[stand] background`), what shows when no wallpaper window covers it:
+/// on Cinnamon the background Muffin paints itself.
+pub fn session_background(kind: &str, rgb: [u8; 3]) -> Vec<(&'static str, &'static str, String)> {
+    let colour = format!("'#{:02x}{:02x}{:02x}'", rgb[0], rgb[1], rgb[2]);
+    match kind {
+        "cinnamon" => vec![
+            (
+                "org.cinnamon.desktop.background",
+                "picture-options",
+                "'none'".into(),
+            ),
+            (
+                "org.cinnamon.desktop.background",
+                "color-shading-type",
+                "'solid'".into(),
+            ),
+            ("org.cinnamon.desktop.background", "primary-color", colour),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// The command line of a display client the stand starts itself
+/// (`[stand] display_spawn = "stand"`): the daemon's display socket in the
+/// stand's runtime folder, as the daemon would pass it.
+pub fn stand_client_argv(client: &str, runtime: &str) -> Vec<String> {
+    vec![
+        client.to_string(),
+        "--socket".into(),
+        format!("{}/waywallen/display.sock", runtime.trim_end_matches('/')),
+    ]
 }
 
 /// `display_client = "packaged"` / `--display-client packaged`: the display
@@ -381,7 +436,7 @@ mod tests {
 
     #[test]
     fn the_manifest_names_the_client() {
-        let m = display_manifest("/home/a b/waywallen-x11", "mate");
+        let m = display_manifest("/home/a b/waywallen-x11", "mate", false);
         let v: toml::Value = toml::from_str(&m).unwrap();
         assert_eq!(
             v["display"]["bin"].as_str(),
@@ -389,10 +444,40 @@ mod tests {
         );
         assert_eq!(v["display"]["de"][0].as_str(), Some("mate"));
         assert_eq!(v["display"]["requires"][0].as_str(), Some("x11"));
+        assert_eq!(v["display"]["spawn"].as_str(), Some("daemon"));
         // A quote in the path stays inside the string.
-        let m = display_manifest("/x\"y", "mate");
+        let m = display_manifest("/x\"y", "mate", false);
         let v: toml::Value = toml::from_str(&m).unwrap();
         assert_eq!(v["display"]["bin"].as_str(), Some("/x\"y"));
+    }
+
+    #[test]
+    fn a_cinnamon_session_is_matched_as_the_daemon_reads_it() {
+        let m = display_manifest("/c/waywallen-x11", "cinnamon", false);
+        let v: toml::Value = toml::from_str(&m).unwrap();
+        assert_eq!(v["display"]["de"][0].as_str(), Some("x-cinnamon"));
+        assert_eq!(manifest_de("mate"), "mate");
+        assert_eq!(desktop_exe("cinnamon"), "nemo-desktop");
+        let bg = session_background("cinnamon", [0x20, 0x80, 0x80]);
+        assert!(bg
+            .iter()
+            .any(|(_, k, v)| *k == "primary-color" && v == "'#208080'"));
+        assert!(session_background("mate", [0, 0, 0]).is_empty());
+    }
+
+    #[test]
+    fn a_client_of_the_stand_is_external_to_the_daemon() {
+        let m = display_manifest("/c/waywallen-x11", "mate", true);
+        let v: toml::Value = toml::from_str(&m).unwrap();
+        assert_eq!(v["display"]["spawn"].as_str(), Some("external"));
+        assert_eq!(
+            stand_client_argv("/c/waywallen-x11", "/run/stand/"),
+            [
+                "/c/waywallen-x11",
+                "--socket",
+                "/run/stand/waywallen/display.sock"
+            ]
+        );
     }
 
     fn picture(w: u32, h: u32, opaque: &[(i32, i32, i32, i32)]) -> Vec<u8> {
