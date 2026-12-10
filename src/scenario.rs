@@ -369,7 +369,9 @@ pub fn outcome_word(code: i32) -> &'static str {
 /// where its report is) and the exit code of the whole run: 0 only when
 /// every scenario passed; otherwise the most telling one of them — a bad
 /// scenario (2) before a stand that did not start (1) before a password
-/// prompt (4) before a failed step (3). There are no scenarios — 2.
+/// prompt (4) before a failed step (3). There are no scenarios — 2. Every
+/// scenario skipped (nothing ran at all) — [`SKIPPED_CODE`]: a run that
+/// checked nothing is not a pass.
 pub fn all_summary(results: &[(String, i32, String)]) -> (String, i32) {
     use std::fmt::Write as _;
     let mut out = String::from("== All scenarios ==\n");
@@ -393,6 +395,8 @@ pub fn all_summary(results: &[(String, i32, String)]) -> (String, i32) {
     );
     let code = if results.is_empty() {
         2
+    } else if skipped == results.len() {
+        SKIPPED_CODE
     } else {
         [2, 1, 4]
             .into_iter()
@@ -633,6 +637,32 @@ pub struct StandConfig {
     /// (`do = "tray"`). See [`crate::tray`].
     #[serde(default)]
     pub tray: bool,
+    /// A compositor session INSTEAD of the application window (`session =
+    /// "sway-systemd"`, [`crate::session_stand::SESSION_KINDS`]): its own
+    /// `systemd --user` manager and session bus, a headless compositor started
+    /// the way the kind names, the stand's HOME. Before the session starts
+    /// the stand runs the application's [`StandConfig::sync_args`] in the
+    /// session's environment (the application writes its autostart files by
+    /// its own rules); the steps count what started (`starts`), run the
+    /// application (`run`), read notifications and the clipboard.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Session stand: seconds the session runs before the first step
+    /// (default [`crate::session_stand::DEFAULT_SESSION_WAIT_S`]); whole
+    /// seconds.
+    #[serde(default)]
+    pub session_wait: Option<u32>,
+    /// Session stand: arguments the application is started with before the
+    /// session (empty: not started). Rexon: `["--autostart-sync"]`.
+    #[serde(default)]
+    pub sync_args: Vec<String>,
+    /// Session stand: desktop ids (`rexon` for `~/.config/autostart/rexon.desktop`)
+    /// whose PROGRAM is swapped for a beacon after the sync — in the record's
+    /// `Exec=` and in the application's managed blocks of the compositor
+    /// configs; arguments, guards and units stay as the application wrote
+    /// them. The beacon writes down every start (`starts`).
+    #[serde(default)]
+    pub beacon: Vec<String>,
     /// The stand is a virtual machine (`vm = "lmde"`): the machine described
     /// in `<vms>/lmde/brighella-vm.toml` boots its live session and the
     /// robot runs the scenario inside it ([`crate::vm_stand`]). `--no-vm`
@@ -1361,11 +1391,34 @@ struct RawStep {
     /// submenu, then its entry).
     #[serde(default)]
     menu: OneOrMany,
+    /// `file`: texts the file must NOT hold (an old line a migration removes).
+    #[serde(default)]
+    lacks: Vec<String>,
+    /// `starts`: the desktop id of the program.
+    #[serde(default)]
+    program: Option<String>,
+    /// `starts`: how many starts; `run`: the exit code.
+    #[serde(default)]
+    expect: Option<i64>,
+    /// `starts`: every start went this way (`unit`, `direct`).
+    #[serde(default)]
+    how: Option<String>,
+    /// `run`: the application's arguments.
+    #[serde(default)]
+    args: Vec<String>,
+    /// `run`: do not wait for the application (it waits for a notification);
+    /// `guest_run`: start the command and go on, it keeps running (a screen
+    /// reader, a recorder) until the run ends.
+    #[serde(default)]
+    background: bool,
     /// `file`, `desktop_entry`: the file — `~/…`, `$XDG_{CONFIG,DATA,CACHE,
     /// STATE}_HOME/…` (the window's own folders) or an absolute path; a `*`
     /// in the last part matches any run of characters.
     #[serde(default)]
     path: Option<String>,
+    /// `guest_run`: the shell command run in the VM stand's guest (`sh -c`).
+    #[serde(default)]
+    command: Option<String>,
 }
 
 /// `area = { x = 600, y = 300, w = 400, h = 200 }`: screen pixels.
@@ -1873,13 +1926,26 @@ pub enum Action {
     },
     /// A file the window wrote (or removed): it exists — every match of a
     /// `*` counts, at least `min_count` (default 1) holding every text of
-    /// `contains` — or, with `gone`, nothing matches `path`. Polled within
-    /// the step's timeout.
+    /// `contains` and none of `lacks` — or, with `gone`, nothing matches
+    /// `path`. Polled within the step's timeout.
     File {
         path: String,
         contains: Vec<String>,
         gone: bool,
         min_count: Option<usize>,
+        lacks: Vec<String>,
+    },
+    /// A shell command in the guest of a VM stand (`[stand] vm`): what the
+    /// application is judged by from outside — a screen reader started
+    /// before it, its speech log read after. It passes when `sh -c` exits
+    /// with 0 within the step's timeout and its output (stdout and stderr)
+    /// holds every text of `contains`; with `background` it is only started
+    /// and keeps running until the run ends. Outside a guest (`--no-vm`) the
+    /// step is skipped: the command is for the guest, never this machine.
+    GuestRun {
+        command: String,
+        contains: Vec<String>,
+        background: bool,
     },
     /// A `.desktop` file as a menu reads it: every match of `path` has the
     /// `keys` (and, with `language`, their translations), its `Exec` starts
@@ -1933,6 +1999,41 @@ pub enum Action {
     /// the minimized window back.
     Minimize {
         restore: bool,
+    },
+    /// Session stand: the beacon of the desktop id `program` started
+    /// `expect` times (`how`: every start went that way — `unit`, `direct`).
+    Starts {
+        program: String,
+        expect: u32,
+        how: Option<String>,
+    },
+    /// Session stand: the application run in the session with `args`;
+    /// `expect` — its exit code, `contains` — words of its output.
+    /// `background`: not waited for (it waits for a notification button).
+    RunApp {
+        args: Vec<String>,
+        expect: Option<i32>,
+        contains: Vec<String>,
+        background: bool,
+        /// Another program of the session instead of the application
+        /// (`/bin/sh` with `args = ["-c", "…"]`); `{app}`, `{home}`,
+        /// `{config}`, `{data}`… in the arguments are filled in.
+        program: Option<String>,
+    },
+    /// Session stand: a notification whose title and text hold every word of
+    /// `contains` came to the stand's notification service; `press` — the
+    /// action key the stand then "clicks" (`ActionInvoked`). On the guest's
+    /// own desktop (`session = "here"`) the notification is looked for on
+    /// the screen (the desktop shell's accessibility tree) and `name` — the
+    /// button's label, any of — is pressed there, as a person does.
+    Notification {
+        contains: Vec<String>,
+        press: Option<String>,
+        button: Vec<String>,
+    },
+    /// Session stand: the clipboard of the session holds every word.
+    Clipboard {
+        contains: Vec<String>,
     },
 }
 
@@ -2424,6 +2525,64 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 .to_string(),
         );
     }
+    if let Some(k) = raw.stand.session.as_deref() {
+        if !crate::session_stand::kind_ok(k) {
+            return Err(format!(
+                "scenario: [stand] session = \"{k}\" ({}, or login:<command> in a VM stand)",
+                crate::session_stand::SESSION_KINDS.join(", ")
+            ));
+        }
+        if desktop.is_some()
+            || raw.stand.tray
+            || !raw.stand.share.is_empty()
+            || !raw.stand.store_items.is_empty()
+        {
+            return Err(
+                "scenario: [stand] session: no desktop, tray, share or store_item".to_string(),
+            );
+        }
+        for b in &raw.stand.beacon {
+            let (b, block) = crate::session_stand::beacon_spec(b);
+            if block.is_some_and(|m| m.trim().is_empty() || m.contains(char::is_whitespace)) {
+                return Err(format!(
+                    "scenario: [stand] beacon \"{b}@…\": the block name is one word"
+                ));
+            }
+            if b.is_empty()
+                || !b
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.@".contains(c))
+            {
+                return Err(format!(
+                    "scenario: [stand] beacon \"{b}\" is not a desktop id"
+                ));
+            }
+        }
+        const SESSION_STEPS: &[&str] = &[
+            "starts",
+            "run",
+            "notification",
+            "clipboard",
+            "sleep",
+            "note",
+            "file",
+        ];
+        for (i, r) in raw.steps.iter().enumerate() {
+            if !SESSION_STEPS.contains(&r.kind.as_str()) {
+                return Err(format!(
+                    "step {}: do = \"{}\" needs the application window; a session stand has {}",
+                    i + 1,
+                    r.kind,
+                    SESSION_STEPS.join(", ")
+                ));
+            }
+        }
+    } else if raw.stand.session_wait.is_some()
+        || !raw.stand.sync_args.is_empty()
+        || !raw.stand.beacon.is_empty()
+    {
+        return Err("scenario: [stand] session_wait, sync_args and beacon are for a session stand (session = ...)".to_string());
+    }
     let with_window = desktop.is_some() && raw.stand.window;
     let default_timeout = Duration::from_secs_f64(DEFAULT_TIMEOUT_S);
     let mut steps = Vec::new();
@@ -2855,13 +3014,16 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     return Err(format!("step {n} ({}): looks at a file; give path{}", r.kind, if r.kind == "file" { ", contains, gone, min_count" } else { ", names, language" }));
                 }
                 if r.kind == "file" {
-                    if r.gone && (!target.contains.is_empty() || r.min_count.is_some()) {
+                    if r.gone && (!target.contains.is_empty() || r.min_count.is_some() || !r.lacks.is_empty()) {
                         return Err(format!("step {n} (file): gone means no such file; contains and min_count judge files that are there"));
                     }
                     if r.min_count == Some(0) {
                         return Err(format!("step {n} (file): min_count is at least 1 (gone = true: none)"));
                     }
-                    Action::File { path, contains: target.contains.clone(), gone: r.gone, min_count: r.min_count }
+                    if r.lacks.iter().any(|l| l.trim().is_empty()) {
+                        return Err(format!("step {n} (file): an empty entry in lacks"));
+                    }
+                    Action::File { path, contains: target.contains.clone(), gone: r.gone, min_count: r.min_count, lacks: r.lacks.clone() }
                 } else {
                     if !target.contains.is_empty() || r.gone {
                         return Err(format!("step {n} (desktop_entry): give path, names (the keys), language"));
@@ -2876,6 +3038,26 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     }
                     Action::DesktopEntry { path, keys, language: r.language.clone(), except: r.except.clone() }
                 }
+            }
+            "guest_run" => {
+                let command = r.command.clone().unwrap_or_default();
+                if command.trim().is_empty() {
+                    return Err(format!("step {n} (guest_run): needs command"));
+                }
+                if raw.stand.vm.is_none() {
+                    return Err(format!(
+                        "step {n} (guest_run): runs in the guest of a VM stand; the scenario has no [stand] vm"
+                    ));
+                }
+                if !target.name.is_empty() || !target.role.is_empty() || !target.inside.is_empty() || r.window.is_some() {
+                    return Err(format!("step {n} (guest_run): runs a command; give command, contains, background"));
+                }
+                if r.background && !target.contains.is_empty() {
+                    return Err(format!(
+                        "step {n} (guest_run): a background command is not waited for; contains judges a command that ends"
+                    ));
+                }
+                Action::GuestRun { command, contains: target.contains.clone(), background: r.background }
             }
             "tray" => {
                 if !raw.stand.tray {
@@ -2941,6 +3123,56 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 }
                 Action::Called { contains, gone: r.gone, after_lock: r.after_lock.clone() }
             }
+            "starts" | "run" | "notification" | "clipboard" => {
+                if raw.stand.session.is_none() {
+                    return Err(format!("step {n} ({}): needs a session stand ([stand] session = ...)", r.kind));
+                }
+                // `name` of a notification: its button's label on the guest's own desktop.
+                let name_ok = r.kind == "notification" && raw.stand.session.as_deref() == Some(crate::session_stand::HERE);
+                if (!target.name.is_empty() && !name_ok) || !target.role.is_empty() || !target.inside.is_empty() || r.window.is_some() {
+                    return Err(format!("step {n} ({}): a session step has no window elements (no name, role, in, window; a notification's name only with session = \"here\")", r.kind));
+                }
+                match r.kind.as_str() {
+                    "starts" => {
+                        let program = r.program.clone().filter(|p| !p.trim().is_empty()).ok_or_else(|| format!("step {n} (starts): needs program (a desktop id)"))?;
+                        if !raw.stand.beacon.iter().any(|b| crate::session_stand::beacon_spec(b).0 == program) {
+                            return Err(format!("step {n} (starts): program \"{program}\" is not in [stand] beacon"));
+                        }
+                        let expect = r.expect.ok_or_else(|| format!("step {n} (starts): needs expect (how many starts)"))?;
+                        if !(0..=100).contains(&expect) {
+                            return Err(format!("step {n} (starts): expect = {expect}: 0…100"));
+                        }
+                        if let Some(h) = &r.how {
+                            if h != "unit" && h != "direct" {
+                                return Err(format!("step {n} (starts): how = \"{h}\" (unit, direct)"));
+                            }
+                        }
+                        Action::Starts { program, expect: expect as u32, how: r.how.clone() }
+                    }
+                    "run" => {
+                        if r.args.is_empty() {
+                            return Err(format!("step {n} (run): needs args (the application's arguments)"));
+                        }
+                        if r.background && r.expect.is_some() {
+                            return Err(format!("step {n} (run): background is not waited for: no expect"));
+                        }
+                        Action::RunApp {
+                            args: r.args.clone(),
+                            expect: r.expect.map(|e| e as i32),
+                            contains: target.contains.clone(),
+                            background: r.background,
+                            program: r.program.clone().filter(|p| !p.trim().is_empty()),
+                        }
+                    }
+                    "notification" => Action::Notification { contains: target.contains.clone(), press: r.key.clone(), button: target.name.clone() },
+                    _ => {
+                        if target.contains.is_empty() {
+                            return Err(format!("step {n} (clipboard): needs contains"));
+                        }
+                        Action::Clipboard { contains: target.contains.clone() }
+                    }
+                }
+            }
             "minimize" | "restore" => {
                 if !with_window {
                     return Err(format!("step {n} ({}): needs a desktop stand with window = true", r.kind));
@@ -2949,7 +3181,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, rows, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, accessible, scroll, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, rows, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, accessible, scroll, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run)"
                 ))
             }
         };
@@ -3042,6 +3274,18 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         }
         if !matches!(action, Action::Tray { .. }) && !r.menu.list().is_empty() {
             return Err(format!("step {n} ({}): menu is only for tray", r.kind));
+        }
+        if !matches!(action, Action::GuestRun { .. }) && r.command.is_some() {
+            return Err(format!(
+                "step {n} ({}): command is only for guest_run",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::GuestRun { .. } | Action::RunApp { .. }) && r.background {
+            return Err(format!(
+                "step {n} ({}): background is only for guest_run and run",
+                r.kind
+            ));
         }
         if !matches!(action, Action::File { .. } | Action::DesktopEntry { .. }) && r.path.is_some()
         {
@@ -3262,6 +3506,10 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 | Action::NoWarnings { .. }
                 | Action::Relaunch { .. }
                 | Action::Tray { .. }
+                | Action::Starts { .. }
+                | Action::RunApp { .. }
+                | Action::Notification { .. }
+                | Action::Clipboard { .. }
         );
         let only = match r.only.as_deref() {
             // Golden pictures are taken on the stand (its screen, fonts and
@@ -3466,6 +3714,24 @@ fn default_label(a: &Action) -> String {
                 format!("the file {path} has \"{}\"", contains.join("\" + \""))
             }
         }
+        Action::GuestRun {
+            command,
+            background,
+            ..
+        } => {
+            let line = command.lines().next().unwrap_or_default();
+            let short: String = line.chars().take(60).collect();
+            let more = if short.len() < command.trim_end().len() {
+                "…"
+            } else {
+                ""
+            };
+            if *background {
+                format!("in the guest, start: {short}{more}")
+            } else {
+                format!("in the guest: {short}{more}")
+            }
+        }
         Action::DesktopEntry { path, language, .. } => format!(
             "the shortcut {path}{}",
             language
@@ -3473,6 +3739,32 @@ fn default_label(a: &Action) -> String {
                 .map(|l| format!(" ({l})"))
                 .unwrap_or_default()
         ),
+        Action::Starts {
+            program,
+            expect,
+            how,
+        } => format!(
+            "{program} started {expect} time(s){}",
+            how.as_deref()
+                .map(|h| format!(", by {h}"))
+                .unwrap_or_default()
+        ),
+        Action::RunApp { args, program, .. } => format!(
+            "run {} {}",
+            program.clone().unwrap_or_else(|| app().name().to_string()),
+            args.join(" ")
+        ),
+        Action::Notification {
+            contains, press, ..
+        } => format!(
+            "notification «{}»{}",
+            contains.join(" … "),
+            press
+                .as_deref()
+                .map(|k| format!(", press {k}"))
+                .unwrap_or_default()
+        ),
+        Action::Clipboard { contains } => format!("clipboard has «{}»", contains.join("», «")),
         Action::Tray { item, menu, names } => {
             let which = if item.is_empty() {
                 "the tray icon".to_string()
@@ -8542,6 +8834,18 @@ except = ["Restore"]
     }
 
     #[test]
+    fn all_scenarios_skipped_is_not_a_pass() {
+        let r = |name: &str, code: i32| (name.to_string(), code, format!("{name}/report.txt"));
+        let (text, code) = all_summary(&[r("uwsm", SKIPPED_CODE), r("dex", SKIPPED_CODE)]);
+        assert_eq!(code, SKIPPED_CODE, "{text}");
+        assert!(text.contains("passed: 0 of 2"), "{text}");
+        assert_eq!(all_summary(&[r("uwsm", SKIPPED_CODE)]).1, SKIPPED_CODE);
+        // One that ran decides as before.
+        assert_eq!(all_summary(&[r("a", 0), r("uwsm", SKIPPED_CODE)]).1, 0);
+        assert_eq!(all_summary(&[r("a", 1), r("uwsm", SKIPPED_CODE)]).1, 1);
+    }
+
+    #[test]
     fn stand_fakes_are_checked() {
         let base = "name = \"x\"\n[[step]]\ndo = \"shot\"\n";
         let with = |stand: &str| parse(&format!("{base}{stand}"));
@@ -8829,6 +9133,80 @@ mod stand_system_tests {
         parse(&format!("name = \"t\"\n[stand]\n{stand_body}{steps}"))
     }
 
+    #[test]
+    fn a_session_stand_has_its_own_steps() {
+        let stand = "session = \"sway-systemd\"\nsync_args = [\"--autostart-sync\"]\nbeacon = [\"rexon@rexon:tray\"]\nsession_wait = 20\n";
+        let steps = "\n[[step]]\ndo = \"starts\"\nprogram = \"rexon\"\nexpect = 1\nhow = \"unit\"\n\
+                     \n[[step]]\ndo = \"run\"\nargs = [\"--autostart-check\", \"--notify\"]\nbackground = true\n\
+                     \n[[step]]\ndo = \"notification\"\ncontains = \"Autostart of\"\nkey = \"copy\"\n\
+                     \n[[step]]\ndo = \"clipboard\"\ncontains = [\"Starts:\"]\n\
+                     \n[[step]]\ndo = \"file\"\npath = \"$XDG_CONFIG_HOME/autostart/rexon.desktop\"\nlacks = [\"NotShowIn=sway;\"]\n";
+        let s = with_steps(stand, steps).unwrap();
+        assert_eq!(s.stand.session.as_deref(), Some("sway-systemd"));
+        assert_eq!(
+            s.steps[0].action,
+            Action::Starts {
+                program: "rexon".into(),
+                expect: 1,
+                how: Some("unit".into())
+            }
+        );
+        assert_eq!(s.steps[0].only, Only::Stand);
+        assert!(matches!(
+            &s.steps[1].action,
+            Action::RunApp {
+                background: true,
+                expect: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            s.steps[2].action,
+            Action::Notification {
+                contains: vec!["Autostart of".into()],
+                press: Some("copy".into()),
+                button: Vec::new(),
+            }
+        );
+        assert!(
+            matches!(&s.steps[4].action, Action::File { lacks, .. } if lacks == &vec!["NotShowIn=sway;".to_string()])
+        );
+
+        let e = |st: &str, sp: &str| with_steps(st, sp).unwrap_err();
+        assert!(e(
+            "",
+            "\n[[step]]\ndo = \"starts\"\nprogram = \"rexon\"\nexpect = 1\n"
+        )
+        .contains("needs a session stand"));
+        assert!(e(stand, "\n[[step]]\ndo = \"press\"\nname = \"OK\"\n")
+            .contains("needs the application window"));
+        assert!(e(
+            stand,
+            "\n[[step]]\ndo = \"starts\"\nprogram = \"conky\"\nexpect = 1\n"
+        )
+        .contains("not in [stand] beacon"));
+        assert!(e(
+            stand,
+            "\n[[step]]\ndo = \"starts\"\nprogram = \"rexon\"\nexpect = 1\nhow = \"dbus\"\n"
+        )
+        .contains("how ="));
+        assert!(e(
+            "session = \"gnome\"\n",
+            "\n[[step]]\ndo = \"sleep\"\nseconds = 1\n"
+        )
+        .contains("session = \"gnome\""));
+        assert!(e(
+            "beacon = [\"rexon\"]\n",
+            "\n[[step]]\ndo = \"sleep\"\nseconds = 1\n"
+        )
+        .contains("for a session stand"));
+        assert!(e(
+            stand,
+            "\n[[step]]\ndo = \"run\"\nargs = [\"x\"]\nbackground = true\nexpect = 0\n"
+        )
+        .contains("background"));
+    }
+
     const LOCK: &str = "expect_blocked = true\n[[stand.hold_lock]]\npath = \"/var/lib/dpkg/lock-frontend\"\nseconds = 20\nafter = \"Install\"\n";
     const PRESS: &str = "\n[[step]]\ndo = \"press\"\nname = \"Install\"\nlabel = \"Install\"\n";
 
@@ -9023,7 +9401,8 @@ mod stand_system_tests {
                 path: "~/.local/share/applications/rexon*.desktop".into(),
                 contains: vec!["Exec=".into()],
                 gone: false,
-                min_count: None
+                min_count: None,
+                lacks: vec![]
             }
         );
         assert_eq!(s.steps[0].only, Only::Both);
@@ -9054,6 +9433,42 @@ mod stand_system_tests {
         }
         let stray = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\npath = \"~/x\"\n";
         assert!(with_steps("", stray).unwrap_err().contains("only for file"));
+    }
+
+    #[test]
+    fn guest_run_is_a_command_for_the_vm_guest_only() {
+        let vm = "vm = \"lmde\"\n";
+        let run = "\n[[step]]\ndo = \"guest_run\"\ncommand = \"grep -q Rexon /tmp/x\"\ncontains = \"ok\"\n";
+        let s = with_steps(vm, run).unwrap();
+        assert_eq!(
+            s.steps[0].action,
+            Action::GuestRun {
+                command: "grep -q Rexon /tmp/x".into(),
+                contains: vec!["ok".into()],
+                background: false
+            }
+        );
+        assert_eq!(s.steps[0].label, "in the guest: grep -q Rexon /tmp/x");
+        let bg =
+            "\n[[step]]\ndo = \"guest_run\"\ncommand = \"orca --replace\"\nbackground = true\n";
+        assert_eq!(
+            with_steps(vm, bg).unwrap().steps[0].label,
+            "in the guest, start: orca --replace"
+        );
+        // Not on this machine: a scenario without a VM refuses the step.
+        assert!(with_steps("", run).unwrap_err().contains("[stand] vm"));
+        let empty = "\n[[step]]\ndo = \"guest_run\"\ncommand = \" \"\n";
+        assert!(with_steps(vm, empty).unwrap_err().contains("needs command"));
+        let waited = "\n[[step]]\ndo = \"guest_run\"\ncommand = \"x\"\nbackground = true\ncontains = \"y\"\n";
+        assert!(with_steps(vm, waited)
+            .unwrap_err()
+            .contains("not waited for"));
+        let named = "\n[[step]]\ndo = \"guest_run\"\ncommand = \"x\"\nname = \"Install\"\n";
+        assert!(with_steps(vm, named).is_err());
+        let stray = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\ncommand = \"y\"\n";
+        assert!(with_steps(vm, stray)
+            .unwrap_err()
+            .contains("only for guest_run"));
     }
 
     #[test]

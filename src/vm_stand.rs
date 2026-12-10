@@ -126,6 +126,7 @@ pub struct VmSpec {
     pub settle_seconds: u64,
     /// The keys that open a terminal in the session (`ctrl+alt+t`), one
     /// combination per entry, QEMU key names joined with `+`.
+    #[serde(default)]
     pub terminal: Vec<String>,
     /// Shell commands run in the guest once the agent is there: the
     /// programs the robot needs (`xdotool`, ImageMagick's `import`,
@@ -153,6 +154,35 @@ pub struct VmSpec {
     /// package lists, and fetching them takes long on a slow line.
     #[serde(default)]
     pub debs: Option<String>,
+    /// Guest folders kept between boots (`/var/cache/libdnf5` with dnf's
+    /// `keepcache`): after the first `setup` that succeeds each is packed
+    /// into `<vm>/cache/<path with _>.tgz`; later boots unpack it before
+    /// `setup` — a slow line downloads packages and metadata once.
+    #[serde(default)]
+    pub cache: Vec<String>,
+    /// The machine boots to a text console with a shell already logged in
+    /// (an install ISO such as Arch's): the agent's line is typed there, no
+    /// terminal keys; a still screen counts without a desktop's colours.
+    #[serde(default)]
+    pub console: bool,
+}
+
+/// A shell function `s CMD…` that runs CMD as root in a guest: as is for
+/// root, `sudo -n` when it needs no password, else sudo with the empty
+/// password of a live session's user (`setup`, which may grant more, runs
+/// after the caches are unpacked).
+const AS_ROOT: &str = "s() { if [ \"$(id -u)\" = 0 ]; then \"$@\"; elif sudo -n true 2>/dev/null; then sudo -n \"$@\"; else echo | sudo -S -p '' \"$@\"; fi; };";
+
+/// The file of the machine's folder that keeps guest folder `guest`
+/// (`/var/cache/libdnf5` → `cache/var_cache_libdnf5.tgz`).
+pub fn cache_file(guest: &str) -> Option<String> {
+    let name: String = guest
+        .trim_matches('/')
+        .chars()
+        .map(|c| if c == '/' { '_' } else { c })
+        .collect();
+    (guest.starts_with('/') && !guest.contains("..") && plain_file_name(&name))
+        .then(|| format!("cache/{name}.tgz"))
 }
 
 fn default_memory() -> u32 {
@@ -284,9 +314,9 @@ pub fn parse_spec(text: &str) -> Result<VmSpec, String> {
             return Err(format!("{SPEC_FILE}: iso_sha256 is 64 hex digits"));
         }
     }
-    if s.terminal.is_empty() || s.terminal.iter().any(|k| qcodes(k).is_none()) {
+    if (s.terminal.is_empty() && !s.console) || s.terminal.iter().any(|k| qcodes(k).is_none()) {
         return Err(format!(
-            "{SPEC_FILE}: terminal = [\"ctrl+alt+t\"] (QEMU key names joined with +)"
+            "{SPEC_FILE}: terminal = [\"ctrl+alt+t\"] (QEMU key names joined with +), or console = true"
         ));
     }
     if !(256..=65536).contains(&s.memory) || !(1..=64).contains(&s.cpus) {
@@ -1126,6 +1156,8 @@ pub struct VmRun<'a> {
     /// How long a busy machine is waited for.
     pub wait: Duration,
     pub update_golden: bool,
+    /// The guest robot runs as root (a real login, `login:` sessions).
+    pub as_root: bool,
 }
 
 /// The folder of all machines.
@@ -1322,7 +1354,7 @@ pub fn run(r: &VmRun) -> Result<(String, i32), String> {
     if !Path::new("/dev/kvm").exists() {
         return skipped("no /dev/kvm on this machine".into(), &log);
     }
-    let Some(qemu) = std::env::var_os("PATH").and_then(|p| {
+    let Some(_qemu) = std::env::var_os("PATH").and_then(|p| {
         std::env::split_paths(&p)
             .map(|d| d.join("qemu-system-x86_64"))
             .find(|p| p.is_file())
@@ -1375,13 +1407,101 @@ pub fn run(r: &VmRun) -> Result<(String, i32), String> {
         robot.display()
     ));
 
-    let lock = match take_machine(&dir, &files, r.wait, &mut log) {
+    let mut m = match launch(r.vm, &dir, &spec, &files, r.wait, &mut log)? {
+        Launch::Up(m) => m,
+        Launch::Skip(why) => return skipped(why, &log),
+    };
+    let result = bring_up(&spec, &dir, r.out, &mut m, &mut log).and_then(|()| {
+        drive(
+            r,
+            &spec,
+            &m.run_dir,
+            &mut m.chan,
+            &mut log,
+            &robot,
+            &app_file,
+            &app_name,
+            is_package,
+            m.pkg.as_ref(),
+        )
+    });
+    // The last look before the machine goes down.
+    if let Some(q) = &mut m.vm.qmp {
+        let f = r.out.join("vm-final.png");
+        match q.screendump(&f) {
+            Ok(()) => log.line("last screen: vm-final.png"),
+            Err(e) => log.line(&format!("last screen: {e}")),
+        }
+    }
+    drop(m);
+    log.line("the machine is down");
+    let (guest_report, code) = match result {
+        Ok(v) => v,
+        Err(e) => {
+            log.line(&format!("FAILED: {e}"));
+            let mut rep = format!(
+                "VM stand \"{}\" ({}) — scenario {}\nthe stand could not be set up: {e}\n",
+                r.vm,
+                spec.name,
+                r.scenario.display()
+            );
+            for l in &log.lines {
+                let _ = writeln!(rep, "{l}");
+            }
+            return Ok((rep, 1));
+        }
+    };
+    let mut rep = format!(
+        "VM stand \"{}\": {} — the robot ran inside the machine (--vm-guest)\n",
+        r.vm, spec.name
+    );
+    for l in &log.lines {
+        let _ = writeln!(rep, "{l}");
+    }
+    rep.push('\n');
+    rep.push_str(&guest_report);
+    Ok((rep, code))
+}
+
+/// A machine the robot booted: its qemu, the channel, the lock.
+struct Booted {
+    run_dir: PathBuf,
+    // Field order: the qemu goes down before the lock is let go.
+    vm: OwnQemu,
+    chan: Channel,
+    /// The host's package cache, while the guest can reach it.
+    pkg: Option<crate::pkg_cache::Ready>,
+    _lock: std::fs::File,
+}
+
+enum Launch {
+    Up(Booted),
+    Skip(String),
+}
+
+/// Takes the machine and starts our qemu on it (up to its QMP).
+fn launch(
+    name: &str,
+    dir: &Path,
+    spec: &VmSpec,
+    files: &[PathBuf],
+    wait: Duration,
+    log: &mut Log,
+) -> Result<Launch, String> {
+    let qemu = std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("qemu-system-x86_64"))
+                .find(|p| p.is_file())
+        })
+        .ok_or("qemu-system-x86_64 not found")?;
+    let lock = match take_machine(dir, files, wait, log) {
         Ok(l) => l,
-        Err((true, why)) => return skipped(why, &log),
+        Err((true, why)) => return Ok(Launch::Skip(why)),
         Err((false, why)) => return Err(why),
     };
     if let (Some(iso), Some(sum)) = (&spec.iso, &spec.iso_sha256) {
-        check_iso(&dir, iso, sum, &mut log)?;
+        check_iso(dir, iso, sum, log)?;
     }
     // The package cache: up before the machine (an image to build, the
     // seed to hand over); a cache that cannot come up is said and skipped.
@@ -1433,12 +1553,12 @@ pub fn run(r: &VmRun) -> Result<(String, i32), String> {
     let _ = std::fs::remove_dir_all(&run_dir);
     std::fs::create_dir_all(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
 
-    let mut chan = Channel::start(&run_dir)?;
+    let chan = Channel::start(&run_dir)?;
     log.line(&format!(
         "channel on 127.0.0.1:{} (10.0.2.2 in the guest)",
         chan.port
     ));
-    let args = qemu_args(&spec, &dir, &run_dir, r.vm);
+    let args = qemu_args(spec, dir, &run_dir, name);
     let qlog = std::fs::File::create(run_dir.join("qemu.log")).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&qemu);
     cmd.args(&args)
@@ -1475,57 +1595,161 @@ pub fn run(r: &VmRun) -> Result<(String, i32), String> {
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+    Ok(Launch::Up(Booted {
+        run_dir,
+        vm,
+        chan,
+        pkg: cache,
+        _lock: lock,
+    }))
+}
 
-    let result = drive(
-        r,
-        &spec,
-        &run_dir,
-        &mut vm,
-        &mut chan,
-        &mut log,
-        &robot,
-        &app_file,
-        &app_name,
-        is_package,
-        cache.as_ref(),
-    );
-    // The last look before the machine goes down.
-    if let Some(q) = &mut vm.qmp {
-        let f = r.out.join("vm-final.png");
-        match q.screendump(&f) {
-            Ok(()) => log.line("last screen: vm-final.png"),
-            Err(e) => log.line(&format!("last screen: {e}")),
+/// One command file of the console (`NNN.sh`): its directives — files
+/// offered to the guest (`#OFFER name=/host/path`), screenshots taken by
+/// the host after the script (`#SHOT name.png`), keys pressed by the host
+/// before it (`#KEYS ctrl+alt+f3`) — and the script.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ConsoleCmd {
+    pub offers: Vec<(String, PathBuf)>,
+    pub shots: Vec<String>,
+    pub keys: Vec<String>,
+    pub timeout_s: Option<u64>,
+}
+
+pub fn console_cmd(text: &str) -> Result<ConsoleCmd, String> {
+    let mut c = ConsoleCmd::default();
+    for l in text.lines() {
+        if let Some(v) = l.strip_prefix("#OFFER ") {
+            let (n, p) = v.split_once('=').ok_or("#OFFER name=/path")?;
+            if !plain_file_name(n.trim()) || !p.trim().starts_with('/') {
+                return Err(format!("#OFFER {v}: a plain name and an absolute path"));
+            }
+            c.offers.push((n.trim().into(), PathBuf::from(p.trim())));
+        } else if let Some(v) = l.strip_prefix("#SHOT ") {
+            if !plain_file_name(v.trim()) || !v.trim().ends_with(".png") {
+                return Err(format!("#SHOT {v}: a plain .png name"));
+            }
+            c.shots.push(v.trim().into());
+        } else if let Some(v) = l.strip_prefix("#KEYS ") {
+            qcodes(v.trim()).ok_or_else(|| format!("#KEYS {v}: unknown keys"))?;
+            c.keys.push(v.trim().into());
+        } else if let Some(v) = l.strip_prefix("#TIMEOUT ") {
+            c.timeout_s = Some(v.trim().parse().map_err(|_| "#TIMEOUT seconds")?);
         }
     }
-    drop(vm);
-    log.line("the machine is down");
-    drop(lock);
-    let (guest_report, code) = match result {
-        Ok(v) => v,
-        Err(e) => {
-            log.line(&format!("FAILED: {e}"));
-            let mut rep = format!(
-                "VM stand \"{}\" ({}) — scenario {}\nthe stand could not be set up: {e}\n",
-                r.vm,
-                spec.name,
-                r.scenario.display()
-            );
-            for l in &log.lines {
-                let _ = writeln!(rep, "{l}");
-            }
-            return Ok((rep, 1));
+    Ok(c)
+}
+
+/// `--vm-console NAME`: boots the machine as for a scenario (agent,
+/// `cache`, `setup`) and runs the shell scripts that appear in
+/// `<out>/cmd/` (`NNN.sh`, in name order; `#OFFER`/`#SHOT`/`#KEYS`
+/// directives, see [`console_cmd`]) in the guest, the output into
+/// `NNN.out` (`__EXIT=<code>` last), files the guest posted to
+/// `$BRIGHELLA_CHANNEL/up/<name>` into `<out>/up/`. Ends when `<out>/stop`
+/// appears (or after `hours`). For looking around in a guest and for steps
+/// the robot does not know yet; the machine is the robot's as in a run.
+pub fn console(name: &str, out: &Path, wait: Duration, hours: u64) -> Result<i32, String> {
+    check_vm_name(name)?;
+    std::fs::create_dir_all(out.join("cmd")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(out.join("up")).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(out.join("stop"));
+    let mut log = Log {
+        lines: Vec::new(),
+        file: std::fs::File::create(out.join("vm.txt")).ok(),
+        t0: Instant::now(),
+    };
+    let dir = vms_root().join(name);
+    let spec_path = dir.join(SPEC_FILE);
+    let text =
+        std::fs::read_to_string(&spec_path).map_err(|e| format!("{}: {e}", spec_path.display()))?;
+    let spec = parse_spec(&text).map_err(|e| format!("{}: {e}", spec_path.display()))?;
+    let files: Vec<PathBuf> = [&spec.iso, &spec.disk, &spec.kernel, &spec.initrd]
+        .into_iter()
+        .flatten()
+        .map(|f| dir.join(f))
+        .collect();
+    let mut m = match launch(name, &dir, &spec, &files, wait, &mut log)? {
+        Launch::Up(m) => m,
+        Launch::Skip(why) => {
+            log.line(&format!("SKIPPED: {why}"));
+            return Ok(crate::scenario::SKIPPED_CODE);
         }
     };
-    let mut rep = format!(
-        "VM stand \"{}\": {} — the robot ran inside the machine (--vm-guest)\n",
-        r.vm, spec.name
-    );
-    for l in &log.lines {
-        let _ = writeln!(rep, "{l}");
+    bring_up(&spec, &dir, out, &mut m, &mut log)?;
+    let _ = std::fs::write(out.join("ready"), "");
+    log.line(&format!(
+        "console ready: scripts in {}",
+        out.join("cmd").display()
+    ));
+    let end = Instant::now() + Duration::from_secs(hours * 3600);
+    let mut done: std::collections::BTreeSet<String> = Default::default();
+    while Instant::now() < end && !out.join("stop").exists() {
+        let mut names: Vec<String> = std::fs::read_dir(out.join("cmd"))
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.ends_with(".sh"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        let Some(n) = names.into_iter().find(|n| !done.contains(n)) else {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        };
+        done.insert(n.clone());
+        let script = std::fs::read_to_string(out.join("cmd").join(&n)).unwrap_or_default();
+        let outf = out.join("cmd").join(n.replace(".sh", ".out"));
+        let c = match console_cmd(&script) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::write(&outf, format!("{e}\n__EXIT=2\n"));
+                continue;
+            }
+        };
+        for (fname, path) in &c.offers {
+            m.chan.offer(fname, path);
+        }
+        if let Some(q) = &mut m.vm.qmp {
+            for k in &c.keys {
+                if let Some(keys) = qcodes(k) {
+                    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                    let _ = q.keys(&refs);
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+        let full = format!(
+            "export BRIGHELLA_CHANNEL=http://10.0.2.2:{}\n{script}",
+            m.chan.port
+        );
+        log.line(&format!("console: {n}"));
+        let res = m
+            .chan
+            .exec(&full, Duration::from_secs(c.timeout_s.unwrap_or(1800)));
+        let text = match res {
+            Ok((o, code)) => format!("{o}__EXIT={code}\n"),
+            Err(e) => format!("{e}\n__EXIT=-1\n"),
+        };
+        for sh in &c.shots {
+            if let Some(q) = &mut m.vm.qmp {
+                let _ = q.screendump(&out.join(sh));
+            }
+        }
+        // Files the guest posted: into <out>/up/.
+        if let Ok(g) = m.chan.st.0.lock() {
+            for (k, v) in &g.uploads {
+                let _ = std::fs::copy(v, out.join("up").join(k));
+            }
+        }
+        let _ = std::fs::write(&outf, text);
     }
-    rep.push('\n');
-    rep.push_str(&guest_report);
-    Ok((rep, code))
+    if let Some(q) = &mut m.vm.qmp {
+        let _ = q.screendump(&out.join("vm-final.png"));
+    }
+    drop(m);
+    log.line("the machine is down");
+    Ok(0)
 }
 
 /// Waits for a still graphical screen.
@@ -1560,7 +1784,9 @@ fn wait_desktop(
         std::thread::sleep(Duration::from_millis(500));
         if let Ok(img) = crate::visual_compare::load(&shot) {
             let (sig, colours) = screen_signature(&img);
-            if colours >= 256 && prev.as_ref().is_some_and(|p| same_screen(p, &sig)) {
+            if (colours >= 256 || spec.console)
+                && prev.as_ref().is_some_and(|p| same_screen(p, &sig))
+            {
                 still += 1;
                 if still >= 2 {
                     log.line(&format!("a still desktop ({colours}+ colours)"));
@@ -1588,23 +1814,38 @@ fn wait_desktop(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn drive(
-    r: &VmRun,
+/// How long one `setup` command or the installation may take: with a
+/// package cache a slow first download is paid once, room for it.
+fn command_time(cache: Option<&crate::pkg_cache::Ready>) -> Duration {
+    Duration::from_secs(if cache.is_some() { 3 * 3600 } else { 2400 })
+}
+
+/// How many packages the guest's `apt-get` took from the seed so far.
+fn seed_count(chan: &mut Channel) -> usize {
+    chan.exec(
+        "cat /tmp/brighella-seed.log 2>/dev/null | wc -l",
+        Duration::from_secs(30),
+    )
+    .ok()
+    .and_then(|(o, _)| o.trim().parse().ok())
+    .unwrap_or(0)
+}
+
+/// The desktop, the agent, the machine's packages (`debs`), the host's
+/// package cache, the kept folders ([`VmSpec::cache`]), `setup` (its
+/// output also into `out`). A package cache the guest cannot reach is let go.
+fn bring_up(
     spec: &VmSpec,
-    run_dir: &Path,
-    vm: &mut OwnQemu,
-    chan: &mut Channel,
+    dir: &Path,
+    out: &Path,
+    m: &mut Booted,
     log: &mut Log,
-    robot: &Path,
-    app_file: &Path,
-    app_name: &str,
-    is_package: bool,
-    cache: Option<&crate::pkg_cache::Ready>,
-) -> Result<(String, i32), String> {
+) -> Result<(), String> {
+    let run_dir = m.run_dir.clone();
+    let chan = &mut m.chan;
     let deadline = Instant::now() + Duration::from_secs(spec.boot_seconds);
-    let q = vm.qmp.as_mut().ok_or("no QMP")?;
-    wait_desktop(spec, run_dir, q, log, deadline)?;
+    let q = m.vm.qmp.as_mut().ok_or("no QMP")?;
+    wait_desktop(spec, &run_dir, q, log, deadline)?;
     // The agent: a terminal, one typed line; again while the boot time lasts
     // (at least two minutes more: a blind boot used all of it).
     let deadline = deadline.max(Instant::now() + Duration::from_secs(120));
@@ -1645,7 +1886,7 @@ fn drive(
         log.line(&format!("guest: {l}"));
     }
     if let Some(d) = &spec.debs {
-        let dir = run_dir.parent().unwrap_or(run_dir).join(d);
+        let dir = dir.join(d);
         let mut names: Vec<PathBuf> = std::fs::read_dir(&dir)
             .map_err(|e| format!("debs {}: {e}", dir.display()))?
             .flatten()
@@ -1683,8 +1924,7 @@ fn drive(
             names.len()
         ));
     }
-    let mut cache = cache;
-    if let Some(c) = cache {
+    if let Some(c) = &m.pkg {
         let (o, _) = chan.exec(
             &crate::pkg_cache::guest_script(&c.cfg, c.seeds.len()),
             Duration::from_secs(60),
@@ -1700,27 +1940,41 @@ fn drive(
                 "cache: NOT USED, the guest cannot reach it: {}",
                 o.trim()
             ));
-            cache = None;
+            m.pkg = None;
         }
     }
-    // With a cache a slow first download is paid once: room for it.
-    let command_time = Duration::from_secs(if cache.is_some() { 3 * 3600 } else { 1200 });
-    let seed_count = |chan: &mut Channel| -> usize {
-        chan.exec(
-            "cat /tmp/brighella-seed.log 2>/dev/null | wc -l",
-            Duration::from_secs(30),
-        )
-        .ok()
-        .and_then(|(o, _)| o.trim().parse().ok())
-        .unwrap_or(0)
-    };
+    let cache = m.pkg.as_ref();
+    let command_time = command_time(cache);
+    let mut missing = Vec::new();
+    for c in &spec.cache {
+        let rel = cache_file(c).ok_or_else(|| format!("cache: {c}: an absolute plain path"))?;
+        let f = dir.join(&rel);
+        if !f.is_file() {
+            missing.push((c.clone(), rel));
+            continue;
+        }
+        let name = format!("cache-{}", rel.trim_start_matches("cache/"));
+        chan.offer(&name, &f);
+        let sum = sha256_of(&f)?;
+        let (o, code) = chan.exec(
+            &format!(
+                "set -e; {AS_ROOT} curl -sf -o /tmp/{name} http://10.0.2.2:{}/f/{name}; echo '{sum}  /tmp/{name}' | sha256sum -c --quiet; s tar -xzf /tmp/{name} -C /; rm -f /tmp/{name}",
+                chan.port
+            ),
+            Duration::from_secs(900),
+        )?;
+        if code != 0 {
+            return Err(format!("cache {c}: not unpacked ({code}): {}", o.trim()));
+        }
+        log.line(&format!("cache {c}: unpacked from {rel}"));
+    }
     let mut setup_log = String::new();
     for s in &spec.setup {
         log.line(&format!("setup: {s}"));
         let (o, code) = chan.exec(s, command_time)?;
         setup_log.push_str(&format!("$ {s}\n{o}\n"));
         let _ = std::fs::write(run_dir.join("setup.log"), &setup_log);
-        let _ = std::fs::write(r.out.join("vm-setup.log"), &setup_log);
+        let _ = std::fs::write(out.join("vm-setup.log"), &setup_log);
         if code != 0 {
             return Err(format!(
                 "setup failed ({code}): {s}: {}",
@@ -1734,6 +1988,43 @@ fn drive(
             ));
         }
     }
+    for (c, rel) in missing {
+        let name = rel.trim_start_matches("cache/").to_string();
+        let (o, code) = chan.exec(
+            &format!(
+                "set -e; {AS_ROOT} s tar -czf /tmp/{name} -C / {}; curl -sf --data-binary @/tmp/{name} http://10.0.2.2:{}/up/{name}; rm -f /tmp/{name}",
+                shell_quote(c.trim_start_matches('/')),
+                chan.port
+            ),
+            Duration::from_secs(900),
+        )?;
+        match chan.upload(&name).filter(|_| code == 0) {
+            Some(up) => {
+                let dest = dir.join(&rel);
+                let _ = std::fs::create_dir_all(dest.parent().unwrap_or(dir));
+                std::fs::rename(&up, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+                log.line(&format!("cache {c}: kept in {rel} for the next boots"));
+            }
+            None => log.line(&format!("cache {c}: not kept ({code}): {}", o.trim())),
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive(
+    r: &VmRun,
+    spec: &VmSpec,
+    run_dir: &Path,
+    chan: &mut Channel,
+    log: &mut Log,
+    robot: &Path,
+    app_file: &Path,
+    app_name: &str,
+    is_package: bool,
+    cache: Option<&crate::pkg_cache::Ready>,
+) -> Result<(String, i32), String> {
+    let command_time = command_time(cache);
     // Delivery, each file checked by its sum.
     let robot_name = robot
         .file_name()
@@ -1813,8 +2104,11 @@ fn drive(
         format!("$HOME/{GUEST_DIR}/{app_name}")
     };
     // The robot inside.
+    // A real login (`login:` sessions) makes a user and drives a console:
+    // the guest robot runs as root (the live user's sudo needs no password).
+    let sudo = if r.as_root { "$S " } else { "" };
     let mut robot_cmd = format!(
-        "cd \"$HOME/{GUEST_DIR}\" && rm -rf out && QT_FORCE_STDERR_LOGGING=1 ./{robot_name} --vm-guest {} --scenario {scen_name} --window \"{window}\" --out \"$HOME/{GUEST_DIR}/out\"",
+        "S=; [ \"$(id -u)\" = 0 ] || S='sudo -n'; cd \"$HOME/{GUEST_DIR}\" && {sudo}rm -rf out && {sudo}env QT_FORCE_STDERR_LOGGING=1 ./{robot_name} --vm-guest {} --scenario {scen_name} --window \"{window}\" --out \"$HOME/{GUEST_DIR}/out\"",
         crate::scenario::LIVE_CONFIRM_FLAG
     );
     if let Some(l) = r.language {
@@ -1824,6 +2118,11 @@ fn drive(
         robot_cmd.push_str(" --update-golden");
     }
     log.line("the robot runs in the guest");
+    if r.as_root {
+        robot_cmd = format!(
+            "{robot_cmd}; c=$?; $S chown -R \"$(id -u):$(id -g)\" \"$HOME/{GUEST_DIR}/out\"; exit $c"
+        );
+    }
     let (robot_out, code) = chan.exec(&robot_cmd, Duration::from_secs(3600))?;
     let _ = std::fs::write(r.out.join("guest-robot.txt"), &robot_out);
     log.line(&format!("the guest robot ended: exit {code}"));
@@ -2093,5 +2392,52 @@ install_package = "sudo apt-get install -y {file}"
             *x = 200;
         }
         assert!(!same_screen(&a, &b));
+    }
+
+    #[test]
+    fn the_guest_root_helper_runs_as_root_whatever_the_sudo() {
+        // A POSIX shell takes the helper; as root it runs the command as is.
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{AS_ROOT} type s >/dev/null && echo defined"))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "defined");
+        // sudo -n first, then the live user's empty password.
+        assert!(AS_ROOT.contains("sudo -n true") && AS_ROOT.contains("echo | sudo -S"));
+    }
+
+    #[test]
+    fn kept_guest_folders_have_plain_files() {
+        assert_eq!(
+            cache_file("/var/cache/libdnf5").as_deref(),
+            Some("cache/var_cache_libdnf5.tgz")
+        );
+        assert_eq!(
+            cache_file("/var/cache/apt/archives").as_deref(),
+            Some("cache/var_cache_apt_archives.tgz")
+        );
+        assert_eq!(cache_file("var/cache"), None);
+        assert_eq!(cache_file("/var/../etc"), None);
+        assert_eq!(cache_file("/var/ca che"), None);
+        let spec = parse_spec("name = \"x\"\niso = \"a.iso\"\nterminal = [\"ctrl+alt+t\"]\ncache = [\"/var/cache/libdnf5\"]\n").unwrap();
+        assert_eq!(spec.cache, ["/var/cache/libdnf5"]);
+    }
+
+    #[test]
+    fn console_directives_are_read_and_checked() {
+        let c = console_cmd("#OFFER a.AppImage=/tmp/x/a.AppImage\n#SHOT s1.png\n#KEYS ctrl+alt+f3\n#TIMEOUT 60\necho hi\n").unwrap();
+        assert_eq!(
+            c.offers,
+            [("a.AppImage".to_string(), PathBuf::from("/tmp/x/a.AppImage"))]
+        );
+        assert_eq!(c.shots, ["s1.png"]);
+        assert_eq!(c.keys, ["ctrl+alt+f3"]);
+        assert_eq!(c.timeout_s, Some(60));
+        assert!(console_cmd("#OFFER ../a=/x").is_err());
+        assert!(console_cmd("#OFFER a=relative").is_err());
+        assert!(console_cmd("#SHOT ../s.png").is_err());
+        assert!(console_cmd("#KEYS nosuchkey+q").is_err());
+        assert_eq!(console_cmd("echo plain").unwrap(), ConsoleCmd::default());
     }
 }

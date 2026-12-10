@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+- A `key` step reports where the focus is on the accessibility bus after the
+  key (or that no element has it): a Tab walk shows every stop, and a stop a
+  screen reader never hears of.
+- New step `guest_run` (only with `[stand] vm`): a shell command in the
+  guest — exit 0 within the timeout and `contains` in its output, or
+  `background = true` to start it for the rest of the run (a screen reader
+  whose speech log a later step reads). Outside a guest it is SKIPPED.
+- `[stand] env` wins over the application's stand defaults: a scenario that
+  sets `REXON_FIRST_RUN = "force"` gets Rexon's first-run wizard (the
+  application's `never` used to override it).
+- A machine's description takes `cache` (guest folders packed after the
+  first `setup` and unpacked before it on later boots: a slow line downloads
+  packages once) and `console = true` (a text console with a shell logged
+  in, an install ISO). `--vm-console NAME` boots a machine and runs the
+  scripts of `<out>/cmd/` in it.
+- A session scenario runs in a virtual machine (`--vm NAME` or its
+  `[stand] vm`); uwsm and sway-systemd come from the installed packages when
+  `BRIGHELLA_SESSION_ASSETS` is not given. Two kinds for a VM guest only:
+  `login:<command>` — a real login on a console by autologin (niri-session,
+  Hyprland, sway…), and `here` — the guest's own desktop, whose notification
+  is found on the screen (accessibility) and whose button (`name`) is pressed.
+  `run` takes `program` (another program of the session, `{app}`/`{home}`…
+  filled in).
+- `--all` exits with 5 when every scenario was skipped: a run that checked
+  nothing is not a pass (it was 0).
+- `[stand] session = "<kind>"`: a login session of its own instead of the
+  window — its own `systemd --user` and session bus, a headless compositor
+  started as sway, sway with Arch's systemd snippet, sway-systemd (also with
+  a late autostart target), sway under uwsm, sway with `dex -a`, labwc (bare,
+  with its session target, under uwsm), Wayfire, river, niri or niri as its
+  systemd service. `sync_args` runs the application before the session;
+  `beacon` swaps the program of a record and of the application's managed
+  block for a beacon. New steps `starts` (how many times, by the unit or
+  not), `run` (the application in the session), `notification` (a stand
+  notification service; `key` presses a button) and `clipboard`.
+- `file` takes `lacks`: texts the file must not hold.
 - `[stand] vm = "lmde"`: the scenario runs inside a virtual machine of its
   own (`<vms>/<name>/brighella-vm.toml`: ISO with its sha256, disk with
   `-snapshot`, memory, screen, the terminal keys, `setup`). The robot boots

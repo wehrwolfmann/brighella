@@ -89,6 +89,7 @@ shots = true                         # a screenshot after every step (default)
 
 [stand]                              # ignored in a live run
 env = { XDG_CURRENT_DESKTOP = "MATE" }   # the window's environment on the stand
+                                     # (wins over the application's stand defaults)
 share = ["~/.local/share/Steam"]     # live paths shown READ-ONLY in the stand HOME;
                                      # "$XDG_CACHE_HOME/rexon/x" (and the other XDG roots):
                                      # the person's folder shown in the stand's own one;
@@ -160,7 +161,8 @@ min_length = 40                      # optional (default 40 px)
 
 Steps (`do`): `open` (`section`, `sub`), `press`, `choose` (an option: radio
 button, list item, check box; the robot reports whether it shows as selected),
-`type` (`text`, then Enter), `key` (`Escape`, `Return`, `Tab`, `BackTab` — Shift+Tab, `space`, arrows),
+`type` (`text`, then Enter), `key` (`Escape`, `Return`, `Tab`, `BackTab` — Shift+Tab, `space`, arrows;
+the report says where the focus is on the accessibility bus after the key — a stop a screen reader never hears of reads "no element has the focus"),
 `wait` (until the element appears; `gone = true` — until it disappears; `seconds` with it —
 and stays away that long: a grid rebuilt on every update is empty for a moment), `assert`
 (on screen now, `state = ["checked", "!selected", …]`; `min_width`/`max_width`/
@@ -723,6 +725,7 @@ do = "file"
 path = "$XDG_CONFIG_HOME/autostart/rexon*.desktop"   # ~/…, $XDG_{CONFIG,DATA,CACHE,STATE}_HOME/…
 contains = "Exec="                                  # or an absolute path; * in the last part
 min_count = 1                                       # matches holding every text (default 1)
+lacks = ["NotShowIn=sway;"]                         # …and none of these (an old line a migration removes)
 
 [[step]]
 do = "file"
@@ -749,6 +752,128 @@ except = ["for key \"NotShowIn\""]                  # known findings: listed, no
   listed only); the whole verdict per file goes to `NN-<step>-desktop.txt`;
 * `except` excuses a finding that contains one of its texts — say why in a
   comment.
+
+## A login session: `[stand] session`, `starts`, `run`, `notification`, `clipboard`
+
+What happens at LOGIN — autostart records, the compositor's startup lines,
+the session's systemd units — no window step can see. A session stand raises
+a session of its own instead of the window and counts what started.
+
+```toml
+[stand]
+session = "sway-systemd"           # how the session is started (list below)
+sync_args = ["--autostart-sync"]   # the application runs once with these BEFORE the session
+beacon = ["rexon@rexon:tray"]      # <desktop id>@<managed block>: whose program becomes a beacon
+session_wait = 16                  # seconds the session runs before the first step (default 16)
+
+[[stand.file]]                     # {app} — the application's binary (--window)
+path = "$XDG_CONFIG_HOME/autostart/rexon.desktop"
+text = "[Desktop Entry]\nType=Application\nName=Rexon\nExec={app} --tray\n"
+
+[[step]]
+do = "starts"
+program = "rexon"                  # a desktop id of `beacon`
+expect = 1                         # how many starts
+how = "unit"                       # optional: every start by the systemd unit (unit) or not (direct)
+
+[[step]]
+do = "run"                         # the application in the session (its environment, bus, display)
+args = ["--autostart-check", "--notify"]
+background = true                  # not waited for; else expect = <exit code>, contains = [output words]
+
+[[step]]
+do = "notification"                # came to the stand's notification service
+contains = ["Autostart of"]        # words of its title and text
+key = "copy"                       # then "press" the button with this action key
+timeout = 30
+
+[[step]]
+do = "clipboard"                   # the session's clipboard (wl-paste) holds every word
+contains = ["Rexon autostart report", "Starts:"]
+```
+
+What the stand raises — nothing of it shared with the person's session:
+
+* its own `systemd --user` (own `XDG_RUNTIME_DIR`, HOME, config folders, a
+  delegated scope `brighella-session-*.scope`; units that would touch the
+  machine — sound, keyring, updates — masked) with its own session bus;
+* a headless compositor (`WLR_BACKENDS=headless`) started as the kind says:
+
+  | kind | how |
+  |---|---|
+  | `sway` | `sway -c` — nothing runs XDG autostart |
+  | `sway-archconf` | + Arch's `/etc/sway/config.d/50-systemd-user.conf` |
+  | `sway-systemd`, `sway-systemd-late` | + sway-systemd (session and autostart targets; `-late`: the autostart target 6 s late) |
+  | `sway-uwsm` | `uwsm start sway` |
+  | `sway-dex` | + `/etc/…/50-systemd-user.conf` and `exec dex -a` (a stand-in for dex that runs the records as dex does) |
+  | `labwc`, `labwc-target`, `labwc-uwsm` | bare / its autostart starts `labwc-session.target` / under uwsm |
+  | `wayfire`, `river` | their own autostart only |
+  | `niri`, `niri-session` | bare / as its systemd service (niri-session); nested in a headless sway, niri has no headless backend |
+
+* the `org.freedesktop.Notifications` service on the session bus: it keeps
+  what was shown; `notification` with `key` sends `ActionInvoked` and
+  `NotificationClosed` as a click on the button does.
+
+Order: files → `sync_args` (in the environment the session will have:
+`XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`) → beacons → the manager → the
+compositor. A `[[stand.file]]` at the compositor's config is the person's
+part of it; the stand's own lines (the screen, the environment, the kind's
+lines) follow it.
+
+The beacon: after the sync the PROGRAM of the record (`Exec=`, an absolute
+path) and of the lines inside the named managed block (`>>> rexon:tray` …
+`<<< rexon:tray`) is swapped for a beacon with the same name; arguments,
+guards and units stay as the application wrote them; the person's own lines
+(outside every block of the application) are swapped too — a second
+`exec <program>` of theirs is a start as well; the application's OTHER blocks
+(the same binary with other arguments) are not. The beacon writes down each
+start — `how=direct` or `how=unit:<unit>` from its cgroup — and stays, as a
+tray program does.
+
+Kept in the output folder: `sync.txt` (the application's output),
+`written.txt` (the records and configs as the application wrote them,
+before the beacons), `units.txt`, `manager-env.txt`, `beacons.log`,
+`guard-logs.txt` (`$XDG_RUNTIME_DIR/autostart-helpers/*.log`),
+`compositor.log`, `run-NN.txt`, `notification-NN.txt`, `clipboard-NN.txt`.
+
+uwsm and sway-systemd's scripts are not everywhere: they come from the folder
+named by `BRIGHELLA_SESSION_ASSETS` (`uwsm-prefix/{bin,lib/systemd/user}`,
+`sway-systemd/{units,config.d,src}` — the sway-systemd source tree), or,
+without it, from the installed packages (`uwsm`, `sway-systemd`: the units
+of `/usr/lib/systemd/user`, the snippets of `/etc/sway/config.d` or
+`/usr/share/sway/config.d` turned back into templates — a VM guest that
+installs them in `setup`). Without either, or without the compositor, the
+scenario is skipped (exit code 5). The stand ends by PID: every process
+whose environment has the stand's HOME. A session stand has only the steps
+`starts`, `run`, `notification`, `clipboard`, `file`, `sleep`, `note`; it
+never runs live.
+
+`run` takes `program` — another program of the session instead of the
+application (`program = "/bin/sh"`, `args = ["-c", "…"]`); `{app}`,
+`{home}`, `{config}`, `{data}`, `{cache}`, `{state}` in the arguments are
+filled in.
+
+Any session scenario runs in a virtual machine with `--vm NAME` (the
+scenario's own `[stand] vm` otherwise): the robot inside raises the same
+session there (`--window` — the application delivered, an AppImage).
+Two kinds exist ONLY in a VM guest:
+
+* `session = "login:<command>"` — a REAL login: the user `bglogin` (made if
+  missing) logs in on tty3 by the getty's autologin and its login shell runs
+  the command once (`login:niri-session`, `login:Hyprland`, `login:sway`,
+  `login:uwsm start -e -D Hyprland hyprland.desktop`): the person's own
+  systemd manager, logind session, seat and GPU. The files go into its HOME,
+  the sync runs as that user, the beacons are as above; `run` and
+  `clipboard` run as that user in the session's environment (taken from the
+  compositor's process). The guest robot runs as root (`sudo -n`); the
+  session stays after the run, so `vm-final.png` is what the person sees.
+* `session = "here"` — the guest's OWN desktop (the live session of Plasma,
+  GNOME…): its notification service and clipboard. The files go into the
+  real HOME; `[stand] env` is added to the sync and to every `run`. A
+  `notification` step there looks for the notification ON THE SCREEN — the
+  desktop shell's accessibility tree (`plasmashell`, `gnome-shell`…), one
+  window holding every word of `contains` — and presses the button `name`
+  (its label, any of) by its own action, as a person does.
 
 ## Visual comparison: `compare`
 
@@ -1160,6 +1285,56 @@ What happens (`src/vm_stand.rs`):
    (boot, agent, setup, delivery). `report.txt` starts with these lines, then
    the guest robot's report. The exit code is the guest robot's.
 
+A command in the guest — what the application is judged by from outside it,
+such as a screen reader started before the checks and its speech log read
+after them:
+
+```toml
+[[step]]
+do = "guest_run"
+command = "sudo -n apt-get install -y -qq orca"   # sh -c in the guest
+timeout = 600                                      # must exit 0 within it
+
+[[step]]
+do = "guest_run"
+command = "orca --replace --debug --debug-file=/tmp/orca-debug.txt"
+background = true                                  # started; ends with the run
+
+[[step]]
+do = "guest_run"
+command = "grep -c \"SPEECH OUTPUT: '.*Rexon\" /tmp/orca-debug.txt"
+contains = ["1", "2"]                              # optional: texts the output must hold
+```
+
+* only in a scenario with `[stand] vm`; outside a guest (`--no-vm`) the step
+  is SKIPPED — the command is for the guest, never for this machine;
+* passes on exit 0 (and every text of `contains` in stdout + stderr) within
+  the step's timeout; a command still running then is stopped (its process
+  group) and fails; the output goes to `NN-<step>-guest-run.txt`, which comes
+  back with the guest's output folder;
+* `background = true` only starts the command (no `contains`); its process
+  group is stopped when the run ends.
+  Rexon: `tools/robot-scenarios/brighella/vm-lmde-orca.toml`.
+
+A machine may keep guest folders between boots: `cache = ["/var/cache/libdnf5"]`
+in its description (dnf with `keepcache`, apt's `/var/cache/apt/archives`):
+after the first `setup` that succeeds each is packed into
+`<vm>/cache/<path with _>.tgz`, later boots unpack it before `setup` — a slow
+line downloads packages once. `console = true`: the machine boots to a text
+console with a shell logged in (an install ISO such as Arch's) — the agent's
+line is typed there, no `terminal` keys, a still screen counts without a
+desktop's colours.
+
+`--vm-console NAME --out DIR` boots a machine as for a scenario (agent,
+`cache`, `setup`) and runs the shell scripts that appear in `DIR/cmd/`
+(`001.sh`, `002.sh`… in name order) in the guest: the output and
+`__EXIT=<code>` into `NNN.out`; directives in a script — `#OFFER
+name=/host/path` (the guest fetches it from `$BRIGHELLA_CHANNEL/f/name`),
+`#KEYS ctrl+alt+f3` (pressed by the host before), `#SHOT name.png` (the
+host's screenshot after), `#TIMEOUT s`; files the guest posts to
+`$BRIGHELLA_CHANNEL/up/<name>` land in `DIR/up/`. `DIR/stop` ends it. For
+looking around in a guest and for what the robot cannot do yet.
+
 `--no-vm` runs a `[stand] vm` scenario on this machine's stand (the AppImage
 or `--window` as usual); `--all` does that for every such scenario unless
 `--with-vm` is given — a whole run does not boot machines by itself.
@@ -1268,7 +1443,8 @@ rest. At the end a summary (`PASS`/`FAIL`/`STOP (password prompt)`/`BAD SCENARIO
 failure: 2 (a bad scenario, or none found), 1 (a stand did not start), 4 (a password
 prompt), 3 (a step failed); a scenario skipped for lack of its stand (5) does not
 fail it — nor one whose `[stand] share` this machine lacks (no Steam account: a
-missing path or a `*` matching nothing skips the scenario). `--all` never runs live.
+missing path or a `*` matching nothing skips the scenario); but when EVERY scenario
+was skipped, nothing was checked and the run exits with 5 too. `--all` never runs live.
 
 ⭐ This is the step before merging ANY branch that changes the interface: build
 it (`cargo build-app`), run `--all` against its window, read the FAILs. The core

@@ -1272,9 +1272,14 @@ impl Stand {
             ("QT_ACCESSIBILITY".into(), "1".into()),
             ("LIBGL_ALWAYS_SOFTWARE".into(), "1".into()),
         ]);
+        // The application's stand defaults, unless the scenario's `[stand]
+        // env` sets the same variable: a scenario that wants Rexon's
+        // first-run wizard (`REXON_FIRST_RUN = "force"`) must get it.
         for (k, v) in app().stand_env() {
-            env.retain(|(ek, _)| *ek != k);
-            env.push((k, v));
+            if !config.env.contains_key(&k) {
+                env.retain(|(ek, _)| *ek != k);
+                env.push((k, v));
+            }
         }
         if !env.iter().any(|(k, _)| k == "XDG_SESSION_TYPE") {
             env.push(("XDG_SESSION_TYPE".into(), "x11".into()));
@@ -4262,6 +4267,12 @@ struct Args {
     with_vm: bool,
     /// `--vm-wait SECONDS`: how long a busy machine is waited for.
     vm_wait: Duration,
+    /// `--vm NAME`: the scenario runs in this machine whatever its own
+    /// `[stand] vm` says (a session scenario of this machine's stand, too).
+    vm: Option<String>,
+    /// `--vm-console NAME`: the machine boots and runs the scripts that
+    /// appear in `<out>/cmd/` (`crate::vm_stand::console`).
+    vm_console: Option<String>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -4289,6 +4300,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         no_vm: false,
         with_vm: false,
         vm_wait: Duration::ZERO,
+        vm: None,
+        vm_console: None,
     };
     let mut confirmed = false;
     let mut it = args.iter();
@@ -4346,6 +4359,12 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--vm-wait" => {
                 a.vm_wait = Duration::from_secs(val()?.parse().map_err(|_| "--vm-wait: seconds")?)
             }
+            "--vm" => {
+                let v = val()?;
+                crate::vm_stand::check_vm_name(&v)?;
+                a.vm = Some(v);
+            }
+            "--vm-console" => a.vm_console = Some(val()?),
             "--keep-size" => a.keep_size = true,
             "--update-golden" => a.update_golden = true,
             "--display-client" => a.display_client = Some(PathBuf::from(val()?)),
@@ -4950,6 +4969,23 @@ struct Run<'a> {
     dirs: sc::StandDirs,
     /// A desktop stand's daemon and display client (`stand_process`).
     procs: Option<StandProcsRef>,
+    /// Commands `guest_run … background` started: their process groups end
+    /// with the run.
+    guest_background: Vec<std::process::Child>,
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        for child in &mut self.guest_background {
+            if let Ok(None) = child.try_wait() {
+                // Our own child's group (`process_group(0)`), by its pid.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGTERM);
+                }
+                let _ = child.wait();
+            }
+        }
+    }
 }
 
 /// What a `remember` step kept.
@@ -6641,7 +6677,7 @@ impl Run<'_> {
                 match self.drv.key(k, sym, None) {
                     Ok(()) => {
                         std::thread::sleep(settle);
-                        Outcome::Pass(format!("key {k}"))
+                        Outcome::Pass(format!("key {k} → {}", self.focus_now()))
                     }
                     Err(e) => Outcome::Fail(e),
                 }
@@ -6982,12 +7018,18 @@ impl Run<'_> {
                 Outcome::Fail("internal: relaunch is run by the scenario loop".into())
             }
             Action::Tray { item, menu, names } => self.tray(s, item, menu, names, settle),
+            Action::GuestRun {
+                command,
+                contains,
+                background,
+            } => self.guest_run(s, command, contains, *background),
             Action::File {
                 path,
                 contains,
                 gone,
                 min_count,
-            } => self.file_step(s, path, contains, *gone, *min_count),
+                lacks,
+            } => self.file_step(s, path, contains, *gone, *min_count, lacks),
             Action::DesktopEntry {
                 path,
                 keys,
@@ -7123,6 +7165,12 @@ impl Run<'_> {
             | Action::StandProcess { .. }
             | Action::XWindow { .. }
             | Action::Minimize { .. } => self.desk_step(s),
+            Action::Starts { .. }
+            | Action::RunApp { .. }
+            | Action::Notification { .. }
+            | Action::Clipboard { .. } => {
+                Outcome::Fail("a session step runs on a session stand only".into())
+            }
         }
     }
 
@@ -7168,6 +7216,7 @@ impl Run<'_> {
         contains: &[String],
         gone: bool,
         min_count: Option<usize>,
+        lacks: &[String],
     ) -> Outcome {
         let want = min_count.unwrap_or(1);
         let t0 = Instant::now();
@@ -7188,11 +7237,12 @@ impl Run<'_> {
                 let good: Vec<&PathBuf> = found
                     .iter()
                     .filter(|p| {
-                        contains.is_empty() || {
+                        (contains.is_empty() && lacks.is_empty()) || {
                             let text = std::fs::read(p)
                                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                                 .unwrap_or_default();
                             contains.iter().all(|c| text.contains(c.as_str()))
+                                && !lacks.iter().any(|l| text.contains(l.as_str()))
                         }
                     })
                     .collect();
@@ -7216,11 +7266,16 @@ impl Run<'_> {
                     )
                 } else if found.is_empty() {
                     format!("{real}: no such file in {:.0} s", s.timeout.as_secs_f64())
-                } else if !contains.is_empty() {
+                } else if !contains.is_empty() || !lacks.is_empty() {
                     format!(
-                        "{} file(s) but fewer than {want} with \"{}\": {}",
+                        "{} file(s) but fewer than {want} with \"{}\"{}: {}",
                         found.len(),
                         contains.join("\" + \""),
+                        if lacks.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" and without \"{}\"", lacks.join("\", \""))
+                        },
                         names()
                     )
                 } else {
@@ -7228,6 +7283,127 @@ impl Run<'_> {
                 });
             }
             std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Where the keyboard focus is as the accessibility bus says it: the
+    /// deepest focused element of the application's windows. A key step
+    /// reports it, so a walk with Tab shows every stop — and a stop that
+    /// never reaches the bus (no focus event for a screen reader).
+    fn focus_now(&self) -> String {
+        for w in self.s.windows() {
+            if let Some(n) = focused_stop(&self.s.at, &w.obj) {
+                return format!("focus: {}", n.short());
+            }
+        }
+        "no element has the focus on the accessibility bus".to_string()
+    }
+
+    /// `guest_run`: see [`Action::GuestRun`]. The output goes to
+    /// `<step>-guest-run.txt` in the output folder (brought back from the
+    /// guest with it).
+    fn guest_run(
+        &mut self,
+        s: &Step,
+        command: &str,
+        contains: &[String],
+        background: bool,
+    ) -> Outcome {
+        use std::os::unix::process::CommandExt;
+        if !self.vm_guest {
+            return Outcome::Skipped(
+                "a command for the VM's guest: this run is not inside one".into(),
+            );
+        }
+        let log = self.out.join(format!(
+            "{}-guest-run.txt",
+            sc::file_slug(self.step_no, &s.label)
+        ));
+        let (out, err) = match std::fs::File::create(&log).and_then(|f| Ok((f.try_clone()?, f))) {
+            Ok(p) => p,
+            Err(e) => return Outcome::Fail(format!("{}: {e}", log.display())),
+        };
+        let mut child = match Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .process_group(0)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return Outcome::Fail(format!("sh: {e}")),
+        };
+        if background {
+            let pid = child.id();
+            self.guest_background.push(child);
+            return Outcome::Pass(format!("started, pid {pid}; output: {}", log.display()));
+        }
+        let t0 = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if t0.elapsed() >= s.timeout => break None,
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => return Outcome::Fail(format!("sh: {e}")),
+            }
+        };
+        if status.is_none() {
+            // Our own child's group, by its pid.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.wait();
+        }
+        let text = std::fs::read(&log)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let tail = || {
+            let lines: Vec<&str> = text.lines().collect();
+            let from = lines.len().saturating_sub(6);
+            let t = lines[from..].join(" | ");
+            if t.is_empty() {
+                "no output".to_string()
+            } else {
+                t
+            }
+        };
+        match status {
+            None => Outcome::Fail(format!(
+                "still running after {:.0} s, stopped: {}",
+                s.timeout.as_secs_f64(),
+                tail()
+            )),
+            Some(st) if !st.success() => Outcome::Fail(format!(
+                "exit {}: {}",
+                st.code()
+                    .map_or_else(|| "by a signal".to_string(), |c| c.to_string()),
+                tail()
+            )),
+            Some(_) => {
+                let missing: Vec<&String> = contains
+                    .iter()
+                    .filter(|c| !text.contains(c.as_str()))
+                    .collect();
+                if missing.is_empty() {
+                    Outcome::Pass(format!(
+                        "exit 0 in {:.1} s; output: {}",
+                        t0.elapsed().as_secs_f64(),
+                        log.display()
+                    ))
+                } else {
+                    Outcome::Fail(format!(
+                        "exit 0, but the output has no \"{}\": {}",
+                        missing
+                            .iter()
+                            .map(|m| m.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\" + \""),
+                        tail()
+                    ))
+                }
+            }
         }
     }
 
@@ -8895,7 +9071,8 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     sc::resolve_stand_files(path, &mut scen.stand);
     clean_out(&a.out)?;
     // A VM stand: the machine boots and the robot runs inside it.
-    if let (Some(vm), false, false) = (scen.stand.vm.as_deref(), a.live, a.no_vm) {
+    let vm = a.vm.as_deref().or(scen.stand.vm.as_deref());
+    if let (Some(vm), false, false) = (vm, a.live, a.no_vm) {
         return crate::vm_stand::run(&crate::vm_stand::VmRun {
             scenario: path,
             vm,
@@ -8905,6 +9082,11 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             window: a.window_given.then_some(a.window.as_path()),
             wait: a.vm_wait,
             update_golden: a.update_golden,
+            as_root: scen
+                .stand
+                .session
+                .as_deref()
+                .is_some_and(|k| crate::session_stand::login_command(k).is_some()),
         });
     }
     let language = a.language.clone().or_else(|| scen.language.clone());
@@ -8934,6 +9116,21 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     }
     if let Some(b) = &scen.branch {
         journal.line(&format!("written for: {b}"));
+    }
+
+    // A session stand (`[stand] session`): no window, a compositor session
+    // of its own (crate::session_stand).
+    if scen.stand.session.is_some() {
+        if a.live && !a.vm_guest {
+            return Err(
+                "a session scenario runs on the stand only (it raises its own session)".into(),
+            );
+        }
+        let (r, code) =
+            crate::session_stand::run(&scen, path, &a.window, &a.out, a.vm_guest, &mut |l| {
+                journal.line(l)
+            });
+        return Ok((r, code));
     }
 
     // A scenario on this machine's live folders (`[stand] share`) cannot
@@ -9245,6 +9442,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
                 .clone();
             Some((reg, addr))
         }),
+        guest_background: Vec::new(),
     };
     let mut results: Vec<(usize, String, Outcome, bool)> = Vec::new();
     let mut stop: Option<(bool, String)> = None;
@@ -9656,6 +9854,15 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
     };
     if let Some(dir) = &a.all {
         std::process::exit(run_all(&a, dir, &args));
+    }
+    if let Some(vm) = &a.vm_console {
+        match crate::vm_stand::console(vm, &a.out, a.vm_wait, 6) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("robot: {e}");
+                std::process::exit(1);
+            }
+        }
     }
     let result = match &a.scenario {
         Some(p) => run_scenario(&a, p),

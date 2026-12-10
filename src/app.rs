@@ -120,7 +120,8 @@ pub trait App: Sync + Send {
         Ok(())
     }
 
-    /// Extra environment of the window on a stand (on top of Brighella's own).
+    /// Extra environment of the window on a stand (on top of Brighella's own);
+    /// a variable the scenario's `[stand] env` sets wins over these.
     fn stand_env(&self) -> Vec<(String, String)> {
         Vec::new()
     }
