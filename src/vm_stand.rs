@@ -1475,7 +1475,7 @@ struct Booted {
 }
 
 enum Launch {
-    Up(Booted),
+    Up(Box<Booted>),
     Skip(String),
 }
 
@@ -1595,13 +1595,13 @@ fn launch(
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    Ok(Launch::Up(Booted {
+    Ok(Launch::Up(Box::new(Booted {
         run_dir,
         vm,
         chan,
         pkg: cache,
         _lock: lock,
-    }))
+    })))
 }
 
 /// One command file of the console (`NNN.sh`): its directives — files

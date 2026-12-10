@@ -324,7 +324,6 @@ fn first_scroll_mode() -> u8 {
 
 /// The stand's screen; the window is resized to it (no window manager there).
 const STAND_W: u32 = sc::STAND_SCREEN.0;
-const STAND_H: u32 = sc::STAND_SCREEN.1;
 
 /// The window binary the robot looks for ([`crate::app::App::window_exe`]).
 fn window_exe() -> &'static str {
@@ -1018,6 +1017,12 @@ struct Stand {
     /// `[stand] tray`: the watcher served on the stand's session bus and
     /// the items registered with it.
     tray: Option<(Connection, crate::tray::Registered)>,
+    /// The stand's screen, `width × height` (`[stand] screen`).
+    screen: (u32, u32),
+    /// `[stand] window_manager`: started before the window.
+    window_manager: Option<String>,
+    /// `[stand] window_args`: passed to the window after its path.
+    window_args: Vec<String>,
 }
 
 /// Release times of the stand's locks (epoch seconds) by path, written by
@@ -1087,7 +1092,7 @@ impl Stand {
                 format!(":{display}"),
                 "-screen".into(),
                 "0".into(),
-                format!("{STAND_W}x{STAND_H}x24"),
+                format!("{}x{}x24", config.screen_size().0, config.screen_size().1),
                 "-nolisten".into(),
                 "tcp".into(),
             ])
@@ -1103,6 +1108,34 @@ impl Stand {
                 return Err("Xvfb did not create its socket in 10 s".into());
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut screen_notes = Vec::new();
+        if config.screen.is_some() || config.panel.is_some() {
+            let (w, h) = config.screen_size();
+            screen_notes.push(format!("screen {w}×{h}"));
+        }
+        if let Some(panel) = config.panel {
+            // A panel's strut as the toolkits read it: the root window's
+            // _NET_WORKAREA (Qt, GTK: the "available" geometry of the screen).
+            let (x, y, w, h) = config.work_area();
+            let set = Command::new("xprop")
+                .args([
+                    "-root",
+                    "-f",
+                    "_NET_WORKAREA",
+                    "32c",
+                    "-set",
+                    "_NET_WORKAREA",
+                ])
+                .arg(format!("{x}, {y}, {w}, {h}"))
+                .env("DISPLAY", format!(":{display}"))
+                .status();
+            if !set.is_ok_and(|s| s.success()) {
+                return Err("xprop could not set the screen's free area (_NET_WORKAREA)".into());
+            }
+            screen_notes.push(format!(
+                "a panel of {panel} px at the bottom: free area {w}×{h} (_NET_WORKAREA)"
+            ));
         }
 
         // A temporary profile. Short path in the temp dir: XDG_RUNTIME_DIR holds sockets.
@@ -1126,7 +1159,7 @@ impl Stand {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .map_err(|e| format!("profile: {e}"))?;
-        let mut notes = Vec::new();
+        let mut notes = screen_notes;
         // The application's own preparation first: the scenario's files may
         // then replace any of it.
         app().seed_profile(&stand_dirs(&profile), config, &mut notes)?;
@@ -1425,6 +1458,9 @@ impl Stand {
             presence,
             released: Default::default(),
             tray,
+            screen: config.screen_size(),
+            window_manager: config.window_manager.clone(),
+            window_args: config.window_args.clone(),
         })
     }
 
@@ -1539,7 +1575,7 @@ impl Stand {
     /// Spreads the window over the stand screen, or sets it to `size` (a
     /// maximized window of a smaller screen: `[stand] window_size`).
     fn resize(&self, pid: u32, size: Option<[u32; 2]>) -> String {
-        let [w, h] = size.unwrap_or([STAND_W, STAND_H]);
+        let [w, h] = size.unwrap_or([self.screen.0, self.screen.1]);
         let Some(xdotool) = which("xdotool") else {
             return "no xdotool: the window keeps its own size".into();
         };
@@ -1570,7 +1606,7 @@ impl Stand {
     fn launch(&mut self, window: &Path, out: &Path) -> Result<u32, String> {
         // `BRIGHELLA_A11Y_STAND_WM=marco` (or another window manager) on the
         // stand's own display: frames, reparenting and focus as on a desktop.
-        if let Some(wm) = env_var("A11Y_STAND_WM") {
+        if let Some(wm) = env_var("A11Y_STAND_WM").or_else(|| self.window_manager.clone()) {
             if !wm.is_empty() && self.wm.is_none() {
                 let child = Command::new(&wm)
                     .env_clear()
@@ -1603,6 +1639,7 @@ impl Stand {
             c.args(&self.wrap[1..]).arg("--").arg(window);
             c
         };
+        cmd.args(&self.window_args);
         cap_tasks(&mut cmd);
         let child = cmd
             .env_clear()
@@ -2152,7 +2189,7 @@ fn x_windows(display: &str, class: &str) -> Result<Vec<XWin>, String> {
                 (lib.XFree)(data.cast());
             }
             found.push(XWin {
-                id: w as u64,
+                id: w,
                 state: state.into(),
                 viewable,
             });
@@ -4972,6 +5009,9 @@ struct Run<'a> {
     /// Commands `guest_run … background` started: their process groups end
     /// with the run.
     guest_background: Vec<std::process::Child>,
+    /// The stand screen's free area `(x, y, width, height)` (`on_screen`);
+    /// `None` live: the robot does not know a desktop's panels.
+    work_area: Option<(i32, i32, i32, i32)>,
 }
 
 impl Drop for Run<'_> {
@@ -5630,7 +5670,13 @@ impl Run<'_> {
     /// has not created yet): every vertical scroll bar is moved to the top,
     /// then down step by step, until the target shows. The view is left where
     /// the search ended.
-    fn scroll_search(&mut self, target: &Target) -> Option<(Node, String)> {
+    /// `wheel`: the mouse wheel too ([`Self::wheel_search`]) when the bars
+    /// do not find it. A wait passes `false` on its first search: the wheel
+    /// takes long, and a second turn of the bars often finds a list's row
+    /// the first turn only made (a long list in a page that scrolls itself).
+    /// A search where no bar moved goes on to the wheel anyway.
+    fn scroll_search(&mut self, target: &Target, wheel: bool) -> Option<(Node, String)> {
+        let mut moved = false;
         for w in self.s.windows() {
             let wanted = match target.window {
                 WindowSel::Any => !w.child,
@@ -5702,10 +5748,11 @@ impl Run<'_> {
                             same = 0;
                         }
                     }
+                    let last = self.s.at.value(&obj);
+                    moved |= last != first;
                     self.drv.log(format!(
-                        "scroll search: {} {dir} ×{steps}, value {first:?} → {:?}",
+                        "scroll search: {} {dir} ×{steps}, value {first:?} → {last:?}",
                         bar.short(),
-                        self.s.at.value(&obj)
                     ));
                 }
             }
@@ -5714,7 +5761,83 @@ impl Run<'_> {
             "scrolled every vertical scroll bar: {} not found",
             target.describe()
         ));
+        if !wheel && moved {
+            return None;
+        }
+        self.wheel_search(target)
+    }
+
+    /// The last resort of [`Self::scroll_search`]: the mouse wheel over the
+    /// middle of each wanted window, to the top and then down a few notches
+    /// at a time, as a person scrolls a page. Qt may publish the scroll bars
+    /// of a page without a rectangle (seen on a 1280×720 stand: the bars of
+    /// the Steam page had none), and a bar without a place is not taken by
+    /// [`Self::bars`]; the cards below the fold then stay nameless fillers
+    /// the tree does not open.
+    fn wheel_search(&mut self, target: &Target) -> Option<(Node, String)> {
+        for w in self.s.windows() {
+            let wanted = match target.window {
+                WindowSel::Any => !w.child,
+                WindowSel::Main => w.main,
+                WindowSel::Dialog => !w.main && !w.child,
+                WindowSel::Child => w.child,
+            };
+            if !wanted {
+                continue;
+            }
+            let Some((wx, wy, ww, wh)) = self.s.at.extents(&Node {
+                obj: Some(w.obj.clone()),
+                ..Default::default()
+            }) else {
+                continue;
+            };
+            let at = (wx + ww / 2, wy + wh * 2 / 3);
+            if self.wheel_at(at, true, 40).is_err() {
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            for step in 1..=40 {
+                if let Some(f) = self.found_while_searching(target) {
+                    self.drv.log(format!(
+                        "wheel search: {} found after {} notches down at {},{}",
+                        target.describe(),
+                        (step - 1) * 2,
+                        at.0,
+                        at.1
+                    ));
+                    return Some(f);
+                }
+                if self.wheel_at(at, false, 2).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            self.drv.log(format!(
+                "wheel search: {} not found in 80 notches at {},{}",
+                target.describe(),
+                at.0,
+                at.1
+            ));
+        }
         None
+    }
+
+    /// During a search: the target on screen, or created but out of view —
+    /// then scrolled to precisely.
+    fn found_while_searching(&mut self, target: &Target) -> Option<(Node, String)> {
+        if let Some(f) = self.s.find(target).into_iter().next() {
+            return Some(f);
+        }
+        let (n, w, p) = self.s.find_offscreen(target)?;
+        let ctx = if w.main {
+            String::new()
+        } else {
+            w.title.clone()
+        };
+        if p.visible {
+            return Some((n, ctx));
+        }
+        self.scroll_to(target, &n, &w, &p)
     }
 
     fn wait_for(
@@ -5780,8 +5903,9 @@ impl Run<'_> {
                         Some(at) => at.elapsed() >= Duration::from_secs(15),
                     };
                 if due {
+                    let again = scrolled_at.is_some();
                     scrolled_at = Some(Instant::now());
-                    if let Some(f) = self.scroll_search(target) {
+                    if let Some(f) = self.scroll_search(target, again) {
                         return Ok(Some(f));
                     }
                 }
@@ -6774,6 +6898,7 @@ impl Run<'_> {
                 size,
                 min_count,
                 beside,
+                on_screen,
             } => {
                 // A short grace: the window may still be redrawing after the last action.
                 let grace = s.timeout.min(Duration::from_secs(5));
@@ -6841,6 +6966,22 @@ impl Run<'_> {
                                     bad.push(format!("\"{other}\" on screen to stand beside"))
                                 }
                                 (None, _) => {
+                                    bad.push("a place (the toolkit gave no rectangle)".into())
+                                }
+                            }
+                        }
+                        if *on_screen {
+                            match (self.work_area, self.s.at.extents(&n)) {
+                                (Some(area), Some(rect)) => {
+                                    let (x, y, w, h) = rect;
+                                    measured.push_str(&format!(" at {x},{y} {w}x{h}"));
+                                    bad.extend(sc::outside_area(rect, area));
+                                }
+                                (None, _) => bad.push(
+                                    "on screen: the screen's free area is known on the stand only"
+                                        .into(),
+                                ),
+                                (_, None) => {
                                     bad.push("a place (the toolkit gave no rectangle)".into())
                                 }
                             }
@@ -6932,10 +7073,23 @@ impl Run<'_> {
                     Outcome::Fail(bad.join("; "))
                 }
             }
-            Action::Rows { target, inner } => {
+            Action::Rows {
+                target,
+                inner,
+                slack,
+            } => {
                 // The whole page, scrolled out parts too: the rows are geometry.
-                let laid = self.laid();
-                let (judged, rows, bad) = sc::check_card_rows(&laid, target, inner.as_ref());
+                // Looked at again within the timeout: a grid just filled or
+                // rebuilt is empty or still moving for a moment.
+                let t0 = Instant::now();
+                let (judged, rows, bad) = loop {
+                    let laid = self.laid();
+                    let r = sc::check_card_rows(&laid, target, inner.as_ref(), *slack);
+                    if (r.0 > 0 && r.2.is_empty()) || t0.elapsed() >= s.timeout {
+                        break r;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                };
                 if judged == 0 {
                     Outcome::Fail(format!("no {} on screen to judge", target.describe()))
                 } else if bad.is_empty() {
@@ -6947,6 +7101,12 @@ impl Run<'_> {
                     Outcome::Fail(bad.join("; "))
                 }
             }
+            Action::NoOverlap {
+                target,
+                inner,
+                slack,
+                ink,
+            } => self.no_overlap(s, target, inner.as_ref(), *slack, *ink),
             Action::Placeholders {
                 target,
                 placeholder,
@@ -6975,12 +7135,26 @@ impl Run<'_> {
                     Outcome::Fail(bad.join("; "))
                 }
             }
+            Action::Focus {
+                target,
+                key,
+                presses,
+                max_width,
+            } => self.focus_step(s, target, key, *presses, *max_width),
             Action::Position {
                 target,
                 relation,
                 min_gap,
+                max_gap,
                 within_window,
-            } => self.position(s, target, relation.as_ref(), *min_gap, *within_window),
+            } => self.position(
+                s,
+                target,
+                relation.as_ref(),
+                *min_gap,
+                *max_gap,
+                *within_window,
+            ),
             Action::Script {
                 target,
                 script,
@@ -7657,7 +7831,8 @@ impl Run<'_> {
                 ))
             };
         }
-        if let Err(e) = tr::poke(&conn, &it, "Activate", (STAND_W as i32 - 16, 16)) {
+        let right = self.work_area.map_or(STAND_W as i32, |(x, _, w, _)| x + w);
+        if let Err(e) = tr::poke(&conn, &it, "Activate", (right - 16, 16)) {
             return Outcome::Fail(format!("{}: {e}", it.describe()));
         }
         self.drv
@@ -7864,46 +8039,71 @@ impl Run<'_> {
     /// tesseract as a block of lines, once per preparation of the picture
     /// (see `ocr_read`: inverted grey, a hard threshold, plain grey), each
     /// read with its lines joined by a space.
-    fn ocr_picture(&self, pic: &visual_compare::Rgba, slug: &str) -> Result<Vec<String>, String> {
+    fn ocr_picture(
+        &self,
+        pic: &visual_compare::Rgba,
+        slug: &str,
+        expected: &str,
+    ) -> Result<Vec<String>, String> {
         let magick = which("magick").ok_or("no `magick` (ImageMagick): nothing to read")?;
         let (tesseract, dir, languages) = self.tesseract()?;
+        // The text looked for tells its script: a Latin name read with the
+        // window's own model as well comes out in its letters ("SteamOS"
+        // read «Зеато$» by rus+eng); English alone reads it.
+        let languages = if sc::latin_only(expected) {
+            "eng".to_string()
+        } else {
+            languages
+        };
         let raw = self.out.join(format!(".{slug}-ocr.png"));
         let prepared = self.out.join(format!(".{slug}-ocr-prepared.png"));
         visual_compare::save(pic, &raw)?;
         let mut reads = Vec::new();
-        for filter in [
-            &["-negate", "-level", "20%,80%"][..],
-            &["-threshold", "70%", "-negate"][..],
-            &["-level", "20%,80%"][..],
-        ] {
-            // Four times larger, with a margin of the corner colour: tesseract
-            // reads small interface text poorly and wants room around it.
-            let st = Command::new(&magick)
-                .arg(&raw)
-                .args(["-colorspace", "Gray", "-resize", "400%"])
-                .args(filter)
-                .args(["-bordercolor", "%[pixel:p{0,0}]", "-border", "24"])
-                .arg(&prepared)
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !st.success() {
-                let _ = std::fs::remove_file(&raw);
-                return Err(format!("`magick` failed ({st})"));
+        // tesseract may read a crop as garbage at one size and right at the
+        // next ("Steam Machine" → "N CEINRLYEEGE" at 400%, whole at 300% and
+        // 500%): another size is tried while no read is the whole name. A
+        // text really cut is cut at every size.
+        for scale in sc::ocr_scales(pic.height as i32) {
+            if reads
+                .iter()
+                .any(|r: &String| sc::judge_reading(expected, r) == sc::Reading::Whole)
+            {
+                break;
             }
-            let mut cmd = Command::new(&tesseract);
-            cmd.arg(&prepared).arg("-");
-            if let Some(dir) = &dir {
-                cmd.arg("--tessdata-dir").arg(dir);
-            }
-            let o = cmd
-                .args(["-l", &languages, "--psm", "6"])
-                .stderr(Stdio::null())
-                .output()
-                .map_err(|e| e.to_string())?;
-            let _ = std::fs::remove_file(&prepared);
-            if o.status.success() {
-                let text = String::from_utf8_lossy(&o.stdout);
-                reads.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
+            for filter in [
+                &["-negate", "-level", "20%,80%"][..],
+                &["-threshold", "70%", "-negate"][..],
+                &["-level", "20%,80%"][..],
+            ] {
+                // Larger, with a margin of the corner colour: tesseract reads
+                // small interface text poorly and wants room around it.
+                let st = Command::new(&magick)
+                    .arg(&raw)
+                    .args(["-colorspace", "Gray", "-resize", scale])
+                    .args(filter)
+                    .args(["-bordercolor", "%[pixel:p{0,0}]", "-border", "24"])
+                    .arg(&prepared)
+                    .status()
+                    .map_err(|e| e.to_string())?;
+                if !st.success() {
+                    let _ = std::fs::remove_file(&raw);
+                    return Err(format!("`magick` failed ({st})"));
+                }
+                let mut cmd = Command::new(&tesseract);
+                cmd.arg(&prepared).arg("-");
+                if let Some(dir) = &dir {
+                    cmd.arg("--tessdata-dir").arg(dir);
+                }
+                let o = cmd
+                    .args(["-l", &languages, "--psm", "6"])
+                    .stderr(Stdio::null())
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                let _ = std::fs::remove_file(&prepared);
+                if o.status.success() {
+                    let text = String::from_utf8_lossy(&o.stdout);
+                    reads.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
+                }
             }
         }
         let _ = std::fs::remove_file(&raw);
@@ -8062,7 +8262,8 @@ impl Run<'_> {
                     };
                     let pic = visual_compare::crop(&screen, r)
                         .map_err(|e| format!("{}: {e}", node.short()))?;
-                    let reads = self.ocr_picture(&pic, &format!("{slug}-{}", done.len()))?;
+                    let reads =
+                        self.ocr_picture(&pic, &format!("{slug}-{}", done.len()), &node.name)?;
                     let judged: Vec<sc::Reading> = reads
                         .iter()
                         .map(|r| sc::judge_reading(&node.name, r))
@@ -8520,6 +8721,159 @@ impl Run<'_> {
             .collect()
     }
 
+    /// `no_overlap`: the cards and their parts do not run into each other
+    /// (`sc::check_no_overlap`, the whole page — geometry, scrolled out cards
+    /// too), looked at again within the step's timeout while a grid still
+    /// lays itself out. With `ink`, then once the screen is read
+    /// (`sc::check_ink`) over the cards wholly in view; the lines read and
+    /// the cards they were held against go to `NN-<step>-ink.txt`.
+    fn no_overlap(
+        &mut self,
+        s: &Step,
+        target: &Target,
+        inner: Option<&Target>,
+        slack: i32,
+        ink: bool,
+    ) -> Outcome {
+        let t0 = Instant::now();
+        let (judged, parts, mut bad, nodes, laid) = loop {
+            let nodes = self.s.at.walk(&self.s.main(), true);
+            let laid: Vec<sc::Laid> = nodes
+                .iter()
+                .map(|n| sc::Laid {
+                    depth: n.depth,
+                    role: n.role.clone(),
+                    name: n.name.clone(),
+                    rect: self.s.at.extents(n),
+                    visible: n.has(STATE_VISIBLE),
+                    showing: n.has(STATE_SHOWING),
+                })
+                .collect();
+            let (judged, parts, bad) = sc::check_no_overlap(&laid, target, inner, slack);
+            if (judged > 0 && bad.is_empty()) || t0.elapsed() >= s.timeout {
+                break (judged, parts, bad, nodes, laid);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        if judged == 0 {
+            return Outcome::Fail(format!("no {} on screen to judge", target.describe()));
+        }
+        let mut said = format!(
+            "{judged} × {}, {parts} part(s): none runs into another",
+            target.describe()
+        );
+        if ink {
+            match self.ink(s, target, inner, &nodes, &laid) {
+                Ok((lines, cards, file)) => {
+                    let (read, more) = &lines;
+                    bad.extend(more.iter().cloned());
+                    said.push_str(&format!(
+                        "; {read} line(s) of text read over {cards} card(s) in view stay in their elements ({file})"
+                    ));
+                }
+                Err(e) => bad.push(format!("the screen not read: {e}")),
+            }
+        }
+        if bad.is_empty() {
+            Outcome::Pass(said)
+        } else {
+            Outcome::Fail(bad.join("; "))
+        }
+    }
+
+    /// The `ink` half of `no_overlap`: the cards wholly in view, the screen
+    /// read once (`ocr_read`), `sc::check_ink`. Returns (lines judged,
+    /// complaints), the number of cards held against and the file written.
+    #[allow(clippy::type_complexity)]
+    fn ink(
+        &mut self,
+        s: &Step,
+        target: &Target,
+        inner: Option<&Target>,
+        nodes: &[Node],
+        laid: &[sc::Laid],
+    ) -> Result<((usize, Vec<String>), usize, String), String> {
+        let win = self
+            .s
+            .windows()
+            .into_iter()
+            .find(|w| w.main)
+            .ok_or("no main window")?;
+        let in_view = |me: &Self, nodes: &[Node], laid: &[sc::Laid]| -> Vec<sc::LaidCard> {
+            sc::laid_cards(laid, target, inner)
+                .into_iter()
+                .filter(|c| {
+                    me.s.placed(&nodes[c.index], &win)
+                        .is_some_and(|p| p.visible)
+                })
+                .collect()
+        };
+        let mut cards = in_view(self, nodes, laid);
+        if cards.is_empty() {
+            // A page whose cards stand below the fold of a small window: the
+            // first card is scrolled wholly into view, as `compare` does.
+            let Some(first) = sc::laid_cards(laid, target, inner).into_iter().next() else {
+                return Err("no card to read".into());
+            };
+            let one = Target {
+                name: vec![first.name.clone()],
+                ..target.clone()
+            };
+            self.wholly_in_view(&one, nodes[first.index].clone(), "");
+            std::thread::sleep(Duration::from_secs(1));
+            let nodes = self.s.at.walk(&self.s.main(), true);
+            let laid: Vec<sc::Laid> = nodes
+                .iter()
+                .map(|n| sc::Laid {
+                    depth: n.depth,
+                    role: n.role.clone(),
+                    name: n.name.clone(),
+                    rect: self.s.at.extents(n),
+                    visible: n.has(STATE_VISIBLE),
+                    showing: n.has(STATE_SHOWING),
+                })
+                .collect();
+            cards = in_view(self, &nodes, &laid);
+        }
+        if cards.is_empty() {
+            return Err("no card wholly in view, even scrolled to".into());
+        }
+        self.keep_desktop_below();
+        let lines = self.ocr_read(0)?;
+        let (judged, bad) = sc::check_ink(&lines, &cards, sc::INK_SLACK);
+        let slug = sc::file_slug(self.step_no, &s.label);
+        let file = format!("{slug}-ink.txt");
+        let mut text = String::new();
+        for c in &cards {
+            text.push_str(&format!(
+                "card \"{}\" {}x{} at {},{}\n",
+                c.name, c.rect.2, c.rect.3, c.rect.0, c.rect.1
+            ));
+            for p in &c.parts {
+                let r = p.rect;
+                text.push_str(&format!(
+                    "  part [{}] \"{}\" {}x{} at {},{}\n",
+                    p.role, p.name, r.2, r.3, r.0, r.1
+                ));
+            }
+        }
+        text.push_str("\nlines read (confidence):\n");
+        for l in &lines {
+            text.push_str(&format!(
+                "  \"{}\" {}x{} at {},{} ({:.0})\n",
+                l.text, l.w, l.h, l.x, l.y, l.conf
+            ));
+        }
+        if !bad.is_empty() {
+            text.push_str("\ncomplaints:\n");
+            for b in &bad {
+                text.push_str(&format!("  {b}\n"));
+            }
+        }
+        std::fs::write(self.out.join(&file), text).map_err(|e| e.to_string())?;
+        Ok(((judged, bad), cards.len(), file))
+    }
+
     /// Every string on screen — names, descriptions, the text of text areas —
     /// is free of spelled-out home paths (`sc::home_path_in`); waits up to the
     /// step's timeout for a message on its way out.
@@ -8557,12 +8911,126 @@ impl Run<'_> {
     /// A `position` step: both elements are found as for `assert`, their
     /// rectangles read over AT-SPI and judged by [`sc::check_position`],
     /// again every half second within the grace (a page still laying out).
+    /// `focus`: the keyboard brings the focus to the element, and the focus
+    /// shows there. Two pictures of the element's band (its height and 16
+    /// pixels above and below, the main window's width) — focused, then with
+    /// one more press moving the focus on — must differ, and the columns they
+    /// differ in are the focus mark, at most `max_width` wide. The focus is
+    /// moved back to the element at the end.
+    fn focus_step(
+        &mut self,
+        s: &Step,
+        target: &Target,
+        key: &str,
+        presses: usize,
+        max_width: Option<i32>,
+    ) -> Outcome {
+        let (node, _) = match self.wait_for(target, false, s.timeout) {
+            Ok(Some(f)) => f,
+            Ok(None) => return Outcome::Fail("internal: the element was not returned".into()),
+            Err(o) => return o,
+        };
+        let Some(back) = sc::focus_back_key(key) else {
+            return Outcome::Fail(format!("focus: key \"{key}\" is not a navigation key"));
+        };
+        let sym = sc::keysym(key).unwrap_or(KEYSYM_TAB);
+        let back_sym = sc::keysym(back).unwrap_or(KEYSYM_TAB);
+        let holds = |me: &Self| {
+            focused_stop(&me.s.at, &me.s.main())
+                .is_some_and(|f| f.obj.is_some() && f.obj == node.obj)
+        };
+        let mut pressed = 0;
+        while !holds(self) {
+            if pressed == presses {
+                let now = focused_stop(&self.s.at, &self.s.main())
+                    .map_or("nothing".to_string(), |f| f.short());
+                return Outcome::Fail(format!(
+                    "{key} pressed {presses} time(s) and {} never got the focus (it is on {now})",
+                    node.short()
+                ));
+            }
+            if let Err(e) = self.drv.key(key, sym, None) {
+                return Outcome::Fail(e);
+            }
+            pressed += 1;
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let settle = s.settle.unwrap_or(self.settle);
+        // One round trip first: the press that moves the focus on may scroll
+        // the page to show the next stop. After it both pictures below are
+        // taken at the same scroll position.
+        if self.drv.key(key, sym, None).is_ok() {
+            std::thread::sleep(settle);
+            let _ = self.drv.key(back, back_sym, None);
+        }
+        std::thread::sleep(settle);
+        if !holds(self) {
+            return Outcome::Fail(format!(
+                "{} lost the focus after {key} and {back}: the way back does not return to it",
+                node.short()
+            ));
+        }
+        let Some((_, ny, _, nh)) = self.s.at.extents(&node) else {
+            return Outcome::Fail(format!("{} has no place on screen", node.short()));
+        };
+        let Some((wx, _, ww, _)) = self.s.at.extents_of(&self.s.main()) else {
+            return Outcome::Fail("the main window has no place on screen".into());
+        };
+        let band = visual_compare::Rect {
+            x: i64::from(wx.max(0)),
+            y: i64::from((ny - 16).max(0)),
+            w: i64::from(ww),
+            h: i64::from(nh + 32),
+        };
+        let slug = sc::file_slug(self.step_no, &s.label);
+        let tmp = self.out.join(format!("{slug}-screen.png"));
+        let grab = |me: &mut Self| -> Result<visual_compare::Rgba, String> {
+            let screen = me.capture_screen(&tmp)?;
+            let r = visual_compare::Rect {
+                w: band.w.min(i64::from(screen.width) - band.x),
+                h: band.h.min(i64::from(screen.height) - band.y),
+                ..band
+            };
+            visual_compare::crop(&screen, r)
+        };
+        let on = match grab(self) {
+            Ok(p) => p,
+            Err(e) => return Outcome::Fail(e),
+        };
+        if let Err(e) = self.drv.key(key, sym, None) {
+            return Outcome::Fail(e);
+        }
+        std::thread::sleep(settle);
+        let moved = self.s.at.extents(&node).map(|r| r.1) != Some(ny);
+        let off = grab(self);
+        let _ = self.drv.key(back, back_sym, None);
+        std::thread::sleep(Duration::from_millis(250));
+        let off = match off {
+            Ok(p) => p,
+            Err(e) => return Outcome::Fail(e),
+        };
+        let f_on = self.keep(&slug, "focused", &on);
+        let f_off = self.keep(&slug, "moved-on", &off);
+        let mark = sc::focus_mark(&on, &off, 24);
+        let reached = format!("{key} ×{pressed}");
+        if moved {
+            return Outcome::Fail(format!(
+                "{reached}; the page scrolled when the focus moved on, even after a round trip: the two pictures do not compare; see {f_on}, {f_off}"
+            ));
+        }
+        match sc::check_focus_mark(mark, band.x, 20, max_width) {
+            Ok(said) => Outcome::Pass(format!("{reached}; {said}; see {f_on}, {f_off}")),
+            Err(e) => Outcome::Fail(format!("{reached}; {e}; see {f_on}, {f_off}")),
+        }
+    }
+
     fn position(
         &mut self,
         s: &Step,
         target: &Target,
         relation: Option<&(sc::Side, Target)>,
         min_gap: i32,
+        max_gap: Option<i32>,
         within_window: bool,
     ) -> Outcome {
         let grace = s.timeout.min(Duration::from_secs(5));
@@ -8605,7 +9073,7 @@ impl Run<'_> {
                 .as_ref()
                 .map(|(_, n)| format!(" / {}", n.short()))
                 .unwrap_or_default();
-            match sc::check_position(ar, br, min_gap, win) {
+            match sc::check_position(ar, br, min_gap, max_gap, win) {
                 Ok(m) => return Outcome::Pass(format!("{}{other}: {m} {}", a.short(), ctx(&ac))),
                 Err(e) if t0.elapsed() >= grace => {
                     return Outcome::Fail(format!("{}{other}: {e}", a.short()))
@@ -9136,6 +9604,19 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     // A scenario on this machine's live folders (`[stand] share`) cannot
     // run where they are not: skipped, as a desktop stand without its
     // programs.
+    if let Some(wm) = scen.stand.window_manager.as_deref().filter(|_| !a.live) {
+        if which(wm).is_none() {
+            let why = format!("SKIPPED: this machine has no {wm} (the stand's window manager)");
+            journal.line(&why);
+            let r = format!(
+                "{} accessibility robot — scenario \"{}\"\nfile: {}\n\n== Summary ==\n  {why}\n",
+                app().name(),
+                scen.name,
+                path.display()
+            );
+            return Ok((r, sc::SKIPPED_CODE));
+        }
+    }
     if !a.live && !scen.stand.share.is_empty() {
         let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
         let (_, missing) = share_expanded(&scen.stand.share, &home, &a.out);
@@ -9425,6 +9906,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             .as_ref()
             .map(|st| st.procs.clone())
             .or_else(|| guest_procs.as_ref().map(|g| g.0.clone())),
+        work_area: (!a.live).then(|| scen.stand.work_area()),
         dirs: match &stand {
             Some(st) => stand_dirs(&st.profile),
             None => sc::StandDirs::live(&std::env::var("HOME").unwrap_or_default(), |k| {

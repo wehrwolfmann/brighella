@@ -78,6 +78,10 @@
   same command line and log) and `x_window` (every X window of `x_class` is
   `normal`/`iconic`/`withdrawn` by its `WM_STATE`; a withdrawn one is not
   viewable).
+- `[stand] screen = [w, h]` sets the stand's screen, `panel = N` takes a
+  panel's strip off its bottom (`_NET_WORKAREA`), `window_manager = "openbox"`
+  runs a window manager on the stand; `assert` takes `on_screen = true`: the
+  element lies whole inside the free area.
 - `color` takes `absent = true`: the colour must stay below `share` of the
   area at every look until the timeout; `not_black` is that for black (a
   black window over the desktop's wallpaper).
@@ -111,6 +115,32 @@
   at a system path, read-only, through a throw-away overlay where its folder
   does not exist on this machine. Defects of Debian or Fedora are caught on
   an Arch machine.
+- `[stand] window_args`: arguments of the window on the stand — `["-reverse"]`
+  runs a Qt window right to left without a right-to-left translation.
+- `focus` step (stand only): Tab, BackTab or an arrow is pressed until the
+  element holds the keyboard focus; the focus must show (its band of the
+  screen changes when the focus moves on) and `max_width` caps how wide the
+  focus mark is.
+- `position` takes `max_gap`: the element stands at most that many pixels
+  from the other one — a status or a button next to its label, not pushed to
+  the far edge of a wide window.
+- `full_text` reads a Latin name with the English model alone and enlarges
+  small text (a badge) six times: both were read as nothing or garbage. A crop
+  not read whole is read again at other sizes.
+- Looking for an element below the fold ends with the mouse wheel over the
+  window when no scroll bar helps (a page whose bars have no rectangle): on
+  a wait's second search, or on the first when no bar moved.
+- `ink` forgives 0.6 of one line of text above or below an element (accents,
+  badge edges), not half the element's height.
+- New step `no_overlap`: the cards of a page and their parts do not run into
+  each other — every part inside its card, no two parts of a card and no two
+  cards overlapping (`slack` pixels forgiven); with `ink = true` (the stand)
+  the text read off the screen over the cards in view also stays inside the
+  rectangles the tree gives, which catches a text squeezed by its layout that
+  draws over the element below.
+- `rows` takes `slack`, reports a card pushed down within its row (its top
+  not on the row's line) and looks again within the step's timeout while a
+  grid is still filling.
 - `--all` runs the scenarios of the folders one level down too
   (`tools/robot-scenarios/brighella/…`): one run for every scenario.
 - A scenario whose `[stand] share` this machine lacks (a missing path, a `*`

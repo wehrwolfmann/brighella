@@ -1909,8 +1909,7 @@ where
         .call_method(Some(o.0.as_str()), o.1.as_str(), Some(iface), m, body)
         .ok()?;
     let b = msg.body();
-    let r = b.deserialize::<R>().ok();
-    r
+    b.deserialize::<R>().ok()
 }
 
 fn a11y_name(bus: &zbus::blocking::Connection, o: &A11yObj) -> String {

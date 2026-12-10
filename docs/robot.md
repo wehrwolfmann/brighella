@@ -98,6 +98,14 @@ offline = true                       # the window gets no network (bwrap --unsha
 expect_blocked = true                # the window will call pkexec (a stub): go on, do not stop
 window_size = [1920, 1000]           # the window size instead of the whole 1920×1200 stand screen:
                                      # maximized on 1920×1080 minus a panel and the title bar
+screen = [1366, 768]                 # the stand's screen (Xvfb) instead of 1920×1200
+panel = 40                           # a panel strip at the bottom: the free area
+                                     # (_NET_WORKAREA) the window sees is the screen without it
+window_manager = "openbox"           # a window manager on the stand (marco, xfwm4,
+                                     # openbox): dialogs placed over their parent, moves as on
+                                     # a desktop; not with panel; missing on the machine → skipped
+window_args = ["-reverse"]           # arguments of the window: Qt mirrors it right to left
+                                     # (no right-to-left translation needed)
 
 [[stand.file]]                       # a file written into the stand profile first
 path = "~/.config/conky/W/conky.conf"   # ~/ or $XDG_{CONFIG,DATA,CACHE,STATE}_HOME/
@@ -150,6 +158,13 @@ inner = "push button"                # optional: the element of each card that l
 window = "main"
 
 [[step]]
+do = "no_overlap"                    # nothing of a card runs into anything
+role = "list item"                   # the cards
+inner = "label"                      # optional: the parts judged (default: every named one)
+slack = 1                            # optional: pixels forgiven (default 1)
+ink = true                           # optional, the stand: the text on screen stays in its elements
+
+[[step]]
 do = "placeholders"                  # no card shows the stand-in of a missing picture
 role = "panel"
 placeholder = ["🧩"]
@@ -192,7 +207,36 @@ cards without ids fail, they cannot be told apart; the same size limits), `rows`
 rows by their top edge; the cards of a row must have one height within 2 px, and
 with `inner` the first such element inside each card — its action button — one top
 edge: a card with an extra note is no taller than its neighbours, its button no
-lower; cards scrolled out of view are judged by their rectangle), `placeholders`
+lower; cards scrolled out of view are judged by their rectangle; a card whose
+top is a few pixels below its neighbours' — it starts above the middle of the
+row before — is reported as a row whose tops are not on one line, not taken for
+a row of its own; `slack` — the pixels two edges may differ by, default 2; the
+step looks again within its timeout while a grid is still filling), `no_overlap`
+(the named elements of the main window that match — the cards — and their
+parts: the drawn elements inside each card that match `inner` (roles), every
+named one without it; a part inside another part — the label of a button — is
+not a part of its own. Every part lies inside its card, no two parts of a card
+overlap, no two cards overlap, each by more than `slack` pixels, default 1 — a
+title that took a second line and pushed the source badge out of the card or
+under itself, a card grown into the row below. A part wholly inside another
+part that is not a text (a stand-in icon under the "open large" button laid
+over the whole picture) lies on it by design; on a text — `label`, `text`,
+`heading` — nothing may lie. Scrolled out cards are judged by their
+rectangles; the complaint names both rectangles. `ink = true` (the stand only):
+then the screen is read once with tesseract (see "OCR" below) and every line
+of text over the cards wholly in view (none in view — a small window: the
+first card is scrolled wholly into view first) is held against the tree — a line whose
+middle is in a card does not stand out of it above or below; a line whose
+middle is in a part does not stand out of that part above or below by more
+than 0.6 of one line of its text (an accent over a capital, measured at 0.53;
+the rounded edges of a badge, 0.5 — a text drawn past by a whole line stands
+out by 1.0 or more), and its
+words are that part's own name, not another part's of the card; a line in no
+part does not run into one. The tree has the rectangle a text item was GIVEN:
+a text its layout squeezed draws past it, over the badge below, and only the
+screen shows that. Sideways a line is not judged (tesseract joins a title and
+the star after it); lines below the OCR confidence floor are left out. The
+cards, their parts and every line read go to `NN-<step>-ink.txt`), `placeholders`
 (no matched card holds a drawn element named one of `placeholder` — the stand-in a
 window draws when the card's own picture is missing; a stand-in kept hidden behind
 the real picture does not count; only cards whose contents are published — in
@@ -205,16 +249,28 @@ shown: the page fits without scrolling — with `[stand] window_size`, a maximiz
 of that screen; the report names every bar that is there; `axis = "horizontal"` judges
 the horizontal bars instead — in a narrow window nothing runs past the right edge —
 and `axis = "both"` all of them), `position` (where an element stands: `right_of`, `left_of`, `above` or `below` = `{ name, role, in }` or a plain name
-of another — at least `min_gap` pixels apart (default 0) and overlapping it on the other axis,
+of another — at least `min_gap` pixels apart (default 0), at most `max_gap` when given (a status or
+a button that belongs to a label stands next to it, not at the far edge), and overlapping it on the other axis,
 side by side and not diagonal — and/or `within = "window"`: its whole rectangle inside the
 main window, nothing cut off below; both rectangles are read over AT-SPI and written into
-the report), `not_blank` (stand only: the element's picture on the stand's screen is drawn —
+the report), `focus` (stand only: the keyboard reaches the element and its focus shows —
+`key` (Tab, default; BackTab or an arrow, as a gamepad sends them) is pressed up to `presses`
+times, default 30, until the element holds the focus; after one round trip (on and back, so
+both pictures are taken at the same scroll position) the element's band of the screen — its
+height and 16 pixels above and below, the main window's width — is taken focused and with one
+more press moving the focus on, and the focus is moved back; at least 20 pixels must change
+(else the focus does not show), and `max_width` caps the columns they span — a row's focus
+mark stays in the row, not across the window; the two bands are kept as
+`NN-<step>-focused.png` and `NN-<step>-moved-on.png`), `not_blank` (stand only: the element's picture on the stand's screen is drawn —
 at least `min_colors` distinct colours, default 64, and none covering more than `max_share`
 of it, default 0.9; a preview left empty, black or showing only a placeholder fails; the
 picture is kept as `NN-<step>-picture.png`), `full_text` (stand only: every element that matches — usually
 `role = "label"` and the `name`s of card titles — shows its whole name: each name is waited for and
 scrolled wholly into view, its rectangle is cut from the screen and read with tesseract (see "OCR"
-below); the read must be the name, forgiving a misread letter in eight — a trailing "…" or only the
+below) — a name in Latin letters with the English model alone (the window's own model turns "SteamOS"
+into «Зеато$»), a crop under 20 px (the 11 px text of a badge) enlarged six times, not four; while no read is the whole
+name, the crop is read again at other sizes (tesseract reads one crop as garbage at one size and right
+at the next — a text really cut is cut at every size); the read must be the name, forgiving a misread letter in eight — a trailing "…" or only the
 beginning of the name is a cut text; `min_count` — at least that many such elements; `tooltip = true` —
 an element still cut passes when the pointer over it brings a `tool tip` with its whole name, the
 honest end of a card really too narrow; the picture of a cut one is kept as `NN-<step>-cut-K.png`), `script` (elements on screen — all, or those of
@@ -288,7 +344,12 @@ Quick flattens the tree, and the bar of the page content passes for the bar of t
 side panel next to it.
 A card a grid has not created yet is looked for by moving every vertical
 scroll bar from the top down; as soon as the target appears in the tree, the
-precise scroll above takes over. The view stays where the search ended. Each
+precise scroll above takes over. When no bar helps — Qt may publish the bars of a
+page without a rectangle (a 1280×720 stand: the Steam page), and a bar without
+a place cannot be judged or turned — the mouse wheel turns over the middle of
+the window, to the top and then down two notches at a time, as a person
+scrolls; the cards below the fold, nameless fillers until then, come into the
+tree. The view stays where the search ended. Each
 attempt is in the actions list of the report. Checking these paths on the stand:
 `REXON_A11Y_SCROLL_FROM=1` (no wheel), `REXON_A11Y_IGNORE_SHOWING=in` (SHOWING
 ignored for an element of a card — the live case; `=1` — for every target),
@@ -1593,4 +1654,39 @@ Inspecting by hand: Accerciser (GUI tree browser) shows the same tree; KDE's
 selenium-webdriver-at-spi drives the same AT-SPI interfaces from Python tests.
 
 ---
+
+## A small screen: `screen`, `panel`, `window_manager`, `on_screen`
+
+A window that fits 1920×1200 may hide its buttons on a laptop. `[stand]
+screen` sets the stand's screen, `panel` takes a strip off its bottom as a
+desktop panel does (the root window's `_NET_WORKAREA`, which Qt and GTK read as
+the available geometry), and `window_manager` runs a real window manager, so
+that a dialog is placed over its parent and keeps its top edge when it grows,
+as on a desktop (Marco re-fits a window that grew past the screen, Openbox and
+Xfwm4 keep its top edge, as Muffin does). `assert` with `on_screen = true` checks that the element's
+whole rectangle lies inside the free area (the whole screen with a window
+manager) and names the edge that does not:
+
+```toml
+[stand]
+screen = [1366, 768]
+window_size = [1366, 700]
+window_manager = "openbox"
+
+[[step]]
+do = "press"
+name = "Show the commands"
+window = "dialog"
+
+[[step]]
+do = "assert"
+label = "Yes is on screen"
+name = "Yes"
+role = "push button"
+window = "dialog"
+on_screen = true
+```
+
+`on_screen` judges only on the stand (the free area of a live session is not
+known) and not together with `gone`.
 

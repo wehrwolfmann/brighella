@@ -601,6 +601,24 @@ pub struct StandConfig {
     /// title bar. Checked with `do = "fits"`.
     #[serde(default)]
     pub window_size: Option<[u32; 2]>,
+    /// `[width, height]` of the stand's screen (Xvfb) instead of
+    /// [`STAND_SCREEN`]: a laptop's 1366×768, where a dialog taller than the
+    /// screen hides its buttons. A window that does not fit is spread over it.
+    #[serde(default)]
+    pub screen: Option<[u32; 2]>,
+    /// A desktop panel's strip at the bottom of the screen, pixels: the stand
+    /// sets the screen's free area (`_NET_WORKAREA`) without it, as a panel
+    /// does, so the window sees the space a person has. `on_screen` judges
+    /// against that area.
+    #[serde(default)]
+    pub panel: Option<u32>,
+    /// A window manager on the stand's screen (`"marco"`): frames, placement
+    /// of dialogs over their parent and their moves as on a desktop. A
+    /// machine without it skips the scenario (exit code [`SKIPPED_CODE`]).
+    /// Not with `panel`: the window manager computes the free area itself.
+    /// The environment variable `BRIGHELLA_A11Y_STAND_WM` overrides it.
+    #[serde(default)]
+    pub window_manager: Option<String>,
     /// The distribution the window believes it runs on: a name of
     /// [`crate::stand_system::DISTROS`] (`debian`, `lmde`, `fedora`…) whose
     /// `os-release` is shown READ-ONLY at `/etc/os-release` and
@@ -689,9 +707,28 @@ pub struct StandConfig {
     /// no wallpaper window covers the screen.
     #[serde(default)]
     pub background: Option<String>,
+    /// Command-line arguments of the window on the stand, e.g. `["-reverse"]`
+    /// — Qt lays a window out right to left with it, the way a right-to-left
+    /// language does, without that language's translation.
+    #[serde(default)]
+    pub window_args: Vec<String>,
 }
 
 impl StandConfig {
+    /// The stand's screen, `width × height` ([`StandConfig::screen`] or
+    /// [`STAND_SCREEN`]).
+    pub fn screen_size(&self) -> (u32, u32) {
+        self.screen.map(|[w, h]| (w, h)).unwrap_or(STAND_SCREEN)
+    }
+
+    /// The screen's free area `(x, y, width, height)`: the screen without
+    /// the [`StandConfig::panel`] strip.
+    pub fn work_area(&self) -> (i32, i32, i32, i32) {
+        let (w, h) = self.screen_size();
+        let panel = self.panel.unwrap_or(0).min(h);
+        (0, 0, w as i32, (h - panel) as i32)
+    }
+
     /// The `os-release` text the stand shows (`os_release`, else the
     /// `distro`'s), `None`: the machine's own.
     pub fn os_release_text(&self) -> Option<String> {
@@ -1208,6 +1245,11 @@ struct RawStep {
     /// many elements have the writing system.
     #[serde(default)]
     min_count: Option<usize>,
+    /// `assert`: the element's whole rectangle lies in the stand screen's
+    /// free area ([`StandConfig::work_area`]): a button pushed below the
+    /// bottom edge by a dialog taller than the screen fails.
+    #[serde(default)]
+    on_screen: bool,
     #[serde(default)]
     names: Vec<String>,
     #[serde(default)]
@@ -1219,9 +1261,20 @@ struct RawStep {
     #[serde(default)]
     except: Vec<String>,
     /// `rows`: the role(s) of the element inside every card (its action
-    /// button) that stands on one line across a row of cards.
+    /// button) that stands on one line across a row of cards; `no_overlap`:
+    /// the role(s) of the parts of a card judged.
     #[serde(default)]
     inner: OneOrMany,
+    /// `rows`, `no_overlap`: how many pixels edges may differ by and still
+    /// count as one line, or rectangles run into each other unnoticed
+    /// (default [`ROW_SLACK`] for rows, [`DEFAULT_OVERLAP_SLACK`] for
+    /// no_overlap).
+    #[serde(default)]
+    slack: Option<i32>,
+    /// `no_overlap`: also read the screen (the stand only) — the text drawn
+    /// over the cards stays inside its elements.
+    #[serde(default)]
+    ink: bool,
     /// `placeholders`: the names of the stand-in a window draws for a missing
     /// picture ("🧩"); a card holding one fails.
     #[serde(default)]
@@ -1363,6 +1416,9 @@ struct RawStep {
     /// `script`: at most this many (0: none at all).
     #[serde(default)]
     max_count: Option<usize>,
+    /// `focus`: at most this many key presses to bring the focus there.
+    #[serde(default)]
+    presses: Option<usize>,
     /// `not_blank`: the least number of distinct colours.
     #[serde(default)]
     min_colors: Option<usize>,
@@ -1614,6 +1670,36 @@ impl SizeReq {
     }
 }
 
+/// How the rectangle `(x, y, w, h)` leaves the free area `(ax, ay, aw, ah)`
+/// of the screen: "the bottom edge 912 is below the free area (728)"; empty
+/// when the whole of it is inside.
+pub fn outside_area(rect: (i32, i32, i32, i32), area: (i32, i32, i32, i32)) -> Vec<String> {
+    let (x, y, w, h) = rect;
+    let (ax, ay, aw, ah) = area;
+    let mut bad = Vec::new();
+    if x < ax {
+        bad.push(format!("the left edge {x} is left of the free area ({ax})"));
+    }
+    if y < ay {
+        bad.push(format!("the top edge {y} is above the free area ({ay})"));
+    }
+    if x + w > ax + aw {
+        bad.push(format!(
+            "the right edge {} is right of the free area ({})",
+            x + w,
+            ax + aw
+        ));
+    }
+    if y + h > ay + ah {
+        bad.push(format!(
+            "the bottom edge {} is below the free area ({})",
+            y + h,
+            ay + ah
+        ));
+    }
+    bad
+}
+
 /// Where an `assert` wants the element against another one on screen
 /// (`right_of`, `left_of`: names of the other element, as `name` finds it):
 /// a picture beside the text, not above it.
@@ -1708,6 +1794,8 @@ pub enum Action {
         size: SizeReq,
         min_count: Option<usize>,
         beside: Beside,
+        /// The whole rectangle in the screen's free area (stand only).
+        on_screen: bool,
     },
     /// `first` comes before every other of `names` (empty: before every
     /// sibling of its role, e.g. the other cards); names not on screen are
@@ -1732,6 +1820,20 @@ pub enum Action {
     Rows {
         target: Target,
         inner: Option<Target>,
+        slack: i32,
+    },
+    /// The cards (`target`) of the main window and their parts (`inner`;
+    /// every named element without it) do not run into each other: each part
+    /// inside its card, no two parts of a card overlapping, no two cards
+    /// overlapping — by more than `slack` pixels. With `ink` (the stand
+    /// only), the text read off the screen over the cards in view stays in
+    /// the rectangles of its elements too. See [`check_no_overlap`] and
+    /// [`check_ink`].
+    NoOverlap {
+        target: Target,
+        inner: Option<Target>,
+        slack: i32,
+        ink: bool,
     },
     /// No card (`target`) of the main window holds a placeholder: an element
     /// named one of `placeholder`, the stand-in the window draws when the
@@ -1805,7 +1907,23 @@ pub enum Action {
         target: Target,
         relation: Option<(Side, Target)>,
         min_gap: i32,
+        /// At most this many pixels from the other element (`max_gap`):
+        /// a status or a button that belongs to a label stands next to it,
+        /// not at the far edge of the window.
+        max_gap: Option<i32>,
         within_window: bool,
+    },
+    /// The keyboard reaches the element: `key` (Tab, BackTab or an arrow) is
+    /// pressed up to `presses` times until the element holds the focus; the
+    /// focus must SHOW — the element's band of the screen changes when one
+    /// more press moves the focus on (the robot moves it back after) — and
+    /// the changed band is at most `max_width` pixels wide (a row's focus
+    /// mark stays in the row, not across the window).
+    Focus {
+        target: Target,
+        key: String,
+        presses: usize,
+        max_width: Option<i32>,
     },
     /// The picture of the element on the stand's screen is drawn: at least
     /// `min_colors` distinct colours and none covering more than
@@ -2425,8 +2543,56 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
     }
     check_stand_fakes(&raw.stand)?;
     check_stand_system(&raw.stand)?;
+    if let Some([w, h]) = raw.stand.screen {
+        if !(640..=7680).contains(&w) || !(480..=4320).contains(&h) {
+            return Err(format!(
+                "scenario: [stand] screen = [{w}, {h}]: from 640×480 up to 7680×4320"
+            ));
+        }
+    }
+    if let Some(p) = raw.stand.panel {
+        let (_, sh) = raw.stand.screen_size();
+        if p == 0 || p > sh / 4 {
+            return Err(format!(
+                "scenario: [stand] panel = {p}: from 1 up to a quarter of the screen height ({})",
+                sh / 4
+            ));
+        }
+    }
+    if let Some(wm) = raw.stand.window_manager.as_deref() {
+        if !WINDOW_MANAGERS.contains(&wm) {
+            return Err(format!(
+                "scenario: [stand] window_manager = {wm:?}: one of {}",
+                WINDOW_MANAGERS.join(", ")
+            ));
+        }
+        if raw.stand.panel.is_some() {
+            return Err(
+                "scenario: [stand] window_manager and panel together: the window manager \
+                        computes the free area itself"
+                    .into(),
+            );
+        }
+        if raw.stand.desktop.is_some() {
+            return Err(
+                "scenario: [stand] window_manager and desktop together: a desktop stand \
+                        brings its own"
+                    .into(),
+            );
+        }
+    }
+    if let Some(a) = raw
+        .stand
+        .window_args
+        .iter()
+        .find(|a| a.is_empty() || a.contains('\0'))
+    {
+        return Err(format!(
+            "scenario: [stand] window_args: {a:?} is not an argument"
+        ));
+    }
     if let Some([w, h]) = raw.stand.window_size {
-        let (sw, sh) = STAND_SCREEN;
+        let (sw, sh) = raw.stand.screen_size();
         if w < 320 || h < 240 || w > sw || h > sh {
             return Err(format!(
                 "scenario: [stand] window_size = [{w}, {h}]: from 320×240 up to the stand screen {sw}×{sh}"
@@ -2674,6 +2840,11 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                         "step {n} (assert): min_count counts on screen, not with gone"
                     ));
                 }
+                if r.gone && r.on_screen {
+                    return Err(format!(
+                        "step {n} (assert): on_screen is checked on screen, not with gone"
+                    ));
+                }
                 Action::Assert {
                     target,
                     gone: r.gone,
@@ -2681,6 +2852,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     size,
                     min_count: r.min_count,
                     beside,
+                    on_screen: r.on_screen,
                 }
             }
             "order" => {
@@ -2738,6 +2910,24 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                         role: inner,
                         ..Target::default()
                     }),
+                    slack: slack_of(r, ROW_SLACK, n)?,
+                }
+            }
+            "no_overlap" => {
+                need_target(&target)?;
+                let inner = r.inner.list();
+                let mut target = target;
+                if r.window.is_none() {
+                    target.window = WindowSel::Main;
+                }
+                Action::NoOverlap {
+                    target,
+                    inner: (!inner.is_empty()).then(|| Target {
+                        role: inner,
+                        ..Target::default()
+                    }),
+                    slack: slack_of(r, DEFAULT_OVERLAP_SLACK, n)?,
+                    ink: r.ink,
                 }
             }
             "placeholders" => {
@@ -2844,6 +3034,23 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
 
             "position" => position_of(r, target, n)?,
+            "focus" => {
+                need_target(&target)?;
+                let key = r.key.clone().unwrap_or_else(|| "Tab".to_string());
+                if focus_back_key(&key).is_none() {
+                    return Err(format!(
+                        "step {n} (focus): key = \"{key}\" (Tab, BackTab, Up, Down, Left, Right)"
+                    ));
+                }
+                let presses = r.presses.unwrap_or(30);
+                if presses == 0 || presses > 200 {
+                    return Err(format!("step {n} (focus): presses is 1…200"));
+                }
+                if r.max_width.is_some_and(|w| w <= 0) {
+                    return Err(format!("step {n} (focus): max_width must be positive"));
+                }
+                Action::Focus { target, key, presses, max_width: r.max_width }
+            }
             "script" => {
                 if !target.name.is_empty() {
                     return Err(format!("step {n} (script): select elements by role, contains or in, not by name"));
@@ -3181,7 +3388,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, rows, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, accessible, scroll, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run)"
                 ))
             }
         };
@@ -3317,6 +3524,12 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
+        if !matches!(action, Action::Assert { .. }) && r.on_screen {
+            return Err(format!(
+                "step {n} ({}): on_screen is only for assert",
+                r.kind
+            ));
+        }
         if !matches!(action, Action::Assert { .. } | Action::XWindow { .. })
             && !r.state.list().is_empty()
         {
@@ -3345,9 +3558,13 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         ) && [r.min_width, r.max_width, r.min_height, r.max_height]
             .iter()
             .any(Option::is_some)
+            && !(matches!(action, Action::Focus { .. })
+                && [r.min_width, r.min_height, r.max_height]
+                    .iter()
+                    .all(Option::is_none))
         {
             return Err(format!(
-                "step {n} ({}): min_/max_width and _height are only for assert, pictures and unique",
+                "step {n} ({}): min_/max_width and _height are only for assert, pictures and unique (max_width also for focus)",
                 r.kind
             ));
         }
@@ -3372,7 +3589,8 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
-        if (!matches!(action, Action::Align { .. }) && r.max_gap.is_some())
+        if (!matches!(action, Action::Align { .. } | Action::Position { .. })
+            && r.max_gap.is_some())
             || (!matches!(
                 action,
                 Action::Align { .. }
@@ -3382,18 +3600,29 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             ) && !r.except.is_empty())
         {
             return Err(format!(
-                "step {n} ({}): max_gap is only for align, except for align, accessible, no_warnings and desktop_entry",
+                "step {n} ({}): max_gap is only for align and position, except for align, accessible, no_warnings and desktop_entry",
                 r.kind
             ));
         }
-        if !matches!(action, Action::Rows { .. }) && !r.inner.list().is_empty() {
-            return Err(format!("step {n} ({}): inner is only for rows", r.kind));
+        if !matches!(action, Action::Rows { .. } | Action::NoOverlap { .. })
+            && (!r.inner.list().is_empty() || r.slack.is_some())
+        {
+            return Err(format!(
+                "step {n} ({}): inner and slack are only for rows and no_overlap",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::NoOverlap { .. }) && r.ink {
+            return Err(format!("step {n} ({}): ink is only for no_overlap", r.kind));
         }
         if !matches!(action, Action::Placeholders { .. }) && !r.placeholder.is_empty() {
             return Err(format!(
                 "step {n} ({}): placeholder is only for placeholders",
                 r.kind
             ));
+        }
+        if !matches!(action, Action::Focus { .. }) && r.presses.is_some() {
+            return Err(format!("step {n} ({}): presses is only for focus", r.kind));
         }
         if !matches!(action, Action::ScrollBars { .. }) && r.min_length.is_some() {
             return Err(format!(
@@ -3457,6 +3686,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     size,
                     min_count,
                     beside,
+                    on_screen,
                     ..
                 } => {
                     t.role.is_empty()
@@ -3465,6 +3695,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                         && size.is_empty()
                         && min_count.is_none()
                         && beside.is_empty()
+                        && !on_screen
                         && !(t.name.is_empty() && t.contains.is_empty())
                 }
                 Action::Untranslated { .. } => true,
@@ -3510,12 +3741,19 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 | Action::RunApp { .. }
                 | Action::Notification { .. }
                 | Action::Clipboard { .. }
+                | Action::Focus { .. }
         );
         let only = match r.only.as_deref() {
             // Golden pictures are taken on the stand (its screen, fonts and
             // theme); a live desktop draws differently, so compare is stand-only.
             None if compare || stand_only => Only::Stand,
-            None if r.ocr => Only::Stand,
+            None if r.ocr || r.ink => Only::Stand,
+            Some("live") | Some("both") if r.ink => {
+                return Err(format!(
+                    "step {n} ({}): ink reads the stand's screen only",
+                    r.kind
+                ))
+            }
             Some("live") | Some("both") if compare => {
                 return Err(format!(
                     "step {n} (compare): runs on the stand only (golden pictures are the stand's)"
@@ -3618,6 +3856,9 @@ fn default_label(a: &Action) -> String {
         Action::Rows { target, .. } => {
             format!("assert the rows of {} are even", target.describe())
         }
+        Action::NoOverlap { target, .. } => {
+            format!("assert nothing of {} runs into anything", target.describe())
+        }
         Action::Placeholders { target, .. } => {
             format!("assert no {} shows a placeholder", target.describe())
         }
@@ -3625,12 +3866,16 @@ fn default_label(a: &Action) -> String {
         Action::Position {
             target,
             relation,
+            max_gap,
             within_window,
             ..
         } => {
             let mut parts = Vec::new();
             if let Some((side, b)) = relation {
                 parts.push(format!("{} {}", side.words(), b.describe()));
+            }
+            if let Some(m) = max_gap {
+                parts.push(format!("at most {m} px apart"));
             }
             if *within_window {
                 parts.push("inside the window".to_string());
@@ -3645,6 +3890,18 @@ fn default_label(a: &Action) -> String {
             None => format!("at least {min} {} texts on screen", script.word()),
         },
         Action::NotBlank { target, .. } => format!("{} shows a picture", target.describe()),
+        Action::Focus {
+            target,
+            key,
+            max_width,
+            ..
+        } => match max_width {
+            Some(w) => format!(
+                "{key} reaches {}, its focus shows, at most {w} px wide",
+                target.describe()
+            ),
+            None => format!("{key} reaches {}, its focus shows", target.describe()),
+        },
         Action::FullText { target, .. } => format!("{} reads whole on screen", target.describe()),
         Action::Shot => "screenshot".to_string(),
         Action::Compare { region, golden, .. } => format!(
@@ -4109,23 +4366,120 @@ fn position_of(r: &RawStep, target: Target, n: usize) -> Result<Action, String> 
     if min_gap < 0 {
         return Err(format!("step {n} (position): min_gap is negative"));
     }
+    if let Some(m) = r.max_gap {
+        if relation.is_none() {
+            return Err(format!(
+                "step {n} (position): max_gap needs right_of, left_of, above or below"
+            ));
+        }
+        if m < min_gap {
+            return Err(format!(
+                "step {n} (position): max_gap {m} is less than min_gap {min_gap}"
+            ));
+        }
+    }
     Ok(Action::Position {
         target: target.clone(),
         relation,
         min_gap,
+        max_gap: r.max_gap,
         within_window,
     })
 }
 
 /// The judgement of a `position` step on rectangles `(x, y, w, h)` of the
 /// screen: `a` on `side` of `b` with at least `min_gap` pixels between
-/// them, the two overlapping on the other axis (side by side, not one
+/// them (and at most `max_gap`, when given), the two overlapping on the other axis (side by side, not one
 /// diagonally away from the other); `window` — `a` wholly inside it.
 /// Returns what was measured, or every rule broken.
+/// The key that undoes a `focus` step's key (moves the focus back), or
+/// `None` for a key the step does not take.
+pub fn focus_back_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "Tab" => "BackTab",
+        "BackTab" => "Tab",
+        "Up" => "Down",
+        "Down" => "Up",
+        "Left" => "Right",
+        "Right" => "Left",
+        _ => return None,
+    })
+}
+
+/// What a `focus` step reads from the two pictures of the element's band
+/// (focused, then with the focus moved on): the pixels whose colour moved by
+/// more than `threshold` in any channel, and the columns they span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusMark {
+    pub changed: usize,
+    pub left: i64,
+    pub right: i64,
+}
+
+pub fn focus_mark(
+    a: &crate::visual_compare::Rgba,
+    b: &crate::visual_compare::Rgba,
+    threshold: u8,
+) -> FocusMark {
+    let mut m = FocusMark {
+        changed: 0,
+        left: i64::MAX,
+        right: -1,
+    };
+    if a.width != b.width || a.height != b.height {
+        return m;
+    }
+    let w = a.width as usize;
+    for (i, (p, q)) in a
+        .data
+        .chunks_exact(4)
+        .zip(b.data.chunks_exact(4))
+        .enumerate()
+    {
+        let moved = (0..3).any(|c| p[c].abs_diff(q[c]) > threshold);
+        if moved {
+            let x = (i % w) as i64;
+            m.changed += 1;
+            m.left = m.left.min(x);
+            m.right = m.right.max(x);
+        }
+    }
+    m
+}
+
+/// The verdict of a `focus` step on a [`FocusMark`]: the focus shows (at
+/// least `min_changed` pixels changed) and its mark is at most `max_width`
+/// wide. `band_x` is the screen x of the band's left edge.
+pub fn check_focus_mark(
+    m: FocusMark,
+    band_x: i64,
+    min_changed: usize,
+    max_width: Option<i32>,
+) -> Result<String, String> {
+    if m.changed < min_changed {
+        return Err(format!(
+            "the focus does not show: {} pixel(s) of the element's band change when the focus leaves it (wanted at least {min_changed})",
+            m.changed
+        ));
+    }
+    let width = m.right - m.left + 1;
+    let said = format!(
+        "the focus shows: {} pixels change, the mark spans x {}…{} ({width} px)",
+        m.changed,
+        band_x + m.left,
+        band_x + m.right
+    );
+    match max_width {
+        Some(w) if width > i64::from(w) => Err(format!("{said}: wider than {w} px")),
+        _ => Ok(said),
+    }
+}
+
 pub fn check_position(
     a: (i32, i32, i32, i32),
     b: Option<(Side, (i32, i32, i32, i32))>,
     min_gap: i32,
+    max_gap: Option<i32>,
     window: Option<(i32, i32, i32, i32)>,
 ) -> Result<String, String> {
     let (ax, ay, aw, ah) = a;
@@ -4145,6 +4499,12 @@ pub fn check_position(
         if gap < min_gap {
             bad.push(format!(
                 "not {} the other ({bw}x{bh} at {bx},{by}): gap {gap} px, wanted at least {min_gap}",
+                side.words()
+            ));
+        }
+        if let Some(max_gap) = max_gap.filter(|m| gap > *m) {
+            bad.push(format!(
+                "too far {} the other ({bw}x{bh} at {bx},{by}): gap {gap} px, wanted at most {max_gap}",
                 side.words()
             ));
         }
@@ -4856,6 +5216,20 @@ pub struct Laid {
 /// How many pixels two edges may differ by and still count as one line.
 pub const ROW_SLACK: i32 = 2;
 
+/// How many pixels two rectangles of `no_overlap` may run into each other
+/// unnoticed: Qt rounds a fractional layout to whole pixels both ways.
+pub const DEFAULT_OVERLAP_SLACK: i32 = 1;
+
+/// `slack` of a `rows` or `no_overlap` step: `default` when not given,
+/// never negative.
+fn slack_of(r: &RawStep, default: i32, n: usize) -> Result<i32, String> {
+    match r.slack {
+        None => Ok(default),
+        Some(v) if v >= 0 => Ok(v),
+        Some(v) => Err(format!("step {n} ({}): slack {v} is negative", r.kind)),
+    }
+}
+
 /// The cards among `items`: every NAMED element that matches `target` and is
 /// not inside another match, with the end (exclusive) of its subtree. A card
 /// carries its title as its name; an unnamed container of the same role (the
@@ -4881,18 +5255,24 @@ fn cards_of(items: &[Laid], target: &Target) -> Vec<(usize, usize)> {
 }
 
 /// The cards (`target`) of `items` grouped in rows — the cards whose top
-/// edges are within [`ROW_SLACK`] — and judged: the cards of a row have one
+/// edges are within `slack` pixels ([`ROW_SLACK`] by default) — and judged:
+/// the cards of a row have one
 /// height (a short card next to a tall one is a ragged row), and the first
 /// `inner` element of each card (its action button) has one top edge across
 /// the row (a button right under its text jumps up and down along the row).
 /// Cards without a rectangle are not judged; a card without an `inner`
-/// element is judged by its height only. Returns the number of cards judged,
+/// element is judged by its height only. Two such rows that stand side by
+/// side — the next one starts above the middle of the shortest card of the
+/// one before — are one row of the screen whose cards do not share a top
+/// edge (one card pushed down by a few pixels would otherwise make a row of
+/// its own, never compared). Returns the number of cards judged,
 /// the number of rows with more than one card and the complaints, e.g.
 /// "row at y 412: the cards differ in height: \"Weather\" 180 px, \"Radio\" 204 px".
 pub fn check_card_rows(
     items: &[Laid],
     target: &Target,
     inner: Option<&Target>,
+    slack: i32,
 ) -> (usize, usize, Vec<String>) {
     struct Card {
         name: String,
@@ -4922,22 +5302,38 @@ pub fn check_card_rows(
     let mut rows = 0;
     let mut bad = Vec::new();
     let mut start = 0;
+    // The row before: its top edge and the middle of its shortest card.
+    let mut before: Option<(i32, i32, String)> = None;
     while start < cards.len() {
         let top = cards[start].rect.1;
         let end = (start..cards.len())
-            .find(|&j| cards[j].rect.1 - top > ROW_SLACK)
+            .find(|&j| cards[j].rect.1 - top > slack)
             .unwrap_or(cards.len());
         let row = &cards[start..end];
         start = end;
+        let list = |v: Vec<String>| v.join(", ");
+        if let Some((btop, middle, bname)) = before.take() {
+            if top < middle {
+                bad.push(format!(
+                    "row at y {btop}: the tops are not on one line: \"{bname}\" at y {btop}, {}",
+                    list(
+                        row.iter()
+                            .map(|c| format!("\"{}\" at y {}", c.name, c.rect.1))
+                            .collect()
+                    )
+                ));
+            }
+        }
+        let shortest = row.iter().map(|c| c.rect.3).min().unwrap_or(0);
+        before = Some((top, top + shortest / 2, row[0].name.clone()));
         if row.len() < 2 {
             continue;
         }
         rows += 1;
-        let list = |v: Vec<String>| v.join(", ");
         let (lo, hi) = row.iter().fold((i32::MAX, i32::MIN), |(lo, hi), c| {
             (lo.min(c.rect.3), hi.max(c.rect.3))
         });
-        if hi - lo > ROW_SLACK {
+        if hi - lo > slack {
             bad.push(format!(
                 "row at y {top}: the cards differ in height: {}",
                 list(
@@ -4956,7 +5352,7 @@ pub fn check_card_rows(
             .fold((i32::MAX, i32::MIN), |(lo, hi), (_, (_, y))| {
                 (lo.min(*y), hi.max(*y))
             });
-        if tops.len() > 1 && hi - lo > ROW_SLACK {
+        if tops.len() > 1 && hi - lo > slack {
             bad.push(format!(
                 "row at y {top}: the buttons are not on one line: {}",
                 list(
@@ -4968,6 +5364,335 @@ pub fn check_card_rows(
         }
     }
     (judged, rows, bad)
+}
+
+/// One card of a `no_overlap` step: its title, its rectangle and the parts
+/// judged inside it, with the index of the card in `items`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaidCard {
+    pub index: usize,
+    pub name: String,
+    pub rect: (i32, i32, i32, i32),
+    pub parts: Vec<LaidPart>,
+}
+
+/// One part of a [`LaidCard`]: its role, name and rectangle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaidPart {
+    pub role: String,
+    pub name: String,
+    pub rect: (i32, i32, i32, i32),
+}
+
+/// Roles of text: nothing may lie on a text, not even wholly inside it.
+const TEXT_ROLES: &[&str] = &["label", "text", "static", "heading", "paragraph"];
+
+/// The cards (`target`) of `items` with a rectangle, and in each the drawn
+/// (VISIBLE) elements that have a rectangle and match `inner` — every
+/// named one without it. A part inside another part (the label of a
+/// button) is left out: it lies in its holder by design.
+pub fn laid_cards(items: &[Laid], target: &Target, inner: Option<&Target>) -> Vec<LaidCard> {
+    let real = |r: Option<(i32, i32, i32, i32)>| r.filter(|r| r.2 > 0 && r.3 > 0);
+    cards_of(items, target)
+        .into_iter()
+        .filter_map(|(i, end)| {
+            let rect = real(items[i].rect)?;
+            let mut parts = Vec::new();
+            // The subtree end of the last part taken: what lies before it is
+            // inside that part.
+            let mut inside_until = 0;
+            for j in i + 1..end {
+                let e = &items[j];
+                if j < inside_until {
+                    continue;
+                }
+                let Some(r) = real(e.rect) else { continue };
+                let wanted = match inner {
+                    Some(t) => t.matches(&e.role, &e.name, "", ""),
+                    None => !e.name.trim().is_empty(),
+                };
+                if !e.visible || !wanted {
+                    continue;
+                }
+                inside_until = (j + 1..end)
+                    .find(|&k| items[k].depth <= e.depth)
+                    .unwrap_or(end);
+                parts.push(LaidPart {
+                    role: e.role.clone(),
+                    name: e.name.clone(),
+                    rect: r,
+                });
+            }
+            Some(LaidCard {
+                index: i,
+                name: items[i].name.clone(),
+                rect,
+                parts,
+            })
+        })
+        .collect()
+}
+
+/// How far two rectangles run into each other: the overlap along x and
+/// along y, pixels (negative: the gap between them).
+fn overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> (i32, i32) {
+    (
+        (a.0 + a.2).min(b.0 + b.2) - a.0.max(b.0),
+        (a.1 + a.3).min(b.1 + b.3) - a.1.max(b.1),
+    )
+}
+
+/// `inner` lies in `outer`, give or take `slack` pixels on every side.
+fn lies_in(inner: (i32, i32, i32, i32), outer: (i32, i32, i32, i32), slack: i32) -> bool {
+    inner.0 >= outer.0 - slack
+        && inner.1 >= outer.1 - slack
+        && inner.0 + inner.2 <= outer.0 + outer.2 + slack
+        && inner.1 + inner.3 <= outer.1 + outer.3 + slack
+}
+
+fn rect_words(r: (i32, i32, i32, i32)) -> String {
+    format!("{}x{} at {},{}", r.2, r.3, r.0, r.1)
+}
+
+/// The layout of the cards (`target`) of `items` holds together: every
+/// judged part of a card ([`laid_cards`]) lies inside its card, no two parts
+/// of one card run into each other, and no two cards run into each other —
+/// each by more than `slack` pixels. A part wholly inside another one that
+/// is not a text (a stand-in icon under the "open large" button laid over
+/// the whole picture) is laid on it by design; on a text nothing may lie. A title that took a second line and
+/// pushed the source badge out of the bottom of its card, a badge drawn over
+/// the title, a card that grew into the row below: each is a complaint with
+/// both rectangles. Cards scrolled out of view are judged by their
+/// rectangles too. Returns the number of cards judged, the number of parts
+/// judged and the complaints.
+pub fn check_no_overlap(
+    items: &[Laid],
+    target: &Target,
+    inner: Option<&Target>,
+    slack: i32,
+) -> (usize, usize, Vec<String>) {
+    let cards = laid_cards(items, target, inner);
+    let mut bad = Vec::new();
+    let mut parts = 0;
+    for c in &cards {
+        parts += c.parts.len();
+        for LaidPart { name, rect: r, .. } in &c.parts {
+            if !lies_in(*r, c.rect, slack) {
+                bad.push(format!(
+                    "\"{name}\" ({}) runs out of its card \"{}\" ({})",
+                    rect_words(*r),
+                    c.name,
+                    rect_words(c.rect)
+                ));
+            }
+        }
+        for (k, pa) in c.parts.iter().enumerate() {
+            for pb in &c.parts[k + 1..] {
+                let (a, ra, b, rb) = (&pa.name, &pa.rect, &pb.name, &pb.rect);
+                let laid_on = |inner: &LaidPart, outer: &LaidPart| {
+                    !TEXT_ROLES.contains(&outer.role.as_str())
+                        && lies_in(inner.rect, outer.rect, slack)
+                };
+                if laid_on(pa, pb) || laid_on(pb, pa) {
+                    continue;
+                }
+                let (ox, oy) = overlap(*ra, *rb);
+                if ox > slack && oy > slack {
+                    bad.push(format!(
+                        "in \"{}\": \"{a}\" ({}) and \"{b}\" ({}) overlap by {ox}×{oy} px",
+                        c.name,
+                        rect_words(*ra),
+                        rect_words(*rb)
+                    ));
+                }
+            }
+        }
+    }
+    for (k, a) in cards.iter().enumerate() {
+        for b in &cards[k + 1..] {
+            let (ox, oy) = overlap(a.rect, b.rect);
+            if ox > slack && oy > slack {
+                bad.push(format!(
+                    "the cards \"{}\" ({}) and \"{}\" ({}) overlap by {ox}×{oy} px",
+                    a.name,
+                    rect_words(a.rect),
+                    b.name,
+                    rect_words(b.rect)
+                ));
+            }
+        }
+    }
+    (cards.len(), parts, bad)
+}
+
+/// A line read off the screen is (a piece of) `name`: at least half of its
+/// words of three letters or more are words of the name (or the beginning of
+/// one, cut by "…"), compared without case and punctuation. A misread letter
+/// here and there still leaves most words; two letters read off a logo are no
+/// word at all.
+fn words_of(line: &str, name: &str) -> bool {
+    let norm = |t: &str| -> String {
+        t.chars()
+            .map(|c| {
+                if c.is_alphanumeric() {
+                    c.to_lowercase().next().unwrap_or(c)
+                } else {
+                    ' '
+                }
+            })
+            .collect()
+    };
+    let name = norm(name);
+    let own: Vec<&str> = name.split_whitespace().collect();
+    let words: Vec<String> = norm(line)
+        .split_whitespace()
+        .filter(|w| w.chars().count() >= 3)
+        .map(str::to_string)
+        .collect();
+    if words.is_empty() {
+        return true;
+    }
+    // A whole word of the name, or its beginning (a word cut by "…").
+    let found = words
+        .iter()
+        .filter(|w| own.iter().any(|o| o.starts_with(w.as_str())))
+        .count();
+    found * 2 >= words.len()
+}
+
+/// How many pixels a line of text read off the screen may stand out of the
+/// rectangle of its element: tesseract's box is cut to the ink, but the
+/// picture it reads is enlarged and rounded back.
+pub const INK_SLACK: i32 = 3;
+
+/// How far a line read off the screen may stand out of its element above or
+/// below: [`INK_ALLOWANCE`] of one line of the element's text, at least
+/// `slack`. One line is the element's height shared among the lines read
+/// with their middle in it (a title on two lines is two lines of half its
+/// height). Measured on the stand: an accent over a capital («Spécial»)
+/// grew the box of a 19 px line by 10 px above (0.53 of the line); the
+/// rounded edges of a badge grew the box of a 14 px line by 7 px (0.5). A
+/// text drawn past its element by a whole line — the real defect — stands
+/// out by a whole line or more.
+fn ink_allowance(lines: &[OcrLine], r: (i32, i32, i32, i32), slack: i32) -> i32 {
+    let held = lines
+        .iter()
+        .filter(|l| l.conf >= OCR_MIN_CONF)
+        .filter(|l| {
+            let (cx, cy) = l.center();
+            cx >= r.0 && cy >= r.1 && cx < r.0 + r.2 && cy < r.1 + r.3
+        })
+        .count()
+        .max(1) as f64;
+    slack.max((r.3 as f64 / held * INK_ALLOWANCE).round() as i32)
+}
+
+/// The share of one line of text a line read off the screen may stand out
+/// of its element: see [`ink_allowance`].
+pub const INK_ALLOWANCE: f64 = 0.6;
+
+/// The text the screen really shows over the `cards` (OCR `lines`; only
+/// cards wholly in view are passed) stays where the tree says it is. The
+/// tree has the rectangle a text item was GIVEN; a text squeezed by its
+/// layout draws past it, over the element below, and the tree never knows.
+/// Judged up and down only (sideways, a line may run on into the star after
+/// a title — tesseract joins what stands close): a line whose middle is in
+/// a card must not stand out of it above or below; a line whose middle is
+/// in a part must not stand out of that part above or below by more than
+/// [`ink_allowance`] — 0.6 of one line of its text (an accent over a capital,
+/// the rounded edges of a badge); a line whose middle is in no part must not run
+/// into one. The words a text part holds must be (a piece of) its own name,
+/// not another part's of the card — the second line of a squeezed title read
+/// where the badge is; a picture may show any words. Lines below
+/// [`OCR_MIN_CONF`] are left out (a picture read as letters). Returns the
+/// lines judged and the complaints.
+pub fn check_ink(lines: &[OcrLine], cards: &[LaidCard], slack: i32) -> (usize, Vec<String>) {
+    let mut judged = 0;
+    let mut bad = Vec::new();
+    let sticks_out = |l: (i32, i32, i32, i32), r: (i32, i32, i32, i32), by: i32| {
+        l.1 < r.1 - by || l.1 + l.3 > r.1 + r.3 + by
+    };
+    for l in lines.iter().filter(|l| l.conf >= OCR_MIN_CONF) {
+        let lr = (l.x, l.y, l.w, l.h);
+        let (cx, cy) = l.center();
+        let inside =
+            |r: (i32, i32, i32, i32)| cx >= r.0 && cy >= r.1 && cx < r.0 + r.2 && cy < r.1 + r.3;
+        let touched: Vec<&LaidCard> = cards
+            .iter()
+            .filter(|c| {
+                let (ox, oy) = overlap(lr, c.rect);
+                ox > 0 && oy > 0
+            })
+            .collect();
+        if touched.is_empty() {
+            continue;
+        }
+        judged += 1;
+        for c in touched {
+            if inside(c.rect) && sticks_out(lr, c.rect, slack) {
+                bad.push(format!(
+                    "\"{}\" ({}) is drawn across the edge of the card \"{}\" ({})",
+                    l.text,
+                    rect_words(lr),
+                    c.name,
+                    rect_words(c.rect)
+                ));
+                continue;
+            }
+            // The smallest part holding the middle of the line is its own.
+            let own = c
+                .parts
+                .iter()
+                .filter(|p| inside(p.rect))
+                .min_by_key(|p| p.rect.2 as i64 * p.rect.3 as i64)
+                .map(|p| (&p.name, &p.rect, TEXT_ROLES.contains(&p.role.as_str())));
+            match own {
+                Some((name, r, _)) if sticks_out(lr, *r, ink_allowance(lines, *r, slack)) => bad
+                    .push(format!(
+                        "\"{}\" ({}) is drawn past its own element \"{name}\" ({}) in \"{}\"",
+                        l.text,
+                        rect_words(lr),
+                        rect_words(*r),
+                        c.name
+                    )),
+                // The words of another part of the card where this one is:
+                // a text drawn past its own rectangle onto the next one.
+                // Only a text has words of its own: a picture may show any.
+                Some((name, r, true)) if !words_of(&l.text, name) => {
+                    if let Some(other) = c
+                        .parts
+                        .iter()
+                        .map(|p| &p.name)
+                        .find(|n| *n != name && words_of(&l.text, n))
+                    {
+                        bad.push(format!(
+                            "\"{}\" ({}) of \"{other}\" is drawn over \"{name}\" ({}) in \"{}\"",
+                            l.text,
+                            rect_words(lr),
+                            rect_words(*r),
+                            c.name
+                        ));
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(LaidPart { name, rect: r, .. }) = c.parts.iter().find(|p| {
+                        let (ox, oy) = overlap(lr, p.rect);
+                        ox > slack && oy > slack
+                    }) {
+                        bad.push(format!(
+                            "\"{}\" ({}) is drawn over \"{name}\" ({}) in \"{}\"",
+                            l.text,
+                            rect_words(lr),
+                            rect_words(*r),
+                            c.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    (judged, bad)
 }
 
 /// The cards (`target`) of `items` that hold a placeholder: a drawn
@@ -5758,6 +6483,9 @@ pub const CONTROL_ROLES: &[&str] = &[
     "button",
 ];
 
+/// Window managers a plain stand may run (`[stand] window_manager`).
+pub const WINDOW_MANAGERS: &[&str] = &["marco", "xfwm4", "openbox"];
+
 /// Roles that say "this is not a control": something with a press action
 /// and one of these roles is clickable, but a screen reader does not say so.
 const NOT_A_CONTROL_ROLES: &[&str] = &[
@@ -6131,6 +6859,27 @@ pub fn parse_ocr_tsv(tsv: &str, scale: f32) -> Vec<OcrLine> {
 
 /// tesseract languages for a window language: English always (the check
 /// looks for it), plus the window's own when tesseract knows it.
+/// A text in Latin letters only (accents included): read with the English
+/// model alone, which a second model of another script would only confuse.
+pub fn latin_only(text: &str) -> bool {
+    text.chars().any(char::is_alphabetic)
+        && text
+            .chars()
+            .all(|c| !c.is_alphabetic() || (c as u32) < 0x250)
+}
+
+/// How much a crop of `height` px is enlarged for tesseract, in the order
+/// tried: four times first, six first for the small text of a badge (a crop
+/// under 20 px: an 11 px font, which at four times is read as nothing on the
+/// stand); then the other sizes, while no read is the whole name.
+pub fn ocr_scales(height: i32) -> [&'static str; 3] {
+    if height < 20 {
+        ["600%", "500%", "400%"]
+    } else {
+        ["400%", "500%", "300%"]
+    }
+}
+
 pub fn ocr_languages(language: &str, installed: &[String]) -> String {
     let primary = language
         .trim()
@@ -6690,31 +7439,125 @@ message = "window borders are returned separately"
     fn position_judges_sides_overlap_and_the_window() {
         let card = (55, 331, 800, 250);
         let settings = (884, 331, 981, 19);
-        assert!(check_position(settings, Some((Side::RightOf, card)), 0, None).is_ok());
-        assert!(check_position(settings, Some((Side::RightOf, card)), 29, None).is_ok());
-        let e = check_position(settings, Some((Side::RightOf, card)), 30, None).unwrap_err();
+        assert!(check_position(settings, Some((Side::RightOf, card)), 0, None, None).is_ok());
+        assert!(check_position(settings, Some((Side::RightOf, card)), 29, None, None).is_ok());
+        let e = check_position(settings, Some((Side::RightOf, card)), 30, None, None).unwrap_err();
         assert!(e.contains("gap 29 px"), "{e}");
         // Under the card, not beside it.
         let under = (55, 600, 800, 200);
-        let e = check_position(under, Some((Side::RightOf, card)), 0, None).unwrap_err();
+        let e = check_position(under, Some((Side::RightOf, card)), 0, None, None).unwrap_err();
         assert!(
             e.contains("not right of") && e.contains("does not overlap"),
             "{e}"
         );
         // Right of it but lower down: diagonal.
-        let e =
-            check_position((900, 600, 100, 50), Some((Side::RightOf, card)), 0, None).unwrap_err();
+        let e = check_position(
+            (900, 600, 100, 50),
+            Some((Side::RightOf, card)),
+            0,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(
             e.contains("does not overlap") && e.contains("vertically"),
             "{e}"
         );
-        assert!(check_position(card, Some((Side::LeftOf, settings)), 0, None).is_ok());
-        assert!(check_position(under, Some((Side::Below, card)), 0, None).is_ok());
-        assert!(check_position(card, Some((Side::Above, under)), 0, None).is_ok());
+        assert!(check_position(card, Some((Side::LeftOf, settings)), 0, None, None).is_ok());
+        assert!(check_position(under, Some((Side::Below, card)), 0, None, None).is_ok());
+        assert!(check_position(card, Some((Side::Above, under)), 0, None, None).is_ok());
         let win = (0, 0, 1920, 1000);
-        assert!(check_position((1000, 300, 900, 700), None, 0, Some(win)).is_ok());
-        let e = check_position((1000, 300, 900, 760), None, 0, Some(win)).unwrap_err();
+        assert!(check_position((1000, 300, 900, 700), None, 0, None, Some(win)).is_ok());
+        let e = check_position((1000, 300, 900, 760), None, 0, None, Some(win)).unwrap_err();
         assert!(e.contains("bottom edge 60 px below"), "{e}");
+        // `max_gap`: a status next to its label, not at the window edge.
+        let label = (300, 400, 180, 30);
+        assert!(check_position(
+            (500, 400, 120, 30),
+            Some((Side::RightOf, label)),
+            0,
+            Some(40),
+            None
+        )
+        .is_ok());
+        let e = check_position(
+            (1700, 400, 120, 30),
+            Some((Side::RightOf, label)),
+            0,
+            Some(40),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("too far right of") && e.contains("gap 1220 px"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn focus_step_parses_and_reads_the_mark() {
+        let one = |body: &str| parse(&format!("name = \"x\"\n[[step]]\ndo = \"focus\"\n{body}"));
+        match &one("name = \"A\"\nkey = \"Down\"\npresses = 5\nmax_width = 820\n")
+            .unwrap()
+            .steps[0]
+            .action
+        {
+            Action::Focus {
+                key,
+                presses: 5,
+                max_width: Some(820),
+                ..
+            } if key == "Down" => {}
+            a => panic!("{a:?}"),
+        }
+        match &one("name = \"A\"\n").unwrap().steps[0].action {
+            Action::Focus {
+                key,
+                presses: 30,
+                max_width: None,
+                ..
+            } if key == "Tab" => {}
+            a => panic!("{a:?}"),
+        }
+        assert!(one("name = \"A\"\nkey = \"Return\"\n")
+            .unwrap_err()
+            .contains("BackTab"));
+        assert!(one("key = \"Tab\"\n").is_err());
+        assert!(one("name = \"A\"\nmin_width = 3\n").is_err());
+        let e = parse("name = \"x\"\n[[step]]\ndo = \"press\"\nname = \"A\"\npresses = 3\n")
+            .unwrap_err();
+        assert!(e.contains("only for focus"), "{e}");
+        assert_eq!(focus_back_key("Tab"), Some("BackTab"));
+        assert_eq!(focus_back_key("Up"), Some("Down"));
+
+        let pic = |w: u32, h: u32, lit: &[(u32, u32)]| {
+            let mut data = vec![20u8; (w * h * 4) as usize];
+            for &(x, y) in lit {
+                let i = ((y * w + x) * 4) as usize;
+                data[i..i + 3].copy_from_slice(&[90, 140, 220]);
+            }
+            crate::visual_compare::Rgba {
+                width: w,
+                height: h,
+                data,
+            }
+        };
+        let off = pic(1000, 4, &[]);
+        // A mark across columns 10…809 of two rows: shows, 800 px wide.
+        let lit: Vec<(u32, u32)> = (10..810).flat_map(|x| [(x, 1), (x, 2)]).collect();
+        let m = focus_mark(&pic(1000, 4, &lit), &off, 24);
+        assert_eq!((m.changed, m.left, m.right), (1600, 10, 809));
+        assert!(check_focus_mark(m, 100, 20, Some(820))
+            .unwrap()
+            .contains("x 110…909 (800 px)"));
+        assert!(check_focus_mark(m, 100, 20, Some(600))
+            .unwrap_err()
+            .contains("wider than 600"));
+        // Nothing changes: the focus does not show.
+        let none = focus_mark(&off, &off, 24);
+        assert!(check_focus_mark(none, 0, 20, None)
+            .unwrap_err()
+            .contains("does not show"));
     }
 
     #[test]
@@ -6880,6 +7723,7 @@ message = "window borders are returned separately"
                 target,
                 relation: Some((Side::RightOf, b)),
                 min_gap: 8,
+                max_gap: None,
                 within_window: true,
             } => {
                 assert_eq!(target.name, vec!["Settings".to_string()]);
@@ -6904,6 +7748,24 @@ message = "window borders are returned separately"
         let other = parse("name = \"x\"\n[[step]]\ndo = \"assert\"\nname = \"A\"\nmin_gap = 3\n")
             .unwrap_err();
         assert!(other.contains("only for position"), "{other}");
+        match &one("name = \"A\"\nright_of = \"B\"\nmax_gap = 40\n")
+            .unwrap()
+            .steps[0]
+            .action
+        {
+            Action::Position {
+                max_gap: Some(40), ..
+            } => {}
+            a => panic!("{a:?}"),
+        }
+        assert!(one("name = \"A\"\nwithin = \"window\"\nmax_gap = 40\n")
+            .unwrap_err()
+            .contains("max_gap needs"));
+        assert!(
+            one("name = \"A\"\nright_of = \"B\"\nmin_gap = 50\nmax_gap = 40\n")
+                .unwrap_err()
+                .contains("less than min_gap")
+        );
         // `right_of` is one key for both steps: a plain name for `assert`
         // and `position`, a region only for `position`.
         match &one("name = \"A\"\nleft_of = \"B\"\n").unwrap().steps[0].action {
@@ -7043,6 +7905,55 @@ message = "window borders are returned separately"
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_smaller_screen_with_a_panel_and_on_screen() {
+        let s = parse(
+            "name = \"x\"\n[stand]\nscreen = [1366, 768]\npanel = 40\nwindow_size = [1366, 728]\n\
+             [[step]]\ndo = \"assert\"\nname = \"Yes\"\non_screen = true\n",
+        )
+        .unwrap();
+        assert_eq!(s.stand.screen_size(), (1366, 768));
+        assert_eq!(s.stand.work_area(), (0, 0, 1366, 728));
+        assert!(matches!(
+            s.steps[0].action,
+            Action::Assert {
+                on_screen: true,
+                ..
+            }
+        ));
+        let wm = parse("name = \"x\"\n[stand]\nscreen = [1366, 768]\nwindow_manager = \"marco\"\n[[step]]\ndo = \"note\"\nmessage = \"m\"\n").unwrap();
+        assert_eq!(wm.stand.window_manager.as_deref(), Some("marco"));
+        // The default screen is unchanged.
+        let plain = parse("name = \"x\"\n[[step]]\ndo = \"note\"\nmessage = \"m\"\n").unwrap();
+        assert_eq!(plain.stand.screen_size(), STAND_SCREEN);
+        assert_eq!(plain.stand.work_area(), (0, 0, 1920, 1200));
+        // A window larger than the screen, a panel of half the screen, a tiny
+        // screen, on_screen with gone or on another step: refused.
+        for bad in [
+            "[stand]\nscreen = [1366, 768]\nwindow_size = [1920, 1000]\n",
+            "[stand]\nscreen = [1366, 768]\npanel = 400\n",
+            "[stand]\nscreen = [320, 200]\n",
+            "[stand]\nwindow_manager = \"kwin\"\n",
+            "[stand]\nwindow_manager = \"marco\"\npanel = 40\n",
+            "[[step]]\ndo = \"assert\"\nname = \"Yes\"\non_screen = true\ngone = true\n",
+            "[[step]]\ndo = \"wait\"\nname = \"Yes\"\non_screen = true\n",
+        ] {
+            assert!(parse(&format!("name = \"x\"\n{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_rectangle_outside_the_free_area_is_named() {
+        let area = (0, 0, 1366, 728);
+        assert!(outside_area((100, 200, 300, 40), area).is_empty());
+        assert_eq!(
+            outside_area((600, 880, 96, 40), area),
+            vec!["the bottom edge 920 is below the free area (728)".to_string()]
+        );
+        assert_eq!(outside_area((-5, -3, 10, 10), area).len(), 2);
+        assert_eq!(outside_area((1300, 0, 100, 10), area).len(), 1);
     }
 
     #[test]
@@ -7981,8 +8892,12 @@ message = "window borders are returned separately"
             laid(1, "panel", "Dock", (10, 300, 260, 120)),
             laid(2, "push button", "Add to panel", (150, 380, 110, 30)),
         ];
-        let (judged, rows, bad) =
-            check_card_rows(&ragged, &role("panel"), Some(&role("push button")));
+        let (judged, rows, bad) = check_card_rows(
+            &ragged,
+            &role("panel"),
+            Some(&role("push button")),
+            ROW_SLACK,
+        );
         assert_eq!((judged, rows), (3, 1));
         assert_eq!(bad.len(), 2, "{bad:?}");
         assert!(bad[0].contains("differ in height") && bad[0].contains("\"Radio\" 180 px"));
@@ -7997,7 +8912,7 @@ message = "window borders are returned separately"
             laid(1, "panel", "Dock", (10, 300, 260, 120)),
         ];
         let (judged, rows, bad) =
-            check_card_rows(&even, &role("panel"), Some(&role("push button")));
+            check_card_rows(&even, &role("panel"), Some(&role("push button")), ROW_SLACK);
         assert_eq!((judged, rows), (3, 1));
         assert!(bad.is_empty(), "{bad:?}");
 
@@ -8014,10 +8929,301 @@ message = "window borders are returned separately"
                 ..Laid::default()
             },
         ];
-        let (judged, rows, bad) = check_card_rows(&options, &role("radio button"), None);
+        let (judged, rows, bad) = check_card_rows(&options, &role("radio button"), None, ROW_SLACK);
         assert_eq!((judged, rows), (2, 1));
         assert_eq!(bad.len(), 1);
         assert!(bad[0].contains("\"Menu B\" 230 px"), "{bad:?}");
+    }
+
+    #[test]
+    fn rows_flag_a_card_pushed_down_in_its_row() {
+        // Three cards of one row of the screen; the middle one 6 px lower —
+        // grouped by the top edge it would be a row of its own, never judged.
+        let items = [
+            laid(1, "list item", "A", (0, 100, 200, 190)),
+            laid(1, "list item", "B", (210, 106, 200, 190)),
+            laid(1, "list item", "C", (420, 100, 200, 190)),
+            laid(1, "list item", "D", (0, 300, 200, 190)),
+        ];
+        let (judged, rows, bad) = check_card_rows(&items, &role("list item"), None, ROW_SLACK);
+        assert_eq!((judged, rows), (4, 1));
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(
+            bad[0].contains("tops are not on one line") && bad[0].contains("\"B\" at y 106"),
+            "{bad:?}"
+        );
+        // A wider slack takes the 6 px as one line.
+        let (_, rows, bad) = check_card_rows(&items, &role("list item"), None, 6);
+        assert_eq!(rows, 1);
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// A row of two Steam movie cards as the tree has it: a title, a note
+    /// line, the star button and the source badge.
+    fn movie_cards(title_h: i32, badge_y: i32) -> Vec<Laid> {
+        vec![
+            laid(0, "filler", "", (0, 0, 1920, 1000)),
+            laid(
+                1,
+                "list item",
+                "Steam Deck (заводской образ)",
+                (45, 545, 220, 196),
+            ),
+            laid(
+                2,
+                "label",
+                "Steam Deck (заводской образ)",
+                (53, 670, 184, title_h),
+            ),
+            laid(2, "push button", "В избранное", (241, 680, 15, 19)),
+            laid(3, "label", "☆", (241, 680, 15, 19)),
+            laid(2, "label", "Встроенная в Steam", (60, badge_y, 110, 15)),
+            laid(1, "list item", "Steam Deck OLED", (275, 545, 220, 196)),
+            laid(2, "label", "Steam Deck OLED", (283, 670, 184, 19)),
+            laid(2, "label", "Встроенная в Steam", (290, 694, 110, 15)),
+        ]
+    }
+
+    #[test]
+    fn no_overlap_passes_a_two_line_title_with_room() {
+        let items = movie_cards(38, 713);
+        let (cards, parts, bad) = check_no_overlap(&items, &role("list item"), None, 1);
+        // The star's own label lies in the star button: not a part of its own.
+        assert_eq!((cards, parts), (2, 5));
+        assert!(bad.is_empty(), "{bad:?}");
+        let (_, parts, bad) = check_no_overlap(&items, &role("list item"), Some(&role("label")), 1);
+        assert_eq!(
+            parts, 5,
+            "the star's label counts when labels are asked for"
+        );
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    #[test]
+    fn no_overlap_names_a_badge_under_the_title_and_out_of_the_card() {
+        // The badge left where a one-line title ends: the second line of the
+        // title runs over it.
+        let items = movie_cards(38, 694);
+        let (_, _, bad) = check_no_overlap(&items, &role("list item"), None, 1);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(
+            bad[0].contains("in \"Steam Deck (заводской образ)\"")
+                && bad[0].contains("\"Встроенная в Steam\" (110x15 at 60,694)")
+                && bad[0].contains("overlap by 110×14 px"),
+            "{bad:?}"
+        );
+        // The badge pushed out of the bottom of its card (545 + 196 = 741).
+        let items = movie_cards(38, 740);
+        let (_, _, bad) = check_no_overlap(&items, &role("list item"), None, 1);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad[0].contains("runs out of its card"), "{bad:?}");
+        // A card grown into its neighbour.
+        let mut items = movie_cards(38, 713);
+        items[1].rect = Some((45, 545, 240, 196));
+        let (_, _, bad) = check_no_overlap(&items, &role("list item"), None, 1);
+        assert!(
+            bad.iter()
+                .any(|b| b.contains("the cards") && b.contains("overlap by 10×196 px")),
+            "{bad:?}"
+        );
+        // A part hidden (not VISIBLE) is not judged.
+        let mut items = movie_cards(38, 694);
+        items[5].visible = false;
+        let (_, parts, bad) = check_no_overlap(&items, &role("list item"), None, 1);
+        assert_eq!(parts, 4);
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    #[test]
+    fn no_overlap_lets_a_stand_in_lie_on_a_button_but_nothing_on_a_text() {
+        // The "open large" button is laid over the whole picture; the stand-in
+        // icon of a missing picture is in its middle — by design.
+        let items = [
+            laid(1, "list item", "Gordon & Alyx", (45, 400, 205, 200)),
+            laid(2, "push button", "Open large view", (68, 420, 140, 79)),
+            laid(2, "label", "🖼️", (126, 449, 23, 22)),
+            laid(2, "label", "Gordon & Alyx", (75, 510, 160, 19)),
+        ];
+        let (_, parts, bad) = check_no_overlap(&items, &role("list item"), None, 1);
+        assert_eq!(parts, 3);
+        assert!(bad.is_empty(), "{bad:?}");
+        // A badge wholly inside a title of two lines is drawn over its text.
+        let mut items = items.to_vec();
+        items.push(laid(2, "label", "Half-Life 2", (80, 515, 60, 12)));
+        items[3].rect = Some((75, 505, 160, 38));
+        let (_, _, bad) = check_no_overlap(&items, &role("list item"), None, 1);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(
+            bad[0].contains("\"Gordon & Alyx\" (160x38") && bad[0].contains("\"Half-Life 2\""),
+            "{bad:?}"
+        );
+    }
+
+    /// The OLED card with its title squeezed by its layout to 10 px: the
+    /// 19 px line of text drawn from its top stands out below.
+    fn squeezed_oled() -> Vec<LaidCard> {
+        let mut items = movie_cards(38, 713);
+        items[7].rect = Some((283, 670, 184, 10));
+        laid_cards(&items, &role("list item"), None)
+    }
+
+    fn line(text: &str, r: (i32, i32, i32, i32)) -> OcrLine {
+        OcrLine {
+            text: text.into(),
+            x: r.0,
+            y: r.1,
+            w: r.2,
+            h: r.3,
+            conf: 90.0,
+        }
+    }
+
+    #[test]
+    fn ink_finds_text_drawn_past_its_element() {
+        let cards = laid_cards(&movie_cards(38, 713), &role("list item"), None);
+        // As drawn: two title lines in the title, the badge in the badge, a
+        // star joined to the first line, the logo inside the picture.
+        let fine = [
+            line("Steam Deck (заводской ☆", (53, 673, 200, 14)),
+            line("образ)", (53, 692, 50, 14)),
+            line("Встроенная в Steam", (62, 714, 100, 12)),
+            line("STEAMOS", (100, 600, 60, 10)),
+            line("Steam Deck OLED", (283, 673, 120, 14)),
+            line("Доступно заставок: 9", (40, 515, 150, 14)),
+        ];
+        let (judged, bad) = check_ink(&fine, &cards, INK_SLACK);
+        assert_eq!(judged, 5, "the line above the grid touches no card");
+        assert!(bad.is_empty(), "{bad:?}");
+        // The title squeezed by its layout to one line's height (19 px) draws
+        // its second line over the badge.
+        let squeezed = laid_cards(&movie_cards(19, 694), &role("list item"), None);
+        let (_, bad) = check_ink(&fine[..2], &squeezed, INK_SLACK);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(
+            bad[0].contains("\"образ)\"")
+                && bad[0].contains(
+                    "of \"Steam Deck (заводской образ)\" is drawn over \"Встроенная в Steam\""
+                ),
+            "{bad:?}"
+        );
+        // Not complaints: letters read off a logo in the picture (two of them
+        // are no word of the star's name); the box of a badge's line that
+        // takes in the badge's rounded edges.
+        let mut with_picture = movie_cards(38, 713);
+        with_picture.insert(
+            2,
+            laid(2, "push button", "Открыть крупно", (67, 553, 176, 110)),
+        );
+        let cards2 = laid_cards(&with_picture, &role("list item"), None);
+        let noise = [
+            line("РО)", (111, 591, 62, 34)),
+            line("(Встроенная в Steam", (55, 709, 115, 23)),
+        ];
+        let (_, bad) = check_ink(&noise, &cards2, INK_SLACK);
+        assert!(bad.is_empty(), "{bad:?}");
+        // An accent over a capital grows the box 10 px above a 19 px line
+        // (measured): within the allowance. A line drawn a whole line lower
+        // than its element would be (the next line of text), and a text cut
+        // to half its height by its layout is.
+        let accent = [line("Spécial Delivery", (284, 660, 114, 29))];
+        let (_, bad) = check_ink(&accent, &cards, INK_SLACK);
+        assert!(bad.is_empty(), "{bad:?}");
+        let lower = [line("Steam Deck OLED", (284, 668, 114, 19))];
+        let (_, bad) = check_ink(&lower, &squeezed_oled(), INK_SLACK);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        // A line out of the bottom of the card; a line between two parts
+        // running into one; noise below the confidence is left out.
+        let out = [
+            line("Встроенная в Steam", (62, 733, 100, 12)),
+            line("налезает", (60, 705, 60, 12)),
+            OcrLine {
+                conf: 20.0,
+                ..line("ш", (60, 735, 10, 12))
+            },
+        ];
+        let (judged, bad) = check_ink(&out, &cards, INK_SLACK);
+        assert_eq!(judged, 2);
+        assert_eq!(bad.len(), 2, "{bad:?}");
+        assert!(bad[0].contains("across the edge of the card"), "{bad:?}");
+        assert!(bad[1].contains("drawn over"), "{bad:?}");
+    }
+
+    #[test]
+    fn ocr_picks_the_model_and_the_scale_by_the_text() {
+        assert!(latin_only("SteamOS"));
+        assert!(latin_only("Spécial Delivery"));
+        assert!(!latin_only("Steam Deck (заводской образ)"));
+        assert!(!latin_only("2024"));
+        assert_eq!(ocr_scales(18)[0], "600%");
+        assert_eq!(ocr_scales(23), ["400%", "500%", "300%"]);
+    }
+
+    #[test]
+    fn no_overlap_step_parses() {
+        let s = parse(
+            r#"
+name = "x"
+[[step]]
+do = "no_overlap"
+role = "list item"
+inner = "label"
+slack = 2
+ink = true
+[[step]]
+do = "rows"
+role = "list item"
+slack = 3
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.steps[0].action,
+            Action::NoOverlap {
+                target: Target {
+                    window: WindowSel::Main,
+                    ..role("list item")
+                },
+                inner: Some(role("label")),
+                slack: 2,
+                ink: true,
+            }
+        );
+        assert_eq!(s.steps[0].only, Only::Stand, "ink reads the stand's screen");
+        assert!(matches!(s.steps[1].action, Action::Rows { slack: 3, .. }));
+        let plain =
+            parse("name = \"x\"\n[[step]]\ndo = \"no_overlap\"\nrole = \"list item\"\n").unwrap();
+        assert!(matches!(
+            plain.steps[0].action,
+            Action::NoOverlap {
+                slack: DEFAULT_OVERLAP_SLACK,
+                ink: false,
+                inner: None,
+                ..
+            }
+        ));
+        assert_eq!(plain.steps[0].only, Only::Both);
+        for (bad, says) in [
+            ("do = \"no_overlap\"\n", "no_overlap"),
+            (
+                "do = \"no_overlap\"\nrole = \"x\"\nslack = -1\n",
+                "negative",
+            ),
+            (
+                "do = \"no_overlap\"\nrole = \"x\"\nink = true\nonly = \"live\"\n",
+                "stand's screen only",
+            ),
+            (
+                "do = \"assert\"\nname = \"x\"\nslack = 1\n",
+                "only for rows and no_overlap",
+            ),
+            (
+                "do = \"rows\"\nrole = \"x\"\nink = true\n",
+                "ink is only for no_overlap",
+            ),
+        ] {
+            let e = parse(&format!("name = \"x\"\n[[step]]\n{bad}")).unwrap_err();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
     }
 
     #[test]
@@ -8069,6 +9275,7 @@ placeholder = ["🧩"]
                     ..role("panel")
                 },
                 inner: Some(role("push button")),
+                slack: ROW_SLACK,
             }
         );
         assert_eq!(
@@ -8424,6 +9631,15 @@ except = ["Restore"]
             parse("name = \"x\"\n[stand]\nwindow_size = [1920, 1000]\n[[step]]\ndo = \"fits\"\n")
                 .unwrap();
         assert_eq!(s.stand.window_size, Some([1920, 1000]));
+        let r =
+            parse("name = \"x\"\n[stand]\nwindow_args = [\"-reverse\"]\n[[step]]\ndo = \"shot\"\n")
+                .unwrap();
+        assert_eq!(r.stand.window_args, vec!["-reverse".to_string()]);
+        assert!(
+            parse("name = \"x\"\n[stand]\nwindow_args = [\"\"]\n[[step]]\ndo = \"shot\"\n")
+                .unwrap_err()
+                .contains("window_args")
+        );
         assert_eq!(
             s.steps[0].action,
             Action::Fits {
