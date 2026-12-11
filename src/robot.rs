@@ -7990,6 +7990,16 @@ impl Run<'_> {
     /// read fine in the next run). Each further look of one step therefore
     /// reads at another scale, 3× → 2× → 4×.
     fn ocr_read(&self, attempt: usize) -> Result<Vec<sc::OcrLine>, String> {
+        self.ocr_read_picture(attempt).map(|(lines, _)| lines)
+    }
+
+    /// `ocr_read`, with the picture read and the place of its top left
+    /// corner in screen pixels (the stand: 0,0; live: the window's).
+    #[allow(clippy::type_complexity)]
+    fn ocr_read_picture(
+        &self,
+        attempt: usize,
+    ) -> Result<(Vec<sc::OcrLine>, Option<(visual_compare::Rgba, (i32, i32))>), String> {
         const SCALES: [f32; 3] = [3.0, 2.0, 4.0];
         let scale = SCALES[attempt % SCALES.len()];
         let resize = format!("{:.0}%", scale * 100.0);
@@ -8080,8 +8090,9 @@ impl Run<'_> {
                 }
             }
         }
+        let picture = visual_compare::load(&raw).ok().map(|p| (p, offset));
         let _ = std::fs::remove_file(&raw);
-        Ok(lines)
+        Ok((lines, picture))
     }
 
     /// tesseract, its model folder (`None`: the system one) and the
@@ -9081,7 +9092,13 @@ impl Run<'_> {
             return Err("no card wholly in view, even scrolled to".into());
         }
         self.keep_desktop_below();
-        let lines = self.ocr_read(0)?;
+        let (read, picture) = self.ocr_read_picture(0)?;
+        // Held against the elements: the ink of each line, not the box
+        // tesseract drew round it (`sc::ink_band`).
+        let lines: Vec<sc::OcrLine> = match &picture {
+            Some((pic, origin)) => read.iter().map(|l| sc::ink_band(pic, *origin, l)).collect(),
+            None => read.clone(),
+        };
         let (judged, bad) = sc::check_ink(&lines, &cards, sc::INK_SLACK);
         let slug = sc::file_slug(self.step_no, &s.label);
         let file = format!("{slug}-ink.txt");
@@ -9100,10 +9117,15 @@ impl Run<'_> {
             }
         }
         text.push_str("\nlines read (confidence):\n");
-        for l in &lines {
+        for (r, l) in read.iter().zip(&lines) {
+            let band = if (r.y, r.h) == (l.y, l.h) {
+                String::new()
+            } else {
+                format!(", ink {} px at y {}", l.h, l.y)
+            };
             text.push_str(&format!(
-                "  \"{}\" {}x{} at {},{} ({:.0})\n",
-                l.text, l.w, l.h, l.x, l.y, l.conf
+                "  \"{}\" {}x{} at {},{} ({:.0}{band})\n",
+                r.text, r.w, r.h, r.x, r.y, r.conf
             ));
         }
         if !bad.is_empty() {
