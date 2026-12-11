@@ -1456,7 +1456,12 @@ impl Stand {
             wm: None,
             window: None,
             desktop: Vec::new(),
-            procs: Default::default(),
+            // The window's sandbox: a daemon the application started runs in
+            // it, and `stand_process` starts it again the same way.
+            procs: std::sync::Arc::new(std::sync::Mutex::new(StandProcs {
+                wrap: wrap.clone(),
+                ..Default::default()
+            })),
             profile,
             runtime,
             env,
@@ -1926,6 +1931,9 @@ struct StandProcs {
     /// The daemon's control plane port (`--ws-port`): it listens again there.
     daemon_port: u16,
     daemon: Option<Child>,
+    /// The working folder the daemon starts in (`None`: the robot's own) —
+    /// the one a daemon the application started ran in.
+    daemon_cwd: Option<PathBuf>,
     client_argv: Vec<String>,
     client: Option<Child>,
 }
@@ -1943,6 +1951,9 @@ impl StandProcs {
     /// `<which>.log`, in a process group of its own. Returns its pid.
     fn start(&mut self, which: &str) -> Result<u32, String> {
         let (env, wrap, out) = (self.env.clone(), self.wrap.clone(), self.out.clone());
+        let cwd = (which == "daemon")
+            .then(|| self.daemon_cwd.clone())
+            .flatten();
         let (slot, argv) = self.slot(which);
         if argv.is_empty() {
             return Err(format!("the stand has no {which} to start"));
@@ -1959,6 +1970,9 @@ impl StandProcs {
             c.args(&wrap[1..]).arg("--").arg(&argv[0]);
             c
         };
+        if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+            cmd.current_dir(dir);
+        }
         let log = format!("{which}.log");
         let child = cmd
             .args(&argv[1..])
@@ -1973,6 +1987,63 @@ impl StandProcs {
         let pid = child.id();
         *slot = Some(child);
         Ok(pid)
+    }
+
+    /// Stops the wallpaper daemon the application started itself (`pid`, not
+    /// our child) with `signal`, as a service manager restarting it would,
+    /// and keeps how it ran — command line, environment, working folder — so
+    /// that `start` brings the same daemon up again, then as the stand's own
+    /// (its output in `daemon.log`, stopped with the stand).
+    fn stop_app_daemon(&mut self, pid: u32, signal: &str) -> Result<String, String> {
+        let (mut argv, env, cwd) = process_launch(pid)
+            .ok_or_else(|| format!("the daemon (pid {pid}) cannot be read in /proc"))?;
+        // argv[0] that names no file (an AppImage's, a renamed one) cannot be
+        // run again: the file the process ran is taken instead.
+        let runnable = |a: &str| {
+            if a.contains('/') {
+                Path::new(a).is_file()
+            } else {
+                which(a).is_some()
+            }
+        };
+        if !runnable(&argv[0]) {
+            if let Some(exe) = exe_of(pid).filter(|e| e.is_file()) {
+                argv[0] = exe.to_string_lossy().into_owned();
+            }
+        }
+        let sig = if signal == "KILL" {
+            libc::SIGKILL
+        } else {
+            libc::SIGTERM
+        };
+        // SAFETY: a signal to a process found under the robot, by its pid.
+        unsafe {
+            libc::kill(pid as i32, sig);
+        }
+        wait_until(Duration::from_secs(10), || process_gone(pid)).map_err(|_| {
+            format!("the application's daemon (pid {pid}) did not exit within 10 s of SIG{signal}")
+        })?;
+        std::thread::sleep(Duration::from_secs(2));
+        let left = group_members(pid as i32);
+        if !left.is_empty() {
+            // SAFETY: the group still has members, so it is still the one the
+            // daemon led (the application starts it in a session of its own).
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        self.daemon_port = ws_port(&argv).unwrap_or(0);
+        self.daemon_argv = argv;
+        self.env = env;
+        self.daemon_cwd = Some(cwd);
+        Ok(format!(
+            "SIG{signal} to the application's daemon (pid {pid}): exited{}",
+            if left.is_empty() {
+                String::new()
+            } else {
+                format!("; left in its group and stopped: {}", left.join(", "))
+            }
+        ))
     }
 
     /// Sends `signal` ("TERM" | "KILL") to `which` itself — not to its
@@ -2031,6 +2102,126 @@ impl StandProcs {
                 format!("; left in its group and stopped: {}", left.join(", "))
             }
         ))
+    }
+}
+
+/// The file names a wallpaper daemon of the application runs under: its
+/// system package's daemon, `waywallen` in PATH and the fallbacks, in this
+/// order, without repeats.
+fn daemon_names(engine: &crate::app::WallpaperEngine) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let in_path = PathBuf::from("waywallen");
+    let paths = engine
+        .system_daemon
+        .iter()
+        .chain(std::iter::once(&in_path))
+        .chain(engine.fallback_daemons.iter());
+    for p in paths {
+        if let Some(n) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
+            if !n.is_empty() && !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    names
+}
+
+/// A process is a daemon of `names` when the file it runs, or the first
+/// word of its command line, has one of those names (an AppImage daemon
+/// runs its runtime, but keeps its own name in argv[0]).
+fn is_daemon_process(exe: &str, argv0: &str, names: &[String]) -> bool {
+    let base = |p: &str| {
+        Path::new(p)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let (exe, argv0) = (base(exe), base(argv0));
+    names.iter().any(|n| *n == exe || *n == argv0)
+}
+
+/// The `--ws-port N` (or `--ws-port=N`) of a daemon command line.
+fn ws_port(argv: &[String]) -> Option<u16> {
+    argv.iter()
+        .enumerate()
+        .find_map(|(i, a)| match a.strip_prefix("--ws-port") {
+            Some("") => argv.get(i + 1)?.parse().ok(),
+            Some(v) => v.strip_prefix('=')?.parse().ok(),
+            None => None,
+        })
+}
+
+/// How a process was started: its command line, environment and working
+/// folder.
+type Launch = (Vec<String>, Vec<(String, String)>, PathBuf);
+
+/// How process `pid` was started, from /proc.
+fn process_launch(pid: u32) -> Option<Launch> {
+    let split = |b: Vec<u8>| -> Vec<String> {
+        b.split(|&c| c == 0)
+            .filter(|w| !w.is_empty())
+            .map(|w| String::from_utf8_lossy(w).into_owned())
+            .collect()
+    };
+    let argv = split(std::fs::read(format!("/proc/{pid}/cmdline")).ok()?);
+    let env = split(std::fs::read(format!("/proc/{pid}/environ")).ok()?)
+        .into_iter()
+        .filter_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            Some((k.to_string(), v.to_string()))
+        })
+        .collect();
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    (!argv.is_empty()).then_some((argv, env, cwd))
+}
+
+/// Has process `pid` exited (gone, or a zombie its parent has not reaped)?
+fn process_gone(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat
+            .rfind(')')
+            .and_then(|c| stat[c + 1..].split_whitespace().next())
+            .is_none_or(|state| state == "Z" || state == "X"),
+    }
+}
+
+/// The wallpaper daemon (`names`) the stand's application started: a
+/// process under the robot — never one of the person's session — other than
+/// the stand's own daemon. Exactly one, or why not.
+fn app_daemon(names: &[String]) -> Result<u32, String> {
+    let me = std::process::id();
+    let dir = std::fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))?;
+    let found: Vec<u32> = dir
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pid != me && is_descendant(pid, me) && !process_gone(pid))
+        .filter(|&pid| {
+            let exe = exe_of(pid)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let argv0 = std::fs::read(format!("/proc/{pid}/cmdline"))
+                .ok()
+                .and_then(|b| {
+                    b.split(|&c| c == 0)
+                        .next()
+                        .map(|w| String::from_utf8_lossy(w).into_owned())
+                })
+                .unwrap_or_default();
+            is_daemon_process(&exe, &argv0, names)
+        })
+        .collect();
+    match found.as_slice() {
+        [pid] => Ok(*pid),
+        [] => Err(format!(
+            "no wallpaper daemon ({}) runs under the stand: the application has not started one",
+            names.join(", ")
+        )),
+        many => Err(format!(
+            "{} wallpaper daemons run under the stand (pids {:?}): which one to stop is unclear",
+            many.len(),
+            many
+        )),
     }
 }
 
@@ -6615,13 +6806,33 @@ impl Run<'_> {
                     return Outcome::Fail("stand_process runs on a desktop stand only".into());
                 };
                 let mut procs = procs.lock().unwrap_or_else(|e| e.into_inner());
+                if procs.out.as_os_str().is_empty() {
+                    procs.out = self.out.clone();
+                }
+                // A daemon the stand did not start is the application's own
+                // (a plain stand, or a desktop stand with `window = true`).
+                let own = process == "daemon" && procs.daemon.is_none();
                 let done = match stop {
+                    Some(sig) if own => {
+                        app_daemon(&daemon_names(&app().wallpaper_engine()))
+                            .and_then(|pid| procs.stop_app_daemon(pid, sig))
+                    }
                     Some(sig) => procs.stop(process, sig),
                     None => procs.start(process).and_then(|pid| {
                         if process != "daemon" {
                             return Ok(format!("the {process} started again: pid {pid}"));
                         }
                         let port = procs.daemon_port;
+                        if port == 0 {
+                            // No fixed port to listen on: it must at least stay up.
+                            std::thread::sleep(Duration::from_secs(2));
+                            return match procs.daemon.as_mut().map(|c| c.try_wait()) {
+                                Some(Ok(None)) => Ok(format!("the daemon started again: pid {pid}")),
+                                _ => Err(format!(
+                                    "the daemon (pid {pid}) exited right after its start (see daemon.log)"
+                                )),
+                            };
+                        }
                         wait_until(Duration::from_secs(30), || {
                             std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
                         })
@@ -10835,6 +11046,101 @@ mod tests {
         let mut env = Vec::new();
         set_language(&mut env, "de");
         assert!(env.contains(&("LANG".into(), "de_DE.UTF-8".into())));
+    }
+
+    #[test]
+    fn app_daemon_names_and_ports() {
+        let engine = crate::app::WallpaperEngine {
+            system_daemon: Some("/usr/bin/waywallen".into()),
+            fallback_daemons: vec![
+                "/home/u/.local/share/flatpak/exports/bin/org.waywallen.waywallen".into(),
+            ],
+            ..Default::default()
+        };
+        let names = daemon_names(&engine);
+        assert_eq!(names, ["waywallen", "org.waywallen.waywallen"]);
+        assert!(is_daemon_process(
+            "/usr/bin/waywallen",
+            "/usr/bin/waywallen",
+            &names
+        ));
+        // An AppImage runs its runtime but keeps its name in argv[0].
+        assert!(is_daemon_process(
+            "/tmp/.mount_x/AppRun",
+            "waywallen",
+            &names
+        ));
+        assert!(!is_daemon_process(
+            "/usr/bin/waywallen-x11",
+            "waywallen-x11",
+            &names
+        ));
+        assert!(!is_daemon_process("/usr/bin/bwrap", "bwrap", &names));
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            ws_port(&argv(&["waywallen", "--ws-port", "4711"])),
+            Some(4711)
+        );
+        assert_eq!(ws_port(&argv(&["waywallen", "--ws-port=4712"])), Some(4712));
+        assert_eq!(ws_port(&argv(&["waywallen", "--no-ui"])), None);
+        assert_eq!(ws_port(&argv(&["waywallen", "--ws-port"])), None);
+    }
+
+    /// The whole restart of a daemon the application started: found under
+    /// the robot by name, stopped, started again with the same command line,
+    /// environment and folder, now as the stand's own.
+    #[test]
+    fn restarts_a_daemon_the_application_started() {
+        use std::os::unix::process::CommandExt;
+        let name = format!("brighella-test-daemon-{}", std::process::id());
+        let dir = std::env::temp_dir();
+        let mut app_started = Command::new("sleep")
+            .arg0(&name)
+            .arg("30")
+            .env("BRIGHELLA_TEST_MARK", "kept")
+            .current_dir(&dir)
+            .spawn()
+            .unwrap();
+        let names = vec![name.clone()];
+        let pid = app_daemon(&names).unwrap();
+        assert_eq!(pid, app_started.id());
+        let out = std::env::temp_dir().join(format!("{name}-out"));
+        std::fs::create_dir_all(&out).unwrap();
+        let mut procs = StandProcs {
+            out: out.clone(),
+            ..Default::default()
+        };
+        let said = procs.stop_app_daemon(pid, "TERM").unwrap();
+        assert!(said.contains(&format!("pid {pid}")), "{said}");
+        assert!(app_started.try_wait().unwrap().is_some());
+        assert!(app_daemon(&names).is_err(), "it is gone");
+        // Its argv[0] names no file: the file it ran is started instead.
+        assert_eq!(procs.daemon_argv[1..], ["30"]);
+        assert_eq!(
+            Path::new(&procs.daemon_argv[0]).file_name().unwrap(),
+            "sleep"
+        );
+        assert!(procs
+            .env
+            .contains(&("BRIGHELLA_TEST_MARK".into(), "kept".into())));
+        assert_eq!(procs.daemon_port, 0);
+        let again = procs.start("daemon").unwrap();
+        assert_ne!(again, pid);
+        // Read it once it has run its program, not between fork and exec.
+        std::thread::sleep(Duration::from_millis(300));
+        let launch = process_launch(again).unwrap();
+        assert_eq!(launch.0, procs.daemon_argv);
+        assert!(launch
+            .1
+            .contains(&("BRIGHELLA_TEST_MARK".into(), "kept".into())));
+        assert_eq!(
+            launch.2.canonicalize().unwrap(),
+            dir.canonicalize().unwrap()
+        );
+        // Now the stand's own: a second stop goes the usual way.
+        procs.stop("daemon", "KILL").unwrap();
+        assert!(process_gone(again));
+        let _ = std::fs::remove_dir_all(&out);
     }
 
     #[test]
