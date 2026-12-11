@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `full_text` scrolls a card title cut by the bottom of a small window into
+  view before reading it (an item crossing the window's edge, or a scroll
+  bar reaching under it, no longer counts as wholly in view).
 - A `key` step reports where the focus is on the accessibility bus after the
   key (or that no element has it): a Tab walk shows every stop, and a stop a
   screen reader never hears of.

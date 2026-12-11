@@ -92,17 +92,27 @@ type ObjRef = (String, OwnedObjectPath);
 /// An element with the title of its window (empty for the main one).
 type Titled = (Node, String);
 
-/// An element with no scroll bar and no clipping ancestor, yet outside the
-/// window: in a flat tree (Qt 6.8 puts the items of a QML list straight
-/// under the window, without the list) the window is the clipped area. Only
-/// an element in the window's own column with a real place: one beside the
-/// window or with an empty rectangle is not below the fold of the window.
+/// An element with no scroll bar and no clipping ancestor, yet not wholly
+/// inside the window: in a flat tree (Qt 6.8 puts the items of a QML list
+/// straight under the window, without the list) the window is the clipped
+/// area. Below or above the fold, or only crossing the window's edge (the
+/// second line of a card title under the bottom of a small window, its
+/// middle still inside). Only an element in the window's own column with a
+/// real place: one beside the window or with an empty rectangle is not below
+/// the fold of the window. Two pixels of slack, as the visible span has.
 fn window_clips_flat_item(rect: (i32, i32, i32, i32), window: (i32, i32, i32, i32)) -> bool {
     let (x, y, w, h) = rect;
     let (wx, wy, ww, wh) = window;
-    let (cx, cy) = (x + w / 2, y + h / 2);
-    let in_window = cx >= wx && cy >= wy && cx < wx + ww && cy < wy + wh;
-    !in_window && cx >= wx && cx < wx + ww && w > 0 && h > 0
+    let cx = x + w / 2;
+    let wholly = y >= wy - 2 && y + h <= wy + wh + 2;
+    !wholly && cx >= wx && cx < wx + ww && w > 0 && h > 0
+}
+
+/// The part of a scroll bar's vertical span `(top, bottom)` inside the window
+/// `(y, height)`: the visible span of the area it scrolls.
+fn span_in_window(span: (i32, i32), window: (i32, i32)) -> (i32, i32) {
+    let (wy, wh) = window;
+    (span.0.max(wy), span.1.min(wy + wh))
 }
 
 /// The pause between two wheel notches of a `scroll` step (see `wheel_at`).
@@ -3924,7 +3934,9 @@ impl Session {
             }
         }
         let bar_node = port.map(|(_, _, bi)| nodes[bi].clone());
-        let mut port = port.map(|(_, span, _)| span);
+        // A bar may report more than the window shows (a page's bar reaching
+        // under the bottom of a small window): what is beyond is not seen.
+        let mut port = port.map(|(_, span, _)| span_in_window(span, (wy, wh)));
         // No bar: the nearest ancestor whose rectangle does not hold the
         // element clips it (a list or a flickable without a scroll bar). Its
         // span, cut to the window, is the visible part, and it is what the
@@ -10375,14 +10387,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_scroll_bar_shows_only_what_the_window_shows() {
+        // The page's bar of a 720 pixels high window says 200…771.
+        assert_eq!(span_in_window((200, 771), (0, 720)), (200, 720));
+        // A bar inside the window is its own span.
+        assert_eq!(span_in_window((200, 600), (0, 720)), (200, 600));
+        // Above the window's top too.
+        assert_eq!(span_in_window((-40, 300), (0, 720)), (0, 300));
+    }
+
+    #[test]
     fn the_window_clips_the_items_of_a_flat_list() {
         let win = (0, 0, 800, 600);
         // Below the fold in the window's column: the window clips it.
         assert!(window_clips_flat_item((100, 900, 200, 40), win));
         // Above it too (a list scrolled down).
         assert!(window_clips_flat_item((100, -300, 200, 40), win));
+        // Crossing the bottom edge, its middle inside: the window cuts it.
+        assert!(window_clips_flat_item((100, 580, 200, 40), win));
+        // Crossing the top edge too.
+        assert!(window_clips_flat_item((100, -20, 200, 40), win));
         // On screen: nothing to scroll.
         assert!(!window_clips_flat_item((100, 100, 200, 40), win));
+        // Touching the edge within the slack: whole.
+        assert!(!window_clips_flat_item((100, 561, 200, 40), win));
         // Beside the window: not its column.
         assert!(!window_clips_flat_item((900, 900, 200, 40), win));
         // No place at all (an item hidden with visible: false).
