@@ -3702,6 +3702,39 @@ impl Session {
         self.windows().iter().any(|w| w.active)
     }
 
+    /// Live, X11: the active top-level window — its id, its pid, whether it
+    /// is one of the application's processes, its rectangle on the screen.
+    fn live_active_xwin(&self) -> Option<sc::XWin> {
+        let xdotool = which("xdotool")?;
+        let out = |args: &[&str]| {
+            Command::new(&xdotool)
+                .args(args)
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        let id = out(&["getactivewindow"])?;
+        let pid = out(&["getwindowpid", &id]).and_then(|p| p.parse::<u32>().ok());
+        let mut rect = (0, 0, 0, 0);
+        for line in out(&["getwindowgeometry", "--shell", &id])?.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v: i32 = v.trim().parse().unwrap_or(0);
+            match k.trim() {
+                "X" => rect.0 = v,
+                "Y" => rect.1 = v,
+                "WIDTH" => rect.2 = v,
+                "HEIGHT" => rect.3 = v,
+                _ => {}
+            }
+        }
+        let app = pid.is_some_and(|p| self.family().contains(&p));
+        Some(sc::XWin { id, pid, app, rect })
+    }
+
     /// The pids of the application and of the processes it started.
     fn family(&self) -> Vec<u32> {
         let mut pids = vec![self.app_pid()];
@@ -5339,6 +5372,11 @@ impl Run<'_> {
         }
         let button = if up { "b4c" } else { "b5c" };
         for i in 0..notches {
+            // Live, every notch: the app window still in front and the point
+            // in it (another window raised meanwhile gets nothing).
+            if self.live {
+                sc::live_point_allowed(self.s.live_active_xwin().as_ref(), (px, py))?;
+            }
             // Back-to-back clicks reach the toolkit as one burst and most are
             // lost (40 notches scrolled the Settings page by ~200 px, not
             // ~2400): a short pause lets each one be a wheel step of its own.
@@ -7244,6 +7282,9 @@ impl Run<'_> {
                 ))
             }
             Action::HomePaths { window } => self.home_paths(s, *window),
+            Action::NoText { .. } => {
+                Outcome::Fail("internal: no_text reads the screen (ocr)".into())
+            }
             Action::Untranslated { window, allow } => self.untranslated(s, *window, allow),
             Action::Fits {
                 vertical: want_v,
@@ -7952,39 +7993,61 @@ impl Run<'_> {
         const SCALES: [f32; 3] = [3.0, 2.0, 4.0];
         let scale = SCALES[attempt % SCALES.len()];
         let resize = format!("{:.0}%", scale * 100.0);
-        let d = self
-            .display
-            .as_ref()
-            .ok_or("OCR reads the stand's screen only")?;
         let import = which("import").ok_or("no `import` (ImageMagick): nothing to read")?;
         let magick = which("magick").ok_or("no `magick` (ImageMagick): nothing to read")?;
         let (tesseract, dir, languages) = self.tesseract()?;
         let raw = self.out.join(".ocr-screen.png");
         let prepared = self.out.join(".ocr-prepared.png");
-        let st = Command::new(&import)
-            .args(["-display", d, "-window", "root"])
-            .arg(&raw)
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !st.success() {
-            return Err(format!("`import` failed ({st})"));
-        }
-        // Three reads, merged: the inverted grey picture with raised contrast
+        // The stand: its whole screen. Live: only the picture of the
+        // application's own window, and only while it is the active one (the
+        // lines are moved to screen pixels by the window's place).
+        let offset = match &self.display {
+            Some(d) => {
+                let st = Command::new(&import)
+                    .args(["-display", d, "-window", "root"])
+                    .arg(&raw)
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| e.to_string())?;
+                if !st.success() {
+                    return Err(format!("`import` failed ({st})"));
+                }
+                (0, 0)
+            }
+            None if self.live => {
+                let w = self.live_window_picture(&raw)?;
+                (w.rect.0, w.rect.1)
+            }
+            None => return Err("OCR reads the stand's screen or, live, the app window".into()),
+        };
+        // Four reads, merged: the inverted grey picture with raised contrast
         // reads text on the plain background, a hard threshold reads the
         // captions over wallpaper previews (measured on the stand: each
         // missed lines the other read), the grey picture as it is reads dark
         // text on a light button (the waywallen «Apply»: both others turn it
         // into light text on black and lose it).
+        // The fourth, a white top-hat (at the screen's own size, before the
+        // enlargement): light text kept against whatever lies under it, the
+        // page or a picture — a caption over a light preview and the pale
+        // «Untitled» over the grey gradient of a card without a picture; the
+        // three others missed both on the waywallen Discover grid (measured
+        // 10.12.2026: 2 of 6 titles and 0 of 3 «Untitled» against 6 and 3, at
+        // 2×, 3× and 4× alike).
         let mut lines: Vec<sc::OcrLine> = Vec::new();
-        for filter in [
-            &["-negate", "-level", "20%,80%"][..],
-            &["-threshold", "70%", "-negate"][..],
-            &["-level", "20%,80%"][..],
+        for (before, filter) in [
+            (&[][..], &["-negate", "-level", "20%,80%"][..]),
+            (&[][..], &["-threshold", "70%", "-negate"][..]),
+            (&[][..], &["-level", "20%,80%"][..]),
+            (
+                &["-morphology", "TopHat", "Disk:4", "-level", "0%,15%"][..],
+                &["-negate"][..],
+            ),
         ] {
             let st = Command::new(&magick)
                 .arg(&raw)
-                .args(["-colorspace", "Gray", "-resize", &resize])
+                .args(["-colorspace", "Gray"])
+                .args(before)
+                .args(["-resize", &resize])
                 .args(filter)
                 .arg(&prepared)
                 .status()
@@ -8009,7 +8072,9 @@ impl Run<'_> {
                 let _ = std::fs::remove_file(&raw);
                 return Err(format!("`tesseract` failed ({})", o.status));
             }
-            for l in sc::parse_ocr_tsv(&String::from_utf8_lossy(&o.stdout), scale) {
+            for mut l in sc::parse_ocr_tsv(&String::from_utf8_lossy(&o.stdout), scale) {
+                l.x += offset.0;
+                l.y += offset.1;
                 if !lines.iter().any(|m| m.text == l.text) {
                     lines.push(l);
                 }
@@ -8533,6 +8598,14 @@ impl Run<'_> {
                                 return Outcome::Fail(format!("{at}: {e}"));
                             }
                             let (x, y) = l.center();
+                            if self.live {
+                                if let Err(e) = sc::live_ocr_click_allowed(&self.drv.policy, &l)
+                                    .and_then(|()| self.live_guard((x, y)))
+                                {
+                                    self.drv.log(format!("click {at}: REFUSED: {e}"));
+                                    return Outcome::Fail(format!("{at}: {e}"));
+                                }
+                            }
                             let res = self.s.at.click(x, y);
                             self.drv.log(format!("click {at}: {res:?}"));
                             return match res {
@@ -8619,11 +8692,168 @@ impl Run<'_> {
                     std::thread::sleep(pause);
                 }
             }
+            Action::NoText {
+                target,
+                notches,
+                max_rounds,
+            } => self.no_text(s, target, *notches, *max_rounds, settle),
             _ => Outcome::Fail("internal: ocr on a step that does not take it".into()),
         }
     }
 
     /// The wheel at a point (positive notches: down), then the step's pause.
+    /// `no_text`: every screen of the list read at every OCR scale; any line
+    /// that reads like the target fails the step (its screen is kept as
+    /// `NN-<step>-found.png`). A miss of tesseract is a false pass here, so
+    /// unlike `assert gone` one look is not enough: all three scales, the
+    /// low-confidence lines too, a misread letter forgiven
+    /// (`sc::ocr_line_resembles`). With `notches` the wheel then turns over
+    /// the middle of the main window, and the next screen is read, until
+    /// the screen no longer changes — the end of the list.
+    fn no_text(
+        &mut self,
+        s: &Step,
+        target: &Target,
+        notches: Option<i32>,
+        max_rounds: u32,
+        settle: Duration,
+    ) -> Outcome {
+        let slug = sc::file_slug(self.step_no, &s.label);
+        let mut read_lines = 0usize;
+        let mut screens = 0u32;
+        let mut last_picture: Option<Vec<u8>> = None;
+        let at = match notches {
+            None => None,
+            Some(_) => match self.main_window_point() {
+                Some(p) => Some(p),
+                None => return Outcome::Fail("no main window to turn the wheel over".into()),
+            },
+        };
+        loop {
+            if let Some(p) = self.password_prompt() {
+                return Outcome::Password(p);
+            }
+            self.keep_desktop_below();
+            screens += 1;
+            for attempt in 0..3 {
+                let lines = match self.ocr_read(attempt) {
+                    Ok(l) => l,
+                    Err(e) => return Outcome::Fail(e),
+                };
+                read_lines += lines.len();
+                if let Some(l) = lines.iter().find(|l| sc::ocr_line_resembles(l, target)) {
+                    let shot = self.shot(&format!("{slug}-found"));
+                    return Outcome::Fail(format!(
+                        "on screen {screens}: \"{}\" at {},{} {}x{} (OCR, {:.0} %) reads like {}; {shot}",
+                        l.text,
+                        l.x,
+                        l.y,
+                        l.w,
+                        l.h,
+                        l.conf,
+                        target.describe()
+                    ));
+                }
+            }
+            let (Some(k), Some(at)) = (notches, at) else {
+                return Outcome::Pass(format!(
+                    "not on screen: {} lines read at three scales (OCR)",
+                    read_lines
+                ));
+            };
+            let picture = self.screen_bytes();
+            if picture.is_some() && picture == last_picture {
+                return Outcome::Pass(format!(
+                    "not in the list: {screens} screen(s) to its end, {read_lines} lines read at three scales (OCR)"
+                ));
+            }
+            if screens >= max_rounds {
+                return Outcome::Pass(format!(
+                    "not in the first {screens} screen(s) (max_rounds; the end of the list was not reached), {read_lines} lines read (OCR)"
+                ));
+            }
+            last_picture = picture;
+            if let Outcome::Fail(e) = self.scroll_at("the list".into(), at, k, settle) {
+                return Outcome::Fail(e);
+            }
+        }
+    }
+
+    /// Live: the app window made the active one (`ensure_active`: activated
+    /// and checked), then the picture of THAT window only into `file`. Another
+    /// program in front that does not give way stops the step.
+    fn live_window_picture(&self, file: &Path) -> Result<sc::XWin, String> {
+        let import = which("import").ok_or("no `import` (ImageMagick): nothing to read")?;
+        self.s.ensure_active()?;
+        let w = self
+            .s
+            .live_active_xwin()
+            .ok_or("live: the active window cannot be found (xdotool)")?;
+        let middle = (w.rect.0 + w.rect.2 / 2, w.rect.1 + w.rect.3 / 2);
+        sc::live_point_allowed(Some(&w), middle)?;
+        let st = Command::new(&import)
+            .args(["-window", &w.id])
+            .arg(file)
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !st.success() {
+            return Err(format!("`import -window {}` failed ({st})", w.id));
+        }
+        Ok(w)
+    }
+
+    /// Live: a click at `point` only while an app window is the active one
+    /// (activated and checked) and the point lies inside it.
+    fn live_guard(&self, point: (i32, i32)) -> Result<(), String> {
+        if !self.live {
+            return Ok(());
+        }
+        self.s.ensure_active()?;
+        sc::live_point_allowed(self.s.live_active_xwin().as_ref(), point)
+    }
+
+    /// A point two thirds down the middle of the main window: where the
+    /// wheel scrolls its content (`wheel search` uses the same point).
+    fn main_window_point(&self) -> Option<(i32, i32)> {
+        self.s.windows().iter().filter(|w| w.main).find_map(|w| {
+            self.s
+                .at
+                .extents(&Node {
+                    obj: Some(w.obj.clone()),
+                    ..Default::default()
+                })
+                .map(|(wx, wy, ww, wh)| (wx + ww / 2, wy + wh * 2 / 3))
+        })
+    }
+
+    /// The stand's whole screen as raw pixels (to tell whether a scroll
+    /// moved anything); `None` off the stand or without ImageMagick.
+    fn screen_bytes(&self) -> Option<Vec<u8>> {
+        let import = which("import")?;
+        let mut cmd = Command::new(&import);
+        match &self.display {
+            Some(d) => cmd.args(["-display", d, "-window", "root"]),
+            None if self.live => {
+                self.s.ensure_active().ok()?;
+                let w = self.s.live_active_xwin()?;
+                sc::live_point_allowed(
+                    Some(&w),
+                    (w.rect.0 + w.rect.2 / 2, w.rect.1 + w.rect.3 / 2),
+                )
+                .ok()?;
+                cmd.args(["-window", &w.id])
+            }
+            None => return None,
+        };
+        let o = cmd
+            .args(["-depth", "8", "rgb:-"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        (o.status.success() && !o.stdout.is_empty()).then_some(o.stdout)
+    }
+
     fn scroll_at(
         &mut self,
         what: String,

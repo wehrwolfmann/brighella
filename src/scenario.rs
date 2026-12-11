@@ -127,6 +127,10 @@ pub struct Policy {
     pub scenario: bool,
     /// Controls the scenario allows although their names look dangerous.
     pub allow: Vec<String>,
+    /// Live, a step that reads the screen (`ocr = true`) clicks only a line
+    /// that is one of these (whole words, as `name` matches a line): the
+    /// navigation the scenario needs, nothing that changes the application.
+    pub live_allow: Vec<String>,
 }
 
 impl Policy {
@@ -139,6 +143,7 @@ impl Policy {
         Policy {
             scenario: true,
             allow: s.allow.clone(),
+            live_allow: s.live_allow.clone(),
         }
     }
 
@@ -502,6 +507,10 @@ struct RawScenario {
     branch: Option<String>,
     #[serde(default)]
     allow: Vec<String>,
+    /// Live, the only texts a step that reads the screen (`ocr = true`) may
+    /// click: the navigation of the scenario. Empty: no click by OCR live.
+    #[serde(default)]
+    live_allow: Vec<String>,
     /// Pause after every action, seconds.
     #[serde(default)]
     settle: Option<f64>,
@@ -1323,9 +1332,13 @@ struct RawStep {
     /// Read the screen with OCR instead of the accessibility tree.
     #[serde(default)]
     ocr: bool,
-    /// `scroll`: mouse wheel notches, down (negative: up).
+    /// `scroll`: mouse wheel notches, down (negative: up); `no_text`: the
+    /// notches down after each screen read.
     #[serde(default)]
     notches: Option<i32>,
+    /// `no_text` with `notches`: at most this many screens (default 30).
+    #[serde(default)]
+    max_rounds: Option<u32>,
     /// `scroll` with `ocr = true`: keep turning the wheel, `notches` at a
     /// time, until a line containing this text is on screen.
     #[serde(default)]
@@ -1964,6 +1977,17 @@ pub enum Action {
         notches: i32,
         until: Option<Target>,
     },
+    /// No line on the stand's screen reads like the target (OCR, every
+    /// scale, low-confidence lines included, a misread letter forgiven — see
+    /// [`ocr_line_resembles`]): the stand-in title of an empty card nowhere in
+    /// a grid. With `notches`, the wheel turns that many notches down over
+    /// the main window after each screen until the screen stops changing
+    /// (the end of the list) or `max_rounds` screens were read.
+    NoText {
+        target: Target,
+        notches: Option<i32>,
+        max_rounds: u32,
+    },
     /// A mouse click at a point of the stand's screen (XTest), as a person's
     /// hand does it: not through AT-SPI, so whatever window is under the
     /// point gets it — the icon window, or the wallpaper under it.
@@ -2362,6 +2386,8 @@ pub struct Scenario {
     pub language: Option<String>,
     pub branch: Option<String>,
     pub allow: Vec<String>,
+    /// Live: the texts an OCR step may click (see [`Policy::live_allow`]).
+    pub live_allow: Vec<String>,
     pub settle: Duration,
     pub stand: StandConfig,
     pub steps: Vec<Step>,
@@ -2976,6 +3002,38 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 };
                 Action::Scroll { target, notches, until }
             }
+            "no_text" => {
+                need_target(&target)?;
+                if !r.ocr {
+                    return Err(format!(
+                        "step {n} (no_text): reads the screen, needs ocr = true"
+                    ));
+                }
+                let notches = match r.notches {
+                    None => None,
+                    Some(k) if (1..=50).contains(&k) => Some(k),
+                    Some(_) => {
+                        return Err(format!(
+                            "step {n} (no_text): notches is 1…50 (down, after each screen)"
+                        ))
+                    }
+                };
+                let max_rounds = match r.max_rounds {
+                    None => 30,
+                    Some(_) if notches.is_none() => {
+                        return Err(format!(
+                            "step {n} (no_text): max_rounds needs notches (one screen is read without them)"
+                        ))
+                    }
+                    Some(k) if (1..=200).contains(&k) => k,
+                    Some(_) => return Err(format!("step {n} (no_text): max_rounds is 1…200")),
+                };
+                Action::NoText {
+                    target,
+                    notches,
+                    max_rounds,
+                }
+            }
             "journal" => {
                 if !target.name.is_empty() || !target.contains.is_empty() || !target.role.is_empty() || !target.inside.is_empty() {
                     return Err(format!("step {n} (journal): reads every text area of the window; give only window"));
@@ -3409,11 +3467,14 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
-        if !matches!(action, Action::Scroll { .. }) && (r.notches.is_some() || r.until.is_some()) {
+        if !matches!(action, Action::Scroll { .. } | Action::NoText { .. }) && r.notches.is_some() {
             return Err(format!(
-                "step {n} ({}): notches and until are only for scroll",
+                "step {n} ({}): notches is only for scroll and no_text",
                 r.kind
             ));
+        }
+        if !matches!(action, Action::Scroll { .. }) && r.until.is_some() {
+            return Err(format!("step {n} ({}): until is only for scroll", r.kind));
         }
         if r.axis.is_some() && r.kind != "fits" {
             return Err(format!("step {n} ({}): axis is only for fits", r.kind));
@@ -3699,6 +3760,11 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                         && !(t.name.is_empty() && t.contains.is_empty())
                 }
                 Action::Untranslated { .. } => true,
+                Action::NoText { target: t, .. } => {
+                    t.role.is_empty()
+                        && t.inside.is_empty()
+                        && !(t.name.is_empty() && t.contains.is_empty())
+                }
                 Action::ClickAt {
                     point: ClickPoint::Text { target: t, .. },
                     ..
@@ -3707,13 +3773,20 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             };
             if !fits {
                 return Err(format!(
-                    "step {n} ({}): ocr is for press, wait, assert, scroll and untranslated, by name/contains only (no role, in, state or size: the screen has text, not elements)",
+                    "step {n} ({}): ocr is for press, wait, assert, scroll, no_text and untranslated, by name/contains only (no role, in, state or size: the screen has text, not elements)",
                     r.kind
                 ));
             }
-            if r.only.as_deref() == Some("live") {
+            // Live, OCR reads a picture of the application's own active
+            // window, never the screen, and clicks only `live_allow` texts
+            // inside it: a step opts in with `only = "both"` or `"live"`.
+            if r.only
+                .as_deref()
+                .is_some_and(|o| o == "live" || o == "both")
+                && matches!(action, Action::ClickAt { .. })
+            {
                 return Err(format!(
-                    "step {n} ({}): ocr reads the stand's screen only",
+                    "step {n} ({}): a click at a screen point runs on the stand only",
                     r.kind
                 ));
             }
@@ -3768,7 +3841,12 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             None => Only::Both,
             Some("stand") => Only::Stand,
             Some("live") => Only::Live,
-            Some(o) => return Err(format!("step {n}: only = \"{o}\" (stand | live)")),
+            Some("both") if r.ocr => Only::Both,
+            Some(o) => {
+                return Err(format!(
+                    "step {n}: only = \"{o}\" (stand | live; both for an ocr step)"
+                ))
+            }
         };
         let label = r.label.clone().unwrap_or_else(|| default_label(&action));
         let timeout = match r.timeout {
@@ -3816,6 +3894,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         language: raw.language,
         branch: raw.branch,
         allow: raw.allow,
+        live_allow: raw.live_allow,
         settle: secs(raw.settle.unwrap_or(1.5), "settle")?,
         stand: raw.stand,
         steps,
@@ -3916,6 +3995,17 @@ fn default_label(a: &Action) -> String {
         Action::Journal { .. } => "the progress journal reads well".to_string(),
         Action::HomePaths { .. } => "home paths on screen are written from ~".to_string(),
         Action::Untranslated { .. } => "no untranslated English on screen".to_string(),
+        Action::NoText {
+            target, notches, ..
+        } => format!(
+            "nothing on screen reads like {}{}",
+            target.describe(),
+            if notches.is_some() {
+                " (the whole list, scrolled)"
+            } else {
+                ""
+            }
+        ),
         Action::Fits { .. } => "the page fits the window without scrolling".to_string(),
         Action::Accessible { .. } => {
             "every control on screen has a role and a readable name".to_string()
@@ -6894,6 +6984,8 @@ pub fn ocr_languages(language: &str, installed: &[String]) -> String {
         "de" => "deu",
         "fr" => "fra",
         "es" => "spa",
+        "pl" => "pol",
+        "pt" => "por",
         "zh" => "chi_sim",
         _ => "",
     };
@@ -6917,6 +7009,110 @@ pub fn ocr_line_matches(line: &OcrLine, target: &Target) -> bool {
         let c = normalize(c);
         !c.is_empty() && normalize(&line.text).contains(&c)
     })
+}
+
+/// Does an OCR line read like the target, a misread letter forgiven? For
+/// `no_text`, where a miss is a false pass: [`ocr_line_matches`], or the
+/// words of a `name`/`contains` phrase found in a row among the line's words
+/// (letters and digits only, any case), each word of four letters or more
+/// at most one edit per six letters away ("Untitied" is "Untitled"), a
+/// shorter word exactly.
+pub fn ocr_line_resembles(line: &OcrLine, target: &Target) -> bool {
+    if ocr_line_matches(line, target) {
+        return true;
+    }
+    fn words(s: &str) -> Vec<Vec<char>> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_lowercase().chars().collect())
+            .collect()
+    }
+    fn close(a: &[char], b: &[char]) -> bool {
+        if a.len() < 4 || b.len() < 4 {
+            return a == b;
+        }
+        let allowed = (a.len().max(b.len()) / 6).max(1);
+        if a.len().abs_diff(b.len()) > allowed {
+            return false;
+        }
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.iter().enumerate() {
+            let mut cur = vec![i + 1; b.len() + 1];
+            for (j, cb) in b.iter().enumerate() {
+                cur[j + 1] = (prev[j] + usize::from(ca != cb))
+                    .min(prev[j + 1] + 1)
+                    .min(cur[j] + 1);
+            }
+            prev = cur;
+        }
+        prev[b.len()] <= allowed
+    }
+    let seen = words(&line.text);
+    target
+        .name
+        .iter()
+        .chain(target.contains.iter())
+        .any(|phrase| {
+            let want = words(phrase);
+            !want.is_empty()
+                && seen.len() >= want.len()
+                && seen
+                    .windows(want.len())
+                    .any(|w| w.iter().zip(&want).all(|(a, b)| close(a, b)))
+        })
+}
+
+/// A top-level X window as a live run sees it: its id, whether it belongs
+/// to the application (its process or one the application started) and its
+/// rectangle on the screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XWin {
+    pub id: String,
+    pub pid: Option<u32>,
+    pub app: bool,
+    pub rect: (i32, i32, i32, i32),
+}
+
+/// Live: may the robot click (or turn the wheel) at `point` now? Only when
+/// the active window is the application's and the point lies inside it. A
+/// window of another program in front (a terminal raised over the
+/// application, 10.12.2026) fails the step: nothing is clicked.
+pub fn live_point_allowed(active: Option<&XWin>, point: (i32, i32)) -> Result<(), String> {
+    let Some(w) = active else {
+        return Err("live: no window is active: nothing is clicked".into());
+    };
+    if !w.app {
+        return Err(format!(
+            "live: the active window {} (pid {}) is not the application's: nothing is clicked",
+            w.id,
+            w.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
+        ));
+    }
+    let (x, y, ww, wh) = w.rect;
+    let (px, py) = point;
+    if ww <= 0 || wh <= 0 || px < x || py < y || px >= x + ww || py >= y + wh {
+        return Err(format!(
+            "live: the point {px},{py} is outside the application window {} ({x},{y} {ww}×{wh}): nothing is clicked",
+            w.id
+        ));
+    }
+    Ok(())
+}
+
+/// Live: may an OCR step click this line? Only a text of the scenario's
+/// `live_allow` (whole words, as a `name` matches a line).
+pub fn live_ocr_click_allowed(policy: &Policy, line: &OcrLine) -> Result<(), String> {
+    let allowed = Target {
+        name: policy.live_allow.clone(),
+        ..Target::default()
+    };
+    if !policy.live_allow.is_empty() && ocr_line_matches(line, &allowed) {
+        return Ok(());
+    }
+    Err(format!(
+        "live: \"{}\" is not in the scenario's live_allow (the navigation a live run may click): nothing is clicked",
+        line.text
+    ))
 }
 
 /// The lines of an OCR read that [`looks_untranslated`] flags (confident
@@ -6987,6 +7183,7 @@ mod tests {
         Policy {
             scenario: true,
             allow: allow.iter().map(|s| s.to_string()).collect(),
+            live_allow: Vec::new(),
         }
     }
 
@@ -7157,6 +7354,7 @@ mod tests {
         let no = Policy {
             scenario: false,
             allow: vec!["Apply".into()],
+            live_allow: Vec::new(),
         };
         assert!(
             action_allowed("push button", "Apply", "", Intent::Action, "Press", &no).is_err(),
@@ -8609,6 +8807,7 @@ message = "window borders are returned separately"
         let scen = Policy {
             scenario: true,
             allow: vec!["Apply theme".into()],
+            live_allow: Vec::new(),
         };
         let ret = keysym("Return").unwrap();
         let space = keysym("space").unwrap();
@@ -9719,11 +9918,208 @@ except = ["Restore"]
     }
 
     #[test]
+    fn ocr_line_resembling_forgives_a_misread_letter() {
+        let line = |text: &str| OcrLine {
+            text: text.into(),
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            conf: 40.0,
+        };
+        let untitled = Target {
+            contains: vec!["Untitled".into(), "Без названия".into()],
+            ..Default::default()
+        };
+        // What tesseract makes of the stand-in title of an empty card.
+        for read in [
+            "Untitled",
+            "Untitied",
+            "untitled ~",
+            "Aurora Lake Untitled",
+            "Untltled",
+            "Без названия",
+            "Без названия.",
+            "Без назвация",
+            "БЕЗ НАЗВАНИЯ",
+        ] {
+            assert!(ocr_line_resembles(&line(read), &untitled), "{read}");
+        }
+        // Real titles stay apart: two letters off, a short word changed, a
+        // word cut in two.
+        for read in [
+            "Untilted Unknown",
+            "Entitles",
+            "Бес названия",
+            "Без",
+            "названия",
+            "Unti tled",
+            "Aurora Lake",
+            "",
+        ] {
+            assert!(!ocr_line_resembles(&line(read), &untitled), "{read}");
+        }
+        // A whole name too, among other words of the line.
+        let by_name = Target {
+            name: vec!["Untitled".into()],
+            ..Default::default()
+        };
+        assert!(ocr_line_resembles(&line("— Untitied"), &by_name));
+    }
+
+    #[test]
+    fn no_text_parses_and_needs_the_screen() {
+        let s = parse(
+            "name = \"x\"\n[[step]]\ndo = \"no_text\"\ncontains = [\"Untitled\", \"Без названия\"]\nocr = true\nnotches = 5\n",
+        )
+        .unwrap();
+        assert_eq!(s.steps[0].only, Only::Stand);
+        match &s.steps[0].action {
+            Action::NoText {
+                target,
+                notches,
+                max_rounds,
+            } => {
+                assert_eq!(target.contains.len(), 2);
+                assert_eq!(*notches, Some(5));
+                assert_eq!(*max_rounds, 30);
+            }
+            a => panic!("{a:?}"),
+        }
+        let s = parse(
+            "name = \"x\"\n[[step]]\ndo = \"no_text\"\nname = \"Untitled\"\nocr = true\nnotches = 3\nmax_rounds = 4\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            s.steps[0].action,
+            Action::NoText {
+                notches: Some(3),
+                max_rounds: 4,
+                ..
+            }
+        ));
+        let bad = |body: &str| {
+            parse(&format!("name = \"x\"\n[[step]]\ndo = \"no_text\"\n{body}")).unwrap_err()
+        };
+        assert!(bad("contains = \"Untitled\"\n").contains("needs ocr"));
+        assert!(bad("ocr = true\n").contains("no_text"));
+        assert!(bad("contains = \"U\"\nrole = \"label\"\nocr = true\n").contains("ocr is for"));
+        assert!(bad("contains = \"U\"\nocr = true\nnotches = -2\n").contains("notches is 1"));
+        assert!(bad("contains = \"U\"\nocr = true\nmax_rounds = 3\n")
+            .contains("max_rounds needs notches"));
+        assert!(
+            bad("contains = \"U\"\nocr = true\nnotches = 2\nmax_rounds = 0\n")
+                .contains("max_rounds is")
+        );
+        // A live run reads the app window: only = "live" is an opt-in (see
+        // ocr_steps_opt_in_to_live), no longer refused.
+        // notches stays a scroll and no_text key, until a scroll key.
+        let e = parse("name = \"x\"\n[[step]]\ndo = \"wait\"\nname = \"A\"\nnotches = 2\n")
+            .unwrap_err();
+        assert!(e.contains("only for scroll and no_text"), "{e}");
+    }
+
+    #[test]
+    fn live_click_only_into_the_active_app_window() {
+        let waywallen = XWin {
+            id: "75497489".into(),
+            pid: Some(1191520),
+            app: true,
+            rect: (0, 25, 1920, 1030),
+        };
+        // 10.12.2026: Konsole raised itself over waywallen between two looks.
+        let konsole = XWin {
+            id: "62914566".into(),
+            pid: Some(4242),
+            app: false,
+            rect: (0, 0, 1920, 1055),
+        };
+        assert!(live_point_allowed(Some(&waywallen), (89, 232)).is_ok());
+        let e = live_point_allowed(Some(&konsole), (89, 232)).unwrap_err();
+        assert!(
+            e.contains("not the application's") && e.contains("4242"),
+            "{e}"
+        );
+        assert!(e.contains("nothing is clicked"), "{e}");
+        let e = live_point_allowed(None, (89, 232)).unwrap_err();
+        assert!(e.contains("no window is active"), "{e}");
+        // The title bar above the window's rectangle and the panel below it
+        // are not the window.
+        for p in [(89, 10), (89, 1055), (1920, 500), (-1, 500)] {
+            let e = live_point_allowed(Some(&waywallen), p).unwrap_err();
+            assert!(e.contains("outside the application window"), "{p:?}: {e}");
+        }
+        let empty = XWin {
+            rect: (0, 0, 0, 0),
+            ..waywallen.clone()
+        };
+        assert!(live_point_allowed(Some(&empty), (0, 0)).is_err());
+    }
+
+    #[test]
+    fn live_ocr_clicks_only_the_navigation_allowed() {
+        let line = |text: &str| OcrLine {
+            text: text.into(),
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            conf: 90.0,
+        };
+        let s = parse(
+            "name = \"x\"\nlive_allow = [\"Обзор\", \"Мастерская\", \"Популярное за день\"]\n[[step]]\ndo = \"note\"\nmessage = \"m\"\n",
+        )
+        .unwrap();
+        let policy = Policy::for_scenario(&s);
+        for ok in ["Обзор", "Мастерская ~", "— Популярное за день"]
+        {
+            assert!(live_ocr_click_allowed(&policy, &line(ok)).is_ok(), "{ok}");
+        }
+        for no in [
+            "Подписаться",
+            "Применить",
+            "Популярное за неделю",
+            "Обзоры",
+            "",
+        ] {
+            let e = live_ocr_click_allowed(&policy, &line(no)).unwrap_err();
+            assert!(
+                e.contains("live_allow") && e.contains("nothing is clicked"),
+                "{no}: {e}"
+            );
+        }
+        // No live_allow: nothing is clicked by OCR live.
+        assert!(live_ocr_click_allowed(&Policy::safe(), &line("Обзор")).is_err());
+    }
+
+    #[test]
+    fn ocr_steps_opt_in_to_live() {
+        let p = |body: &str| parse(&format!("name = \"x\"\n[[step]]\n{body}"));
+        let s = p("do = \"press\"\nname = \"Обзор\"\nocr = true\nonly = \"both\"\n").unwrap();
+        assert_eq!(s.steps[0].only, Only::Both);
+        let s = p("do = \"no_text\"\ncontains = \"U\"\nocr = true\nnotches = 3\nonly = \"live\"\n")
+            .unwrap();
+        assert_eq!(s.steps[0].only, Only::Live);
+        // Still the stand by default: an old scenario does not start reading live.
+        let s = p("do = \"wait\"\nname = \"A\"\nocr = true\n").unwrap();
+        assert_eq!(s.steps[0].only, Only::Stand);
+        assert!(p("do = \"wait\"\nname = \"A\"\nonly = \"both\"\n")
+            .unwrap_err()
+            .contains("both for an ocr step"));
+        let e =
+            p("do = \"click_at\"\ncontains = \"A\"\nocr = true\nonly = \"live\"\n").unwrap_err();
+        assert!(e.contains("stand only"), "{e}");
+    }
+
+    #[test]
     fn ocr_languages_follow_the_window() {
         let have = vec!["eng".to_string(), "rus".to_string(), "osd".to_string()];
         assert_eq!(ocr_languages("ru_RU.UTF-8", &have), "rus+eng");
         assert_eq!(ocr_languages("de", &have), "eng");
         assert_eq!(ocr_languages("en", &have), "eng");
+        let more = vec!["eng".to_string(), "pol".to_string(), "por".to_string()];
+        assert_eq!(ocr_languages("pl_PL.UTF-8", &more), "pol+eng");
+        assert_eq!(ocr_languages("pt_BR", &more), "por+eng");
     }
 
     #[test]

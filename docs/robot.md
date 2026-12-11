@@ -283,7 +283,9 @@ spelled out on screen: the names, descriptions and text areas of the window read
 `~/…`, not the window's HOME — the stand profile's on the stand — nor any
 `/home/<name>/…`; a whole path only, so `/home/uX` is not `/home/u`, and
 `file:///home/u` or `/srv/home/u` are not homes; the findings go to
-`NN-<step>-home-paths.txt`); on the stand also `click_at`, `remember`,
+`NN-<step>-home-paths.txt`), `no_text` (stand, `ocr = true`: a text that
+must be nowhere on screen, or nowhere in a whole list scrolled with `notches`
+— see "Untranslated text and OCR"); on the stand also `click_at`, `remember`,
 `changed`/`unchanged` and `log` — see "Desktop stand" below. Every step may have `label`, `timeout`,
 `settle` (the pause after its action; `0` when the next step must catch a
 short-lived message), `shot = false`, `optional = true` (a failure is reported but does not stop the run)
@@ -460,14 +462,15 @@ the page); the failure lists each string with its role and path in the tree
 `--scenario`) runs the same check on every section when the language is not
 English and prints "untranslated English" per section and in the summary.
 
-`ocr = true` (on `press`, `wait`, `assert`, `scroll`, `untranslated`; stand
-only) reads the SCREEN with tesseract instead of the tree — for the waywallen
+`ocr = true` (on `press`, `wait`, `assert`, `scroll`, `no_text`, `untranslated`; the
+stand, or live with `only = "both"` — see "Reading the screen live" under Safety) reads the SCREEN with tesseract instead of the tree — for the waywallen
 pages, which publish nothing to AT-SPI. `name`/`contains` then match a line of
 text (`name` — whole words of the line); `press` clicks the middle of the line
 (through the same safety door); `untranslated` judges the lines read with at
-least 60 % confidence. Two reads are merged: inverted grey with raised contrast
-(text on the plain background) and a hard threshold (captions over wallpaper
-previews). Needs `import`/`magick` (ImageMagick) and `tesseract`; for the
+least 60 % confidence. Four reads are merged (see `no_text` below): inverted grey with raised
+contrast (text on the plain background), a hard threshold (captions over
+wallpaper previews), plain grey (dark text on a light button) and a white
+top-hat (light text over anything). Needs `import`/`magick` (ImageMagick) and `tesseract`; for the
 Russian model put `rus.traineddata` with `eng.traineddata` into
 `~/.cache/rexon/tessdata` (or point `REXON_TESSDATA_DIR` at a folder) — the
 system package ships only English here, and without the window's language a
@@ -483,6 +486,37 @@ at the point where the target was read, until a line containing that text is
 on screen (or the step's timeout runs out): for a long page whose length
 differs from run to run, where a fixed number of notches lands in a different
 place each time (Rexon's Settings tab after a wallpaper is applied).
+
+`do = "no_text"` (`ocr = true` only) is the opposite of `wait`: no line on
+screen reads like `name`/`contains` — for a text that must NOT be there, such
+as the stand-in title a grid draws for an item without one (waywallen's
+«Untitled»/«Без названия»). A miss of tesseract is a false pass for such a
+step, so one look is not enough (`assert` with `gone = true` passes on the
+first read without the text): the screen is read at all three scales,
+low-confidence lines count too, and `scenario::ocr_line_resembles` forgives
+a misread letter — the words of the phrase in a row among the line's words,
+each of four letters or more at most one edit per six letters away
+("Untitied", «Без назвация»), shorter ones exactly. With `notches` (1…50) the
+wheel then turns that many notches down over the middle of the main window
+and the next screen is read, until the screen no longer changes (the end of
+the list) or `max_rounds` screens (default 30; the report says the end was
+not reached). A hit fails the step with its place, and its screen is kept as
+`NN-<step>-found.png`.
+
+```toml
+[[step]]
+do = "no_text"
+contains = ["Untitled", "Без названия"]
+ocr = true
+notches = 5
+```
+
+Every read is four pictures merged: inverted grey with raised contrast, a
+hard threshold, plain grey, and a white top-hat taken at the screen's own
+size before the enlargement — light text against whatever lies under it. The
+top-hat is what reads white captions over light previews and a pale title
+over the grey gradient of a card without a picture (the waywallen Discover
+grid: the other three read 2 of 6 titles and none of 3 «Untitled»).
 
 The first such scenario: `we-tab-translations` (needs the person's Steam
 library: `share = ["~/.local/share/Steam"]`; the cards it opens are this
@@ -1122,7 +1156,8 @@ icon itself SELECTED. The point
 `"empty"` is read from the icon window's alpha: the nearest spot (on a 4-pixel grid)
 with 12 transparent pixels every way. `click_at`, `remember`, `changed`/`unchanged`
 and `log` run on the stand only (`only = "live"` is refused): a live run never clicks
-at a point of the person's screen. A failed `changed`/`unchanged` leaves
+at a bare point of the person's screen (live OCR clicks only a read text inside the
+active app window — see "Reading the screen live" under Safety). A failed `changed`/`unchanged` leaves
 `NN-<step>-after.png` and `NN-<step>-diff.png`; `remember` leaves `NN-<step>-area.png`.
 
 A machine without Marco, Caja, waywallen or the display client SKIPS the scenario:
@@ -1533,6 +1568,55 @@ does. Time on the stand: about 25 s for `conky-start-stop`, a few minutes for al
   Return, every default button of the window must pass the same door
   (`key_allowed`); with no focused element seen the key is refused. Escape, Tab and
   the arrows pass.
+
+### Reading the screen live: `ocr = true` with `--live`, `live_allow`
+
+The waywallen pages publish nothing to AT-SPI, so a live check of them needs
+OCR. A step that reads the screen runs live only when it says so, `only =
+"both"` (or `"live"`); without it an `ocr` step stays on the stand, as every
+scenario written before. A live OCR step keeps three rules (code:
+`Run::live_window_picture`, `Run::live_guard`, `scenario::live_point_allowed`,
+`scenario::live_ocr_click_allowed`, tests in `scenario.rs`):
+
+1. **Only the application's window is read**, never the screen: the app window
+   is made the active one (`xdotool windowactivate`, then checked: the active
+   window's process must be the application or one it started — otherwise the
+   step fails), and `import -window <id>` takes the picture of THAT window; the
+   lines read are moved to screen pixels by the window's place.
+2. **A click or a wheel notch only into the active app window**: right before
+   every click, and before every notch of the wheel, the active X window is read
+   again; another program's window in front (a terminal that raised itself, as
+   on 10.12.2026) or a point outside the app window's rectangle fails the step
+   and nothing is clicked.
+3. **Only navigation is clicked**: live, an OCR step clicks only a line that is
+   one of the scenario's `live_allow` texts (whole words, as `name` matches a
+   line). An empty `live_allow` — no click by OCR live at all. List there the
+   sections, chips and menu items the check walks through, never a control
+   that changes something (Subscribe, Apply, a setting).
+
+```toml
+live_allow = ["Discover", "Обзор", "Workshop", "Мастерская",
+              "Trending today", "Популярное за день"]
+
+[[step]]
+do = "press"
+name = ["Discover", "Обзор"]
+ocr = true
+only = "both"                        # runs live too, under the three rules
+```
+
+Run it with the window's own language for the OCR model (`--language ru` for
+a Russian window: the scenario's `language` names the stand's):
+
+```bash
+brighella --window /usr/bin/waywallen-ui --language ru \
+  --live --i-understand-this-changes-the-desktop \
+  --scenario ww-workshop-no-untitled.toml --out ~/robot-live
+```
+
+The steps that read the stand's own data (the fake service's titles, its log)
+stay `only = "stand"` or keep the default. `click_at` stays stand-only: a live run
+never clicks at a bare screen point, only at a text it read inside the app window.
 
 The robot never types a password and never answers a polkit window. When a step
 reaches one, the run stops with code 4 and says where. On the stand that is the

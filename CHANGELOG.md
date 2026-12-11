@@ -5,6 +5,22 @@
 - `full_text` scrolls a card title cut by the bottom of a small window into
   view before reading it (an item crossing the window's edge, or a scroll
   bar reaching under it, no longer counts as wholly in view).
+- OCR reads a window in Polish or Portuguese with tesseract's `pol` or `por`
+  (with `eng`), when installed.
+- Live OCR: a step with `ocr = true` and `only = "both"` (or `"live"`) runs in
+  a `--live` run — it reads only the picture of the application's active
+  window, clicks or turns the wheel only while an app window is active and
+  the point is inside it (another program in front fails the step, nothing
+  is clicked), and clicks only the texts of the scenario's new `live_allow`.
+- New step `no_text` (`ocr = true`, stand only): no line on the screen reads
+  like the target — every OCR scale, low-confidence lines included, a
+  misread letter forgiven ("Untitied"). With `notches` it scrolls the main
+  window down after each screen until the screen stops changing (or
+  `max_rounds`, default 30): the stand-in title of an empty card nowhere in
+  a whole grid.
+- OCR reads the screen a fourth way, a white top-hat: light text kept
+  against whatever lies under it — a caption over a light preview, a pale
+  title over a grey gradient — which the other three missed.
 - A `key` step reports where the focus is on the accessibility bus after the
   key (or that no element has it): a Tab walk shows every stop, and a stop a
   screen reader never hears of.
