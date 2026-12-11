@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- New step `reachable` (`name`/`role` of one element): it is in view, or a
+  vertical scroll bar of its window brings it into view. Only the bars are
+  moved (their action, else their value), never the wheel: a list without a
+  bar, taller than its place, fails with "… is reached only by the mouse
+  wheel: its list has no scroll bar" — the lower rows a touchpad without
+  scrolling cannot get to, which the other steps reached by turning the
+  wheel themselves.
 - `no_overlap` with `ink` holds the ink of each line read against its
   element, not the box tesseract drew round it: specks near a title (the
   rounded corner of the button below, the edge of the picture above) no

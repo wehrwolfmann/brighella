@@ -250,7 +250,15 @@ for what the robot cannot check), `fits` (no vertical scroll bar of the main win
 shown: the page fits without scrolling — with `[stand] window_size`, a maximized window
 of that screen; the report names every bar that is there; `axis = "horizontal"` judges
 the horizontal bars instead — in a narrow window nothing runs past the right edge —
-and `axis = "both"` all of them), `position` (where an element stands: `right_of`, `left_of`, `above` or `below` = `{ name, role, in }` or a plain name
+and `axis = "both"` all of them), `reachable` (`name`/`role`/`in` of one element: it is
+in view, or a vertical scroll bar of its window brings it into view — the robot moves the
+bars only, by their action, else by their value, as a person drags a bar with a touchpad
+that does not scroll, and never turns the wheel; a bar that does not move the element — the
+page's, beside a side panel — is put back and the next is tried. The other steps fall back
+on the wheel for a list without a bar and pass where a person without a wheel is stuck:
+`reachable` fails there, "… is reached only by the mouse wheel: its list … has no scroll
+bar"; with `[stand] window_size` of a small laptop screen it checks that the lowest row of
+a side panel can be reached; every bar move goes into the report), `position` (where an element stands: `right_of`, `left_of`, `above` or `below` = `{ name, role, in }` or a plain name
 of another — at least `min_gap` pixels apart (default 0), at most `max_gap` when given (a status or
 a button that belongs to a label stands next to it, not at the far edge), and overlapping it on the other axis,
 side by side and not diagonal — and/or `within = "window"`: its whole rectangle inside the

@@ -1910,6 +1910,14 @@ pub enum Action {
         vertical: bool,
         horizontal: bool,
     },
+    /// The target is in view, or a scroll bar brings it into view: the robot
+    /// moves the window's vertical scroll bars only (their action, else
+    /// their value — a person dragging the bar), never the mouse wheel. A
+    /// list without a bar, taller than its place, leaves its lower rows to
+    /// the wheel alone: a touchpad without scrolling never gets there.
+    Reachable {
+        target: Target,
+    },
     /// Every control on screen has a role and a name a person understands
     /// (see [`find_inaccessible`]); `except` — names not judged. In a window
     /// of another language an English name counts too (the shared
@@ -3122,6 +3130,10 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
 
             "position" => position_of(r, target, n)?,
+            "reachable" => {
+                need_target(&target)?;
+                Action::Reachable { target }
+            }
             "focus" => {
                 need_target(&target)?;
                 let key = r.key.clone().unwrap_or_else(|| "Tab".to_string());
@@ -3478,7 +3490,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run)"
                 ))
             }
         };
@@ -4039,6 +4051,12 @@ fn default_label(a: &Action) -> String {
             }
         ),
         Action::Fits { .. } => "the page fits the window without scrolling".to_string(),
+        Action::Reachable { target } => {
+            format!(
+                "{} is in view or a scroll bar reaches it (no wheel)",
+                target.describe()
+            )
+        }
         Action::Accessible { .. } => {
             "every control on screen has a role and a readable name".to_string()
         }
@@ -10070,6 +10088,41 @@ except = ["Restore"]
             parse("name = \"x\"\n[[step]]\ndo = \"untranslated\"\nname = \"A\"\n")
                 .unwrap_err()
                 .contains("whole window")
+        );
+    }
+
+    #[test]
+    fn reachable_step_parses() {
+        let s = parse(
+            "name = \"x\"\n[[step]]\ndo = \"reachable\"\nname = [\"Wallpapers HD\", \"Обои HD\"]\nrole = \"page tab\"\n",
+        )
+        .unwrap();
+        let Action::Reachable { target } = &s.steps[0].action else {
+            panic!("{:?}", s.steps[0].action)
+        };
+        assert_eq!(
+            target.name,
+            vec!["Wallpapers HD".to_string(), "Обои HD".to_string()]
+        );
+        assert_eq!(target.role, vec!["page tab".to_string()]);
+        assert!(s.steps[0].label.contains("scroll bar reaches it"));
+        // A target is needed: the step judges one element.
+        assert!(parse("name = \"x\"\n[[step]]\ndo = \"reachable\"\n")
+            .unwrap_err()
+            .contains("needs name, contains or role"));
+        // Not a field of another step, and not read from the screen.
+        assert!(parse(
+            "name = \"x\"\n[[step]]\ndo = \"reachable\"\nname = \"A\"\naxis = \"both\"\n"
+        )
+        .is_err());
+        assert!(
+            parse("name = \"x\"\n[[step]]\ndo = \"reachable\"\nname = \"A\"\nocr = true\n")
+                .is_err()
+        );
+        assert!(
+            parse("name = \"x\"\n[[step]]\ndo = \"reachabel\"\nname = \"A\"\n")
+                .unwrap_err()
+                .contains("reachable")
         );
     }
 

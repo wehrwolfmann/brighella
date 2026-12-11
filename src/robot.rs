@@ -115,6 +115,25 @@ fn span_in_window(span: (i32, i32), window: (i32, i32)) -> (i32, i32) {
     (span.0.max(wy), span.1.min(wy + wh))
 }
 
+/// Why a `reachable` target fails: out of view, and no scroll bar of the
+/// window brings it in (`tried` — the bars moved in vain), so only the mouse
+/// wheel gets there; `area` — the list that clips it, when the tree has one.
+fn wheel_only(who: &str, area: Option<&str>, tried: &[String]) -> String {
+    let list = area.map_or("its list".to_string(), |a| format!("its list {a}"));
+    let bars = if tried.is_empty() {
+        "the window has no vertical scroll bar".to_string()
+    } else {
+        format!(
+            "no scroll bar of the window moves it ({} tried: {})",
+            tried.len(),
+            tried.join(", ")
+        )
+    };
+    format!(
+        "{who} is reached only by the mouse wheel: {list} has no scroll bar ({bars}); a touchpad without scrolling cannot get there"
+    )
+}
+
 /// The pause between two wheel notches of a `scroll` step (see `wheel_at`).
 const WHEEL_NOTCH_PAUSE: Duration = Duration::from_millis(15);
 
@@ -5405,13 +5424,19 @@ impl Run<'_> {
     /// application window; live: the window activated first). `mode` remembers the
     /// way that worked (0 action, 1 value, 2 wheel). Returns the journal line.
     fn scroll_step(&mut self, bar: &Node, dir: &str, mode: &mut u8) -> String {
+        self.scroll_step_upto(bar, dir, mode, 2)
+    }
+
+    /// [`Self::scroll_step`] trying the ways up to `last` only: 1 — the bar
+    /// itself (its action, then its value), never the wheel.
+    fn scroll_step_upto(&mut self, bar: &Node, dir: &str, mode: &mut u8, last: u8) -> String {
         let Some(obj) = bar.obj.clone() else {
             return "no bar".into();
         };
         let up = dir == "Decrease";
         let v0 = self.s.at.value(&obj);
         let mut tried = Vec::new();
-        while *mode <= 2 {
+        while *mode <= last {
             match *mode {
                 0 => {
                     if self.drv.door(bar, "", Intent::Action, dir).is_ok() {
@@ -7497,6 +7522,7 @@ impl Run<'_> {
                 Outcome::Fail("internal: no_text reads the screen (ocr)".into())
             }
             Action::Untranslated { window, allow } => self.untranslated(s, *window, allow),
+            Action::Reachable { target } => self.reachable(s, target),
             Action::Fits {
                 vertical: want_v,
                 horizontal: want_h,
@@ -9499,6 +9525,126 @@ impl Run<'_> {
         }
     }
 
+    /// The target wherever it is in the tree — in view or not — with its
+    /// window and its place: SHOWING ones first, then those out of view.
+    fn locate(&self, target: &Target) -> Option<(Node, Win, Placement)> {
+        let wins = self.s.windows();
+        for (n, title) in self.s.find(target) {
+            let win = wins.iter().find(|w| {
+                if title.is_empty() {
+                    w.main
+                } else {
+                    !w.main && w.title == title
+                }
+            });
+            if let Some(w) = win {
+                if let Some(p) = self.s.placed(&n, w) {
+                    return Some((n, w.clone(), p));
+                }
+            }
+        }
+        self.s.find_offscreen(target)
+    }
+
+    /// `reachable`: the target is in view, or a scroll bar of its window
+    /// brings it into view. Only the bars are moved — their action, else
+    /// their value, as a person drags a bar with a touchpad that does not
+    /// scroll; never the wheel, which the other steps fall back on for a list
+    /// without a bar (and so pass where a person without a wheel is stuck).
+    /// A bar that does not move the target (the page's, beside a side panel)
+    /// is put back and the next one is tried.
+    fn reachable(&mut self, s: &Step, target: &Target) -> Outcome {
+        let t0 = Instant::now();
+        let (node, win, place) = loop {
+            if let Some(p) = self.password_prompt() {
+                return Outcome::Password(p);
+            }
+            match self.locate(target) {
+                // A list being filled moves its rows: take a place that holds still.
+                Some(a) => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    match self.locate(target) {
+                        Some(b) if b.2.rect == a.2.rect => break b,
+                        _ => {}
+                    }
+                }
+                None if t0.elapsed() >= s.timeout => {
+                    return Outcome::Fail(format!(
+                        "not found in {:.0} s: {} (an element never made is not scrolled to here)",
+                        s.timeout.as_secs_f64(),
+                        target.describe()
+                    ))
+                }
+                None => std::thread::sleep(Duration::from_millis(400)),
+            }
+        };
+        let who = node.short();
+        if place.visible {
+            return Outcome::Pass(format!("{who} in view: {}", place.brief()));
+        }
+        let area = place.area.as_ref().map(|(a, _)| a.short());
+        let bars = self.bars(&win, Some(place.rect.0 + place.rect.2 / 2));
+        let mut tried = Vec::new();
+        for (bar, rect) in bars {
+            let Some(obj) = bar.obj.clone() else { continue };
+            let start = self.s.at.value(&obj);
+            let mut cur = place.clone();
+            let mut mode = 0u8;
+            let mut unmoved = 0;
+            let mut moved = false;
+            for step in 1..=40 {
+                let (top, bottom) = cur
+                    .port
+                    .unwrap_or((cur.window.1, cur.window.1 + cur.window.3));
+                let up = cur.rect.1 + cur.rect.3 / 2 < (top + bottom) / 2;
+                let dir = if up { "Decrease" } else { "Increase" };
+                let how = self.scroll_step_upto(&bar, dir, &mut mode, 1);
+                std::thread::sleep(Duration::from_millis(250));
+                let now = self.locate(target);
+                self.drv.log(format!(
+                    "reach {who} by the bar {rect:?} step {step}: {how}; target at {}",
+                    now.as_ref().map_or("—".to_string(), |(_, _, p)| p.brief())
+                ));
+                let Some((_, _, p)) = now else { break };
+                if p.visible {
+                    return Outcome::Pass(format!(
+                        "{who} brought into view by the scroll bar at {rect:?} in {step} step(s), without the wheel"
+                    ));
+                }
+                if p.rect == cur.rect {
+                    unmoved += 1;
+                    // The first step tells whether this bar moves the target at all.
+                    if !moved || unmoved >= 2 {
+                        break;
+                    }
+                } else {
+                    moved = true;
+                    unmoved = 0;
+                }
+                cur = p;
+            }
+            tried.push(format!(
+                "{rect:?}{}",
+                if moved {
+                    " (moved it, not into view)"
+                } else {
+                    ""
+                }
+            ));
+            // Put the bar back: it may scroll another part of the window.
+            if let Some(v) = start {
+                let (_, line) = self.set_value(&bar, v);
+                self.drv
+                    .log(format!("reach {who}: the bar {rect:?} put back: {line}"));
+            }
+        }
+        Outcome::Fail(format!(
+            "{}; {}",
+            wheel_only(&who, area.as_deref(), &tried),
+            place.brief()
+        ))
+    }
+
     fn position(
         &mut self,
         s: &Step,
@@ -10910,6 +11056,19 @@ mod tests {
         assert!(has_atspi_bridge(b"..\0org.a11y.Bus\0.."));
         assert!(!has_atspi_bridge(b"org.gnome.desktop.a11y.interface"));
         assert!(!has_atspi_bridge(b""));
+    }
+
+    #[test]
+    fn a_target_only_the_wheel_reaches_is_named_with_its_list() {
+        let m = wheel_only("[page tab] «Wallpapers HD»", Some("[list] «»"), &[]);
+        assert!(m.starts_with("[page tab] «Wallpapers HD» is reached only by the mouse wheel"));
+        assert!(m.contains("its list [list] «» has no scroll bar"));
+        assert!(m.contains("the window has no vertical scroll bar"));
+        assert!(m.contains("touchpad"));
+        // The page's bar beside a side panel moves the page, not the panel.
+        let m = wheel_only("«Sounds»", None, &["(1350, 80, 12, 600)".to_string()]);
+        assert!(m.contains("its list has no scroll bar"));
+        assert!(m.contains("no scroll bar of the window moves it (1 tried: (1350, 80, 12, 600))"));
     }
 
     #[test]
