@@ -5693,16 +5693,96 @@ pub const INK_SLACK: i32 = 3;
 /// text drawn past its element by a whole line — the real defect — stands
 /// out by a whole line or more.
 fn ink_allowance(lines: &[OcrLine], r: (i32, i32, i32, i32), slack: i32) -> i32 {
-    let held = lines
-        .iter()
-        .filter(|l| l.conf >= OCR_MIN_CONF)
-        .filter(|l| {
-            let (cx, cy) = l.center();
-            cx >= r.0 && cy >= r.1 && cx < r.0 + r.2 && cy < r.1 + r.3
-        })
-        .count()
-        .max(1) as f64;
+    // The screen is read several times (one picture prepared four ways), so
+    // one line of text comes back as several reads at nearly one height:
+    // reads that share most of their height are one line.
+    let mut rows: Vec<(i32, i32)> = Vec::new();
+    for l in lines.iter().filter(|l| l.conf >= OCR_MIN_CONF).filter(|l| {
+        let (cx, cy) = l.center();
+        cx >= r.0 && cy >= r.1 && cx < r.0 + r.2 && cy < r.1 + r.3
+    }) {
+        let (top, bottom) = (l.y, l.y + l.h);
+        let same = rows.iter().any(|&(t, b)| {
+            let shared = bottom.min(b) - top.max(t);
+            shared * 2 >= (bottom - top).min(b - t)
+        });
+        if !same {
+            rows.push((top, bottom));
+        }
+    }
+    let held = rows.len().max(1) as f64;
     slack.max((r.3 as f64 / held * INK_ALLOWANCE).round() as i32)
+}
+
+/// A row of a line's box holds ink when one of its pixels stands out of the
+/// box's background by more than this in R, G or B.
+pub const INK_CONTRAST: u8 = 40;
+
+/// So many empty rows, or more, part two bands of ink in a line's box.
+pub const INK_GAP: i32 = 2;
+
+/// The line `l` cut, up and down, to the ink of its text in `pic` (a picture
+/// of the screen whose top left corner stands at `origin` in screen pixels).
+/// tesseract's box of a line takes in specks near the text that are no
+/// letters: the rounded corner of the button below a title, the bottom edge
+/// of the picture above it (measured on the stand: the box of a 15 px line
+/// of a card title 26 px high, the button's corner glued to its first word
+/// by the read of the top-hat picture; the Latin line 9 px and a 4 px edge
+/// of the picture above in one box 25 px high). Those stand apart from the
+/// text by empty rows of the background, so the rows of the box are parted
+/// into bands of ink at [`INK_GAP`] empty rows and the tallest band — the
+/// letters — is kept. A text that really runs past its element runs with
+/// its letters, which stay in the band. A box over no plain background (a
+/// caption over a picture: no background to tell ink from) is kept as read.
+pub fn ink_band(pic: &crate::visual_compare::Rgba, origin: (i32, i32), l: &OcrLine) -> OcrLine {
+    use crate::visual_compare as vc;
+    let area = vc::Rect {
+        x: (l.x - origin.0) as i64,
+        y: (l.y - origin.1) as i64,
+        w: l.w as i64,
+        h: l.h as i64,
+    };
+    let Ok(cut) = vc::crop(pic, area) else {
+        return l.clone();
+    };
+    let Some(bg) = vc::dominant_color(&cut) else {
+        return l.clone();
+    };
+    if vc::color_share(&cut, bg, vc::DEFAULT_PIXEL_THRESHOLD) < 0.5 {
+        return l.clone();
+    }
+    let top = area.y.max(0) as i32 + origin.1;
+    let width = cut.width as usize;
+    let inked: Vec<bool> = cut
+        .data
+        .chunks_exact(width * 4)
+        .map(|row| {
+            row.chunks_exact(4)
+                .any(|p| (0..3).any(|c| p[c].abs_diff(bg[c]) > INK_CONTRAST))
+        })
+        .collect();
+    // Bands of ink rows: (first row, rows), bridging gaps under INK_GAP.
+    let mut bands: Vec<(i32, i32)> = Vec::new();
+    let mut last_ink: Option<i32> = None;
+    for (i, &ink) in inked.iter().enumerate() {
+        let i = i as i32;
+        if !ink {
+            continue;
+        }
+        match (last_ink, bands.last_mut()) {
+            (Some(prev), Some(b)) if i - prev - 1 < INK_GAP => b.1 = i - b.0 + 1,
+            _ => bands.push((i, 1)),
+        }
+        last_ink = Some(i);
+    }
+    let Some(&(first, rows)) = bands.iter().rev().max_by_key(|b| b.1) else {
+        return l.clone();
+    };
+    OcrLine {
+        y: top + first,
+        h: rows,
+        ..l.clone()
+    }
 }
 
 /// The share of one line of text a line read off the screen may stand out
@@ -9373,6 +9453,143 @@ message = "window borders are returned separately"
         assert_eq!(bad.len(), 2, "{bad:?}");
         assert!(bad[0].contains("across the edge of the card"), "{bad:?}");
         assert!(bad[1].contains("drawn over"), "{bad:?}");
+    }
+
+    /// The background card of the stand (Steam backgrounds, 1920×1200, as
+    /// laid out on 11.12.2026): its game's name over its Apply button.
+    fn background_card(x: i32, y: i32, game: &str) -> LaidCard {
+        let part = |role: &str, name: &str, r| LaidPart {
+            role: role.into(),
+            name: name.into(),
+            rect: r,
+        };
+        LaidCard {
+            index: 0,
+            name: "Last Autumn (Фон профиля)".into(),
+            rect: (x - 8, y - 118, 195, 191),
+            parts: vec![
+                part("push button", "Открыть крупно", (x + 20, y - 110, 140, 79)),
+                part("label", "🖼️ ", (x, y - 25, 20, 19)),
+                part(
+                    "label",
+                    "Last Autumn (Фон профиля)",
+                    (x + 20, y - 25, 159, 19),
+                ),
+                part("label", game, (x, y, 179, 19)),
+                part("push button", "Применить", (x, y + 25, 179, 40)),
+            ],
+        }
+    }
+
+    fn fixture(name: &str) -> crate::visual_compare::Rgba {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        crate::visual_compare::load(&path).unwrap()
+    }
+
+    #[test]
+    fn ink_is_held_against_its_element_not_the_box_read_round_it() {
+        // The stand's screen at 40,520: "ATOM RPG Trudograd" (179x19 at
+        // 48,530) over the Apply button (48,555), all of it in its element.
+        // The read of the top-hat picture took the button's rounded corner
+        // into the line's box: 26 px high, 10 px below the element.
+        let pic = fixture("ink-title-over-button.png");
+        let card = background_card(48, 530, "ATOM RPG Trudograd");
+        let boxed = line("АТОМ ВРС Trudograd", (48, 533, 155, 26));
+        let band = ink_band(&pic, (40, 520), &boxed);
+        assert_eq!((band.x, band.w), (48, 155));
+        assert!(
+            band.y >= 530 && band.y + band.h <= 549 && band.h >= 12,
+            "the letters only: {band:?}"
+        );
+        // Read four times (as on the stand): one line, judged as its ink.
+        let reads = [
+            line("ATOM RPG Trudograd", (48, 533, 155, 15)),
+            line("ATOM RPG Trudograd.", (48, 534, 154, 13)),
+            band,
+        ];
+        let (judged, bad) = check_ink(&reads, std::slice::from_ref(&card), INK_SLACK);
+        assert_eq!(judged, 3);
+        assert!(bad.is_empty(), "{bad:?}");
+        // The same line under a picture: the picture's bottom edge 4 px
+        // high above a lone "n" of "Gathering" in one box 25 px high.
+        let pic = fixture("ink-title-under-picture.png");
+        let boxed = line("n", (1140, 696, 7, 25));
+        let band = ink_band(&pic, (1085, 685), &boxed);
+        assert!(band.y >= 706 && band.y + band.h <= 725, "{band:?}");
+        // A box over no plain background is kept as read.
+        let busy = crate::visual_compare::Rgba {
+            width: 10,
+            height: 10,
+            data: (0..400u32).map(|i| (i * 37 % 251) as u8).collect(),
+        };
+        let l = line("x", (0, 0, 10, 10));
+        assert_eq!(ink_band(&busy, (0, 0), &l), l);
+    }
+
+    #[test]
+    fn ink_still_finds_text_drawn_below_its_element() {
+        // The card's background, the title's letters drawn from 547 to 561
+        // (a stroke in every fourth column; its element ends at 549: the
+        // text a whole line lower than its place), the Apply button's top
+        // edge from 566.
+        let (w, h) = (200u32, 60u32);
+        let (x0, y0) = (40, 520);
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let sy = y + y0;
+                let sx = x + x0;
+                let px: [u8; 4] =
+                    if (547..=561).contains(&sy) && (48..200).contains(&sx) && sx % 4 == 0 {
+                        [220, 224, 230, 255]
+                    } else if sy >= 566 && (48..227).contains(&sx) {
+                        [58, 120, 216, 255]
+                    } else {
+                        [40, 56, 72, 255]
+                    };
+                data.extend_from_slice(&px);
+            }
+        }
+        let pic = crate::visual_compare::Rgba {
+            width: w,
+            height: h,
+            data,
+        };
+        let card = background_card(48, 530, "ATOM RPG Trudograd");
+        let boxed = line("ATOM RPG Trudograd", (48, 547, 155, 23));
+        let band = ink_band(&pic, (x0, y0), &boxed);
+        assert_eq!((band.y, band.h), (547, 15), "{band:?}");
+        let (_, bad) = check_ink(&[band], std::slice::from_ref(&card), INK_SLACK);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        // Its middle stands below its element, over the gap to the button:
+        // a line that runs into the button.
+        assert!(bad[0].contains("is drawn over \"Применить\""), "{bad:?}");
+        // Read again by the other passes: still one line, still a complaint.
+        let reads = [
+            line("ATOM RPG Trudograd", (48, 547, 155, 15)),
+            line("ATOM RPG Trudogra", (48, 547, 150, 14)),
+        ];
+        let (_, bad) = check_ink(&reads, &[card], INK_SLACK);
+        assert_eq!(bad.len(), 2, "{bad:?}");
+    }
+
+    #[test]
+    fn ink_allowance_counts_a_line_read_twice_once() {
+        let r = (48, 530, 179, 19);
+        let one = [
+            line("ATOM RPG Trudograd", (48, 533, 155, 15)),
+            line("ATOM RPG Trudograd.", (48, 534, 154, 13)),
+            line("АТОМ ВРС Trudograd", (48, 533, 155, 18)),
+        ];
+        assert_eq!(ink_allowance(&one, r, INK_SLACK), 11);
+        // A title on two lines: two lines of half its height.
+        let two = [
+            line("Steam Deck (заводской", (53, 673, 200, 14)),
+            line("образ)", (53, 692, 50, 14)),
+        ];
+        assert_eq!(ink_allowance(&two, (38, 670, 220, 38), INK_SLACK), 11);
     }
 
     #[test]

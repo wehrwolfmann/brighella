@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `no_overlap` with `ink` holds the ink of each line read against its
+  element, not the box tesseract drew round it: specks near a title (the
+  rounded corner of the button below, the edge of the picture above) no
+  longer stretch the line past its element. One line read by several passes
+  counts once in its element's allowance.
 - `console_user` for a console machine: the agent, `setup` and the robot run
   as that user (sudo without a password, lingering), not root — uwsm refuses
   root. A VM scenario's `[[stand.file]]` may copy a guest's file from
