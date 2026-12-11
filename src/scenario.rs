@@ -2563,7 +2563,12 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     f.path
                 ));
             }
-            if !plain_relative(from) {
+            // A file of the system the stand runs on (a VM guest's package
+            // file: `/usr/share/hypr/hyprland.lua`) is taken as it is there.
+            let system = raw.stand.vm.is_some()
+                && from.starts_with("/usr/share/")
+                && plain_relative(&from["/usr/share/".len()..]);
+            if !plain_relative(from) && !system {
                 return Err(format!(
                     "scenario: [[stand.file]] {}: from = \"{from}\" is not a plain path from the tree root",
                     f.path

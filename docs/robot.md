@@ -964,13 +964,26 @@ Two kinds exist ONLY in a VM guest:
   `clipboard` run as that user in the session's environment (taken from the
   compositor's process). The guest robot runs as root (`sudo -n`); the
   session stays after the run, so `vm-final.png` is what the person sees.
+  The getty drop-in (`zzzz-brighella-autologin.conf`) sorts after a live
+  ISO's own autologin. `login:env XDG_SESSION_TYPE=wayland gnome-session`
+  is GNOME's own session on the console (desktop name GNOME).
+  `login:gdm` — an installed GNOME machine booted to a console: GDM's own
+  automatic login for the user (`/etc/gdm/custom.conf`, Debian's
+  `/etc/gdm3/daemon.conf`, other keys kept), the display manager restarted;
+  GNOME starts as after a typed password, its first-login assistant marked
+  done.
 * `session = "here"` — the guest's OWN desktop (the live session of Plasma,
   GNOME…): its notification service and clipboard. The files go into the
   real HOME; `[stand] env` is added to the sync and to every `run`. A
   `notification` step there looks for the notification ON THE SCREEN — the
   desktop shell's accessibility tree (`plasmashell`, `gnome-shell`…), one
   window holding every word of `contains` — and presses the button `name`
-  (its label, any of) by its own action, as a person does.
+  (its label, any of) by its action named click, press or activate (else the
+  first). Without an action the VM host clicks the button's middle; a button
+  with neither an action nor a place on the screen (GNOME Shell 49) is
+  pressed as a person does: Super+N or Super+V, then Tab, Shift+Tab or
+  arrows until the accessibility tree gives it the focus, then Enter; else
+  the host reads its words on the screen and clicks them.
 
 ## Visual comparison: `compare`
 
@@ -1325,7 +1338,8 @@ install_package = "sudo apt-get install -y {file}"
 # guest_robot = "bin/robot-old-glibc"       # a robot built for an older C library
 # debs = "debs"                             # packages delivered BEFORE setup (offline install)
 # gpu = "venus"                             # virtio-vga-gl through the host's GPU
-                                            # ("virgl": OpenGL; "venus": + Vulkan), -display egl-headless
+                                            # ("virgl" or "gl": OpenGL; "venus": + Vulkan), -display egl-headless
+# render_node = "/dev/dri/renderD129"       # with gpu: the host's GPU that draws (default: qemu's first)
 ```
 
 `debs` names a folder of the machine's folder whose `*.deb`/`*.rpm` come into
@@ -1421,7 +1435,21 @@ after the first `setup` that succeeds each is packed into
 line downloads packages once. `console = true`: the machine boots to a text
 console with a shell logged in (an install ISO such as Arch's) — the agent's
 line is typed there, no `terminal` keys, a still screen counts without a
-desktop's colours.
+desktop's colours. `console_user = "bgarch"` with it: the typed line makes
+that user (sudo without a password, lingering) and runs the agent as them
+with its `XDG_RUNTIME_DIR`, so `setup` and the robot run as a person, not
+root (uwsm refuses root). `[[stand.file]]` of a scenario with `[stand] vm`
+may take `from = "/usr/share/…"`: the package file of the guest (Hyprland's
+example config). Besides `journal-user.txt` the run brings back the user's
+whole journal of the boot, `collected/journal-uid.txt` (a session's own
+systemd manager logs there, not to `journalctl --user`).
+
+The guest's channel also takes input from the host, through QMP's USB
+tablet and keyboard: `POST /click` (`"x y"`, screen pixels), `POST /keys`
+(QMP qcodes, `"meta_l+n tab ret"`) and `POST /click-text` (a phrase: the
+host takes the screen, reads it with tesseract, eng+rus, and clicks the
+middle of the phrase on one line; the screen and its TSV stay in the run as
+`ocr-<id>.png`). The answer says what was done or why not.
 
 `--vm-console NAME --out DIR` boots a machine as for a scenario (agent,
 `cache`, `setup`) and runs the shell scripts that appear in `DIR/cmd/`

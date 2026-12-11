@@ -141,10 +141,11 @@ pub struct VmSpec {
     #[serde(default)]
     pub guest_robot: Option<String>,
     /// The guest's graphics: none (default) — `virtio-vga`, software GL in
-    /// the guest; `"virgl"` — `virtio-vga-gl` (OpenGL through the host's
-    /// GPU, a render node in the guest); `"venus"` — the same with Vulkan
-    /// too (needs a host with Vulkan and qemu with venus). Rendered off
-    /// screen on the host (`-display egl-headless`).
+    /// the guest; `"virgl"` (or `"gl"`) — `virtio-vga-gl` (OpenGL through
+    /// the host's GPU, a render node in the guest: compositors that need
+    /// EGL, niri and Hyprland, light the screen); `"venus"` — the same with
+    /// Vulkan too (needs a host with Vulkan and qemu with venus). Rendered
+    /// off screen on the host (`-display egl-headless`).
     #[serde(default)]
     pub gpu: Option<String>,
     /// A folder of the machine's folder with packages (`*.deb`, `*.rpm`)
@@ -165,6 +166,15 @@ pub struct VmSpec {
     /// terminal keys; a still screen counts without a desktop's colours.
     #[serde(default)]
     pub console: bool,
+    /// With `console`: the agent runs as this user, not root (made if
+    /// missing, sudo without a password, lingering): what refuses root —
+    /// uwsm — runs as a person's sessions do.
+    #[serde(default)]
+    pub console_user: Option<String>,
+    /// With `gpu`: the host's render node that draws the guest
+    /// (`"/dev/dri/renderD129"` — another GPU than qemu's first one).
+    #[serde(default)]
+    pub render_node: Option<String>,
 }
 
 /// A shell function `s CMD…` that runs CMD as root in a guest: as is for
@@ -319,12 +329,31 @@ pub fn parse_spec(text: &str) -> Result<VmSpec, String> {
             "{SPEC_FILE}: terminal = [\"ctrl+alt+t\"] (QEMU key names joined with +), or console = true"
         ));
     }
+    if let Some(u) = &s.console_user {
+        let ok = !u.is_empty()
+            && u.len() <= 31
+            && u.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && u.starts_with(|c: char| c.is_ascii_lowercase());
+        if !ok || !s.console {
+            return Err(format!(
+                "{SPEC_FILE}: console_user = \"name\" (lowercase letters, digits, -) with console = true"
+            ));
+        }
+    }
     if !(256..=65536).contains(&s.memory) || !(1..=64).contains(&s.cpus) {
         return Err(format!("{SPEC_FILE}: memory 256…65536 MiB, cpus 1…64"));
     }
     if let Some(g) = &s.gpu {
-        if !matches!(g.as_str(), "virgl" | "venus") {
+        if !matches!(g.as_str(), "virgl" | "gl" | "venus") {
             return Err(format!("{SPEC_FILE}: gpu = \"virgl\" or \"venus\""));
+        }
+    }
+    if let Some(n) = &s.render_node {
+        if s.gpu.is_none() || !n.starts_with("/dev/dri/") {
+            return Err(format!(
+                "{SPEC_FILE}: render_node = \"/dev/dri/renderD…\" with gpu"
+            ));
         }
     }
     if s.resolution[0] < 640 || s.resolution[1] < 480 {
@@ -422,10 +451,10 @@ pub fn qemu_args(spec: &VmSpec, dir: &Path, run: &Path, label: &str) -> Vec<Stri
         "-device".into(),
         "virtio-net-pci,netdev=n0".into(),
         "-display".into(),
-        if spec.gpu.is_some() {
-            "egl-headless".into()
-        } else {
-            "none".into()
+        match (&spec.gpu, &spec.render_node) {
+            (Some(_), Some(node)) => format!("egl-headless,rendernode={node}"),
+            (Some(_), None) => "egl-headless".into(),
+            (None, _) => "none".into(),
         },
         "-vnc".into(),
         format!("unix:{}", r("vnc.sock")),
@@ -599,6 +628,25 @@ pub fn bootstrap_line(port: u16) -> String {
     format!(
         "setsid bash -c \"$(curl -s http://10.0.2.2:{port}/a)\" >/dev/null 2>&1 < /dev/null & sleep 2; exit"
     )
+}
+
+/// What a root console runs for a machine with `console_user` (served by
+/// the channel as `/f/console-user.sh`): the user, made with sudo without a
+/// password if missing and lingering, runs the agent in a login shell;
+/// everything after — `setup`, the robot — runs as them.
+pub fn console_user_script(port: u16, user: &str) -> String {
+    format!(
+        "id {user} >/dev/null 2>&1 || useradd -m -G wheel {user}\n\
+         echo '{user} ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/zz-{user}\n\
+         loginctl enable-linger {user}\n\
+         su - {user} -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u); setsid bash -c \"$(curl -s http://10.0.2.2:{port}/a)\" >/dev/null 2>&1 < /dev/null &'\n"
+    )
+}
+
+/// The short line typed on that console (long lines typed on a console
+/// lose keys to auto-repeat): the script above, fetched and run.
+pub fn console_user_line(port: u16) -> String {
+    format!("curl -s http://10.0.2.2:{port}/f/console-user.sh | sh; clear")
 }
 
 /// The guest agent: asks the channel for the next command, runs it, posts
@@ -894,6 +942,8 @@ impl Qmp {
         }
     }
 
+    /// The screen into a PNG. A 3D GPU drawn through egl-headless leaves
+    /// QMP with "no surface" while VNC still gets the frames: then VNC.
     fn screendump(&mut self, file: &Path) -> Result<(), String> {
         let r = self
             .cmd(
@@ -910,6 +960,62 @@ impl Qmp {
                 vnc_grab(&self.vnc, file).map_err(|v| format!("{e}; vnc: {v}"))
             }
             r => r,
+        }
+    }
+
+    /// A left click at screen pixel (x, y): the USB tablet's absolute axes
+    /// (0…32767 over the screen).
+    fn click(&mut self, x: u32, y: u32) -> Result<(), String> {
+        let (ax, ay) = tablet_axes(x, y, self.size);
+        self.cmd(
+            "input-send-event",
+            &format!(
+                "{{\"events\":[{{\"type\":\"abs\",\"data\":{{\"axis\":\"x\",\"value\":{ax}}}}},{{\"type\":\"abs\",\"data\":{{\"axis\":\"y\",\"value\":{ay}}}}}]}}"
+            ),
+        )?;
+        std::thread::sleep(Duration::from_millis(150));
+        for down in [true, false] {
+            self.cmd(
+                "input-send-event",
+                &format!(
+                    "{{\"events\":[{{\"type\":\"btn\",\"data\":{{\"down\":{down},\"button\":\"left\"}}}}]}}"
+                ),
+            )?;
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        Ok(())
+    }
+
+    /// A guest's input request: what was done ("clicked x y"), or why not.
+    /// OCR screens are kept in `dir` as `ocr-<id>.png`.
+    fn give(&mut self, input: &HostInput, dir: &Path, id: u64) -> Result<String, String> {
+        match input {
+            HostInput::Click(x, y) => self.click(*x, *y).map(|_| format!("clicked {x} {y}")),
+            HostInput::Keys(combos) => {
+                for c in combos {
+                    let k: Vec<&str> = c.iter().map(|x| x.as_str()).collect();
+                    self.keys(&k)?;
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Ok(format!(
+                    "pressed {}",
+                    combos
+                        .iter()
+                        .map(|c| c.join("+"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ))
+            }
+            HostInput::ClickText(text) => {
+                let shot = dir.join(format!("ocr-{id}.png"));
+                self.screendump(&shot)?;
+                let (x, y) = ocr_screen(&shot, text)?;
+                self.click(x, y)?;
+                Ok(format!(
+                    "clicked {x} {y} (read «{text}» on {})",
+                    shot.display()
+                ))
+            }
         }
     }
 
@@ -933,24 +1039,6 @@ impl Qmp {
         }
         Ok(())
     }
-
-    /// A left click at a point of the guest screen (the USB tablet).
-    #[allow(dead_code)]
-    fn click(&mut self, x: u32, y: u32) -> Result<(), String> {
-        let ax = x as u64 * 32767 / (self.size[0].max(2) as u64 - 1);
-        let ay = y as u64 * 32767 / (self.size[1].max(2) as u64 - 1);
-        self.cmd("input-send-event", &format!(
-            "{{\"events\":[{{\"type\":\"abs\",\"data\":{{\"axis\":\"x\",\"value\":{ax}}}}},{{\"type\":\"abs\",\"data\":{{\"axis\":\"y\",\"value\":{ay}}}}}]}}"
-        ))?;
-        std::thread::sleep(Duration::from_millis(120));
-        for down in [true, false] {
-            self.cmd("input-send-event", &format!(
-                "{{\"events\":[{{\"type\":\"btn\",\"data\":{{\"down\":{down},\"button\":\"left\"}}}}]}}"
-            ))?;
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(())
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -966,6 +1054,13 @@ struct ChanState {
     uploads: BTreeMap<String, PathBuf>,
     upload_dir: PathBuf,
     last_poll: Option<Instant>,
+    /// Input the guest asked for (`POST /click`, `/keys`, `/click-text`):
+    /// the host gives it while it waits for a command ([`Channel::exec`]).
+    clicks: Vec<(u64, HostInput)>,
+    /// What each input did, for the guest's answer.
+    said: BTreeMap<u64, String>,
+    next_click: u64,
+    clicked: BTreeMap<u64, bool>,
 }
 
 struct Channel {
@@ -981,6 +1076,144 @@ fn http_reply(s: &mut TcpStream, code: &str, body: &[u8]) {
         body.len()
     );
     let _ = s.write_all(body);
+}
+
+/// Screen pixel → the USB tablet's absolute axes (0…32767).
+pub fn tablet_axes(x: u32, y: u32, size: [u32; 2]) -> (u32, u32) {
+    let f = |v: u32, n: u32| {
+        (v.min(n.saturating_sub(1)) as u64 * 32767 / n.saturating_sub(1).max(1) as u64) as u32
+    };
+    (f(x, size[0]), f(y, size[1]))
+}
+
+/// Input a guest asks its host for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostInput {
+    /// A left click at screen pixels (x, y).
+    Click(u32, u32),
+    /// Key combinations pressed one after another (QMP qcodes).
+    Keys(Vec<Vec<String>>),
+    /// A click at the middle of words read on the screen (OCR).
+    ClickText(String),
+}
+
+/// `POST /keys` body: combinations separated by spaces ("meta_l+n tab ret").
+pub fn parse_keys(body: &str) -> Option<Vec<Vec<String>>> {
+    let combos: Vec<Vec<String>> = body.split_whitespace().map(qcodes).collect::<Option<_>>()?;
+    (!combos.is_empty() && combos.len() <= 64).then_some(combos)
+}
+
+/// The words of one phrase as OCR compares them: lower case, letters and
+/// digits only.
+fn ocr_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// A word OCR read and its box (x, y, w, h).
+type OcrWord = (String, [u32; 4]);
+
+/// Where a phrase is in tesseract's TSV (`tesseract img - tsv`): the middle
+/// of its words' box on one line, in the image's pixels divided by `scale`.
+pub fn ocr_find(tsv: &str, phrase: &str, scale: u32) -> Option<(u32, u32)> {
+    let want = ocr_words(phrase);
+    if want.is_empty() {
+        return None;
+    }
+    // (block, par, line) → words with boxes, in reading order
+    let mut lines: BTreeMap<(u32, u32, u32), Vec<OcrWord>> = BTreeMap::new();
+    for row in tsv.lines().skip(1) {
+        let f: Vec<&str> = row.split('\t').collect();
+        if f.len() < 12 || f[0] != "5" {
+            continue;
+        }
+        let n = |i: usize| f[i].trim().parse::<u32>().ok();
+        let (Some(b), Some(p), Some(l), Some(x), Some(y), Some(w), Some(h)) =
+            (n(2), n(3), n(4), n(6), n(7), n(8), n(9))
+        else {
+            continue;
+        };
+        let word = ocr_words(f[11]).concat();
+        if !word.is_empty() {
+            lines
+                .entry((b, p, l))
+                .or_default()
+                .push((word, [x, y, w, h]));
+        }
+    }
+    for words in lines.values() {
+        if words.len() < want.len() {
+            continue;
+        }
+        for i in 0..=words.len() - want.len() {
+            if words[i..i + want.len()]
+                .iter()
+                .zip(&want)
+                .all(|((w, _), x)| w == x)
+            {
+                let bx = words[i..i + want.len()].iter().map(|(_, b)| b);
+                let x0 = bx.clone().map(|b| b[0]).min()?;
+                let y0 = bx.clone().map(|b| b[1]).min()?;
+                let x1 = bx.clone().map(|b| b[0] + b[2]).max()?;
+                let y1 = bx.map(|b| b[1] + b[3]).max()?;
+                let s = scale.max(1);
+                return Some(((x0 + x1) / 2 / s, (y0 + y1) / 2 / s));
+            }
+        }
+    }
+    None
+}
+
+/// Reads a screen with tesseract (English and Russian), the picture scaled
+/// twice for the small type of a desktop: where `text` is.
+fn ocr_screen(shot: &Path, text: &str) -> Result<(u32, u32), String> {
+    let big = shot.with_extension("x2.png");
+    let scaled = Command::new("magick")
+        .arg(shot)
+        .args(["-resize", "200%"])
+        .arg(&big)
+        .status()
+        .is_ok_and(|s| s.success());
+    let (img, scale) = if scaled {
+        (&big, 2)
+    } else {
+        (&shot.to_path_buf(), 1)
+    };
+    let out = Command::new("tesseract")
+        .arg(img)
+        .args(["-", "-l", "eng+rus", "--psm", "11", "tsv"])
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("tesseract: {e}"))?;
+    let tsv = String::from_utf8_lossy(&out.stdout);
+    let _ = std::fs::write(shot.with_extension("tsv"), tsv.as_bytes());
+    ocr_find(&tsv, text, scale)
+        .or_else(|| {
+            // psm 11 cuts lines into single words: try the page layout too
+            let o = Command::new("tesseract")
+                .arg(img)
+                .args(["-", "-l", "eng+rus", "tsv"])
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            ocr_find(&String::from_utf8_lossy(&o.stdout), text, scale)
+        })
+        .ok_or_else(|| format!("«{text}» is not read on the screen ({})", shot.display()))
+}
+
+/// "x y" of a click: screen pixels.
+pub fn parse_click(body: &str) -> Option<(u32, u32)> {
+    let mut it = body.split_whitespace();
+    let x = it.next()?.parse().ok()?;
+    let y = it.next()?.parse().ok()?;
+    it.next().is_none().then_some((x, y))
 }
 
 fn serve_one(mut s: TcpStream, st: &Arc<(Mutex<ChanState>, Condvar)>) {
@@ -1048,6 +1281,41 @@ fn serve_one(mut s: TcpStream, st: &Arc<(Mutex<ChanState>, Condvar)>) {
             cv.notify_all();
             http_reply(&mut s, "200 OK", b"");
         }
+        ("POST", "/click") | ("POST", "/keys") | ("POST", "/click-text") => {
+            let mut body = Vec::new();
+            let _ = (&mut r).take(len.min(4096)).read_to_end(&mut body);
+            let body = String::from_utf8_lossy(&body).into_owned();
+            let input = match path {
+                "/click" => parse_click(&body).map(|(x, y)| HostInput::Click(x, y)),
+                "/keys" => parse_keys(&body).map(HostInput::Keys),
+                _ => (!ocr_words(&body).is_empty())
+                    .then(|| HostInput::ClickText(body.trim().to_string())),
+            };
+            let Some(input) = input else {
+                http_reply(&mut s, "400 Bad Request", b"x y | keys | text");
+                return;
+            };
+            let Ok(mut g) = lock.lock() else { return };
+            g.next_click += 1;
+            let id = g.next_click;
+            g.clicks.push((id, input));
+            cv.notify_all();
+            let end = Instant::now() + Duration::from_secs(60);
+            while !g.clicked.contains_key(&id) && Instant::now() < end {
+                g = match cv.wait_timeout(g, Duration::from_millis(500)) {
+                    Ok(v) => v.0,
+                    Err(_) => return,
+                };
+            }
+            let done = g.clicked.remove(&id);
+            let said = g.said.remove(&id).unwrap_or_default();
+            drop(g);
+            match done {
+                Some(true) => http_reply(&mut s, "200 OK", said.as_bytes()),
+                Some(false) => http_reply(&mut s, "500 Error", said.as_bytes()),
+                None => http_reply(&mut s, "504 Timeout", b"nobody answered"),
+            }
+        }
         ("POST", p) if p.starts_with("/up/") && plain_file_name(&p[4..]) => {
             let dir = lock
                 .lock()
@@ -1103,6 +1371,17 @@ impl Channel {
 
     /// Runs a shell script in the guest: its output and exit code.
     fn exec(&mut self, script: &str, timeout: Duration) -> Result<(String, i32), String> {
+        self.exec_clicking(script, timeout, None)
+    }
+
+    /// [`Channel::exec`] that presses the guest's clicks (`POST /click`) on
+    /// its screen through QMP while it waits.
+    fn exec_clicking(
+        &mut self,
+        script: &str,
+        timeout: Duration,
+        mut q: Option<&mut Qmp>,
+    ) -> Result<(String, i32), String> {
         self.next += 1;
         let id = format!("c{}", self.next);
         let (lock, cv) = &*self.st;
@@ -1113,6 +1392,26 @@ impl Channel {
         let end = Instant::now() + timeout;
         let mut g = lock.lock().map_err(|_| "channel lock")?;
         loop {
+            if !g.clicks.is_empty() {
+                let todo: Vec<(u64, HostInput)> = std::mem::take(&mut g.clicks);
+                let dir = g.upload_dir.clone();
+                drop(g);
+                let mut done = Vec::new();
+                for (cid, input) in todo {
+                    let r = match q.as_deref_mut() {
+                        Some(q) => q.give(&input, &dir, cid),
+                        None => Err("no screen to give input to".into()),
+                    };
+                    done.push((cid, r));
+                }
+                g = lock.lock().map_err(|_| "channel lock")?;
+                for (cid, r) in done {
+                    g.clicked.insert(cid, r.is_ok());
+                    g.said.insert(cid, r.unwrap_or_else(|e| e));
+                }
+                cv.notify_all();
+                continue;
+            }
             if let Some(o) = g.outputs.get(&id) {
                 let text = String::from_utf8_lossy(o).into_owned();
                 if let Some(i) = text.rfind("__EXIT=") {
@@ -1129,7 +1428,7 @@ impl Channel {
                 ));
             }
             g = cv
-                .wait_timeout(g, (end - now).min(Duration::from_secs(5)))
+                .wait_timeout(g, (end - now).min(Duration::from_millis(500)))
                 .map_err(|_| "channel lock")?
                 .0;
         }
@@ -1417,6 +1716,7 @@ pub fn run(r: &VmRun) -> Result<(String, i32), String> {
             &spec,
             &m.run_dir,
             &mut m.chan,
+            m.vm.qmp.as_mut(),
             &mut log,
             &robot,
             &app_file,
@@ -1867,7 +2167,16 @@ fn bring_up(
             std::thread::sleep(Duration::from_millis(300));
         }
         std::thread::sleep(Duration::from_secs(4 + 2 * tries));
-        q.type_text(&bootstrap_line(chan.port))?;
+        let line = match &spec.console_user {
+            Some(u) => {
+                let f = run_dir.join("console-user.sh");
+                std::fs::write(&f, console_user_script(chan.port, u)).map_err(|e| e.to_string())?;
+                chan.offer("console-user.sh", &f);
+                console_user_line(chan.port)
+            }
+            None => bootstrap_line(chan.port),
+        };
+        q.type_text(&line)?;
         q.keys(&["ret"])?;
         log.line(&format!(
             "terminal opened and the agent line typed (try {tries})"
@@ -1958,7 +2267,7 @@ fn bring_up(
         let sum = sha256_of(&f)?;
         let (o, code) = chan.exec(
             &format!(
-                "set -e; {AS_ROOT} curl -sf -o /tmp/{name} http://10.0.2.2:{}/f/{name}; echo '{sum}  /tmp/{name}' | sha256sum -c --quiet; s tar -xzf /tmp/{name} -C /; rm -f /tmp/{name}",
+                "set -e; {AS_ROOT} curl -sf -o /tmp/{name} http://10.0.2.2:{}/f/{name}; echo '{sum}  /tmp/{name}' | sha256sum -c --quiet; s tar -xzf /tmp/{name} -C /; s rm -f /tmp/{name}",
                 chan.port
             ),
             Duration::from_secs(900),
@@ -1992,7 +2301,7 @@ fn bring_up(
         let name = rel.trim_start_matches("cache/").to_string();
         let (o, code) = chan.exec(
             &format!(
-                "set -e; {AS_ROOT} s tar -czf /tmp/{name} -C / {}; curl -sf --data-binary @/tmp/{name} http://10.0.2.2:{}/up/{name}; rm -f /tmp/{name}",
+                "set -e; {AS_ROOT} s tar -czf /tmp/{name} -C / {}; curl -sf --data-binary @/tmp/{name} http://10.0.2.2:{}/up/{name}; s rm -f /tmp/{name}",
                 shell_quote(c.trim_start_matches('/')),
                 chan.port
             ),
@@ -2017,6 +2326,7 @@ fn drive(
     spec: &VmSpec,
     run_dir: &Path,
     chan: &mut Channel,
+    qmp: Option<&mut Qmp>,
     log: &mut Log,
     robot: &Path,
     app_file: &Path,
@@ -2108,8 +2418,9 @@ fn drive(
     // the guest robot runs as root (the live user's sudo needs no password).
     let sudo = if r.as_root { "$S " } else { "" };
     let mut robot_cmd = format!(
-        "S=; [ \"$(id -u)\" = 0 ] || S='sudo -n'; cd \"$HOME/{GUEST_DIR}\" && {sudo}rm -rf out && {sudo}env QT_FORCE_STDERR_LOGGING=1 ./{robot_name} --vm-guest {} --scenario {scen_name} --window \"{window}\" --out \"$HOME/{GUEST_DIR}/out\"",
-        crate::scenario::LIVE_CONFIRM_FLAG
+        "S=; [ \"$(id -u)\" = 0 ] || S='sudo -n'; cd \"$HOME/{GUEST_DIR}\" && {sudo}rm -rf out && {sudo}env QT_FORCE_STDERR_LOGGING=1 BRIGHELLA_CHANNEL=http://10.0.2.2:{port} ./{robot_name} --vm-guest {} --scenario {scen_name} --window \"{window}\" --out \"$HOME/{GUEST_DIR}/out\"",
+        crate::scenario::LIVE_CONFIRM_FLAG,
+        port = chan.port
     );
     if let Some(l) = r.language {
         let _ = write!(robot_cmd, " --language {}", shell_quote(l));
@@ -2123,7 +2434,7 @@ fn drive(
             "{robot_cmd}; c=$?; $S chown -R \"$(id -u):$(id -g)\" \"$HOME/{GUEST_DIR}/out\"; exit $c"
         );
     }
-    let (robot_out, code) = chan.exec(&robot_cmd, Duration::from_secs(3600))?;
+    let (robot_out, code) = chan.exec_clicking(&robot_cmd, Duration::from_secs(3600), qmp)?;
     let _ = std::fs::write(r.out.join("guest-robot.txt"), &robot_out);
     log.line(&format!("the guest robot ended: exit {code}"));
     // Bring everything back before the live session is gone.
@@ -2131,6 +2442,7 @@ fn drive(
         "cd \"$HOME/{GUEST_DIR}\"; mkdir -p out/collected; \
          journalctl --user -b --no-pager > out/collected/journal-user.txt 2>&1; \
          sudo -n journalctl -b -p warning --no-pager > out/collected/journal-warnings.txt 2>&1; \
+         sudo -n journalctl -b _UID=$(id -u) --no-pager | tail -3000 > out/collected/journal-uid.txt 2>&1; \
          cp /tmp/brighella-cmd.sh out/collected/ 2>/dev/null; \n"
     );
     for c in r.deliver.map(|d| d.collect.as_slice()).unwrap_or(&[]) {
@@ -2236,6 +2548,19 @@ install_package = "sudo apt-get install -y {file}"
         assert!(line.contains("unix:/v/lmde/brighella/qmp.sock,server=on,wait=off"));
         assert!(line.contains("virtio-vga,xres=1280,yres=800"));
         assert!(line.contains("-display none"));
+        let gl = qemu_args(
+            &parse_spec(&format!(
+                "{LMDE}gpu = \"gl\"\nrender_node = \"/dev/dri/renderD129\"\n"
+            ))
+            .unwrap(),
+            Path::new("/v/lmde"),
+            Path::new("/v/lmde/brighella"),
+            "lmde",
+        )
+        .join(" ");
+        assert!(gl.contains("virtio-vga-gl,xres=1280,yres=800"), "{gl}");
+        assert!(gl.contains("-display egl-headless,rendernode=/dev/dri/renderD129"));
+        assert!(parse_spec(&format!("{LMDE}render_node = \"/dev/dri/renderD129\"\n")).is_err());
         assert!(line.contains("ide-cd,drive=cd0,bootindex=0"));
         // Direct boot: the kernel takes the first boot place.
         let direct = format!("{LMDE}kernel = \"boot/vmlinuz\"\ninitrd = \"boot/initrd.img\"\n");
@@ -2309,6 +2634,15 @@ install_package = "sudo apt-get install -y {file}"
         assert!(l.chars().all(|c| char_keys(c).is_some()), "{l}");
         let a = agent_script(40123);
         assert!(a.contains("H=http://10.0.2.2:40123") && a.contains("__EXIT="));
+        let u = console_user_script(40123, "bgarch");
+        assert!(u.contains("useradd -m -G wheel bgarch") && u.contains("su - bgarch -c"));
+        assert!(u.contains("10.0.2.2:40123/a"));
+        // Lingering gives the user a manager and a runtime folder; su does not
+        // say where it is.
+        assert!(u.contains("XDG_RUNTIME_DIR=/run/user/$(id -u)"));
+        let l = console_user_line(40123);
+        assert!(l.len() < 80 && l.contains("10.0.2.2:40123/f/console-user.sh"));
+        assert!(l.chars().all(|c| char_keys(c).is_some()), "{l}");
     }
 
     #[test]
@@ -2405,6 +2739,122 @@ install_package = "sudo apt-get install -y {file}"
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "defined");
         // sudo -n first, then the live user's empty password.
         assert!(AS_ROOT.contains("sudo -n true") && AS_ROOT.contains("echo | sudo -S"));
+    }
+
+    #[test]
+    fn a_vnc_frame_becomes_a_png() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("bg-vnc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("vnc.sock");
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut b = [0u8; 64];
+            c.write_all(b"RFB 003.008\n").unwrap();
+            c.read_exact(&mut b[..12]).unwrap();
+            c.write_all(&[1, 1]).unwrap(); // one type: none
+            c.read_exact(&mut b[..1]).unwrap();
+            c.write_all(&[0, 0, 0, 0]).unwrap();
+            c.read_exact(&mut b[..1]).unwrap(); // shared
+            let mut init = vec![0, 2, 0, 1];
+            init.extend([0u8; 16]);
+            init.extend([0, 0, 0, 1, b'q']);
+            c.write_all(&init).unwrap();
+            c.read_exact(&mut b[..20]).unwrap(); // pixel format
+            c.read_exact(&mut b[..8]).unwrap(); // encodings: raw
+            c.read_exact(&mut b[..10]).unwrap(); // update request
+            let mut upd = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0];
+            upd.extend([0x30, 0x20, 0x10, 0, 0xff, 0xff, 0xff, 0]); // BGRX ×2
+            c.write_all(&upd).unwrap();
+        });
+        let png = dir.join("s.png");
+        vnc_grab(&sock, &png).unwrap();
+        server.join().unwrap();
+        let img = image::open(&png).unwrap().to_rgb8();
+        assert_eq!((img.width(), img.height()), (2, 1));
+        assert_eq!(img.get_pixel(0, 0).0, [0x10, 0x20, 0x30]);
+        assert_eq!(img.get_pixel(1, 0).0, [0xff, 0xff, 0xff]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_guest_click_is_read_and_scaled() {
+        assert_eq!(parse_click("640 400"), Some((640, 400)));
+        assert_eq!(parse_click("640"), None);
+        assert_eq!(parse_click("1 2 3"), None);
+        assert_eq!(tablet_axes(0, 0, [1280, 800]), (0, 0));
+        assert_eq!(tablet_axes(1279, 799, [1280, 800]), (32767, 32767));
+        assert_eq!(tablet_axes(5000, 5000, [1280, 800]), (32767, 32767));
+    }
+
+    #[test]
+    fn guest_keys_are_combinations_of_known_keys() {
+        assert_eq!(
+            parse_keys("meta_l+n tab ret"),
+            Some(vec![
+                vec!["meta_l".to_string(), "n".to_string()],
+                vec!["tab".into()],
+                vec!["ret".into()]
+            ])
+        );
+        assert_eq!(parse_keys("tab rm -rf"), None);
+        assert_eq!(parse_keys("  "), None);
+    }
+
+    #[test]
+    fn a_phrase_is_found_on_one_line_of_ocr() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t100\t50\t60\t20\t90\tCopy\n\
+                   5\t1\t2\t1\t1\t1\t400\t50\t60\t20\t90\tDismiss\n\
+                   5\t1\t3\t1\t1\t1\t100\t200\t60\t20\t90\tCopy\n\
+                   5\t1\t3\t1\t1\t2\t170\t200\t80\t20\t90\treport.\n";
+        // the lone "Copy" of block 1 is not the phrase; block 3's line is
+        assert_eq!(ocr_find(tsv, "Copy report", 1), Some((175, 210)));
+        assert_eq!(ocr_find(tsv, "copy REPORT", 2), Some((87, 105)));
+        assert_eq!(ocr_find(tsv, "Скопировать отчёт", 1), None);
+        assert_eq!(ocr_find(tsv, "", 1), None);
+    }
+
+    #[test]
+    fn ocr_reads_a_button_on_a_picture() {
+        // the host's own tools; a machine without them skips
+        if Command::new("tesseract").arg("--version").output().is_err()
+            || Command::new("magick").arg("-version").output().is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("brighella-ocr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        let ok = Command::new("magick")
+            .args([
+                "-size",
+                "640x120",
+                "xc:white",
+                "-fill",
+                "black",
+                "-pointsize",
+                "16",
+            ])
+            .args([
+                "-annotate",
+                "+40+70",
+                "Dismiss",
+                "-annotate",
+                "+400+70",
+                "Copy report",
+            ])
+            .arg(&png)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let (x, y) = ocr_screen(&png, "Copy report").unwrap();
+        assert!((400..520).contains(&x) && (50..80).contains(&y), "{x} {y}");
+        assert!(ocr_screen(&png, "Скопировать отчёт").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -79,6 +79,48 @@ pub fn login_command_ok(cmd: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || " -_.:/=".contains(c))
 }
 
+/// `login:gdm`: the user is logged in by the display manager GDM's own
+/// autologin (an installed GNOME machine booted to a console): GDM starts
+/// GNOME as it does after a person types the password.
+pub const LOGIN_GDM: &str = "gdm";
+
+/// GDM's configuration with the automatic login of `user` (the keys of the
+/// `[daemon]` section replaced, the rest kept).
+pub fn gdm_autologin(conf: &str, user: &str) -> String {
+    let ours = format!("AutomaticLoginEnable=True\nAutomaticLogin={user}\n");
+    let mut out = String::new();
+    let mut section = String::new();
+    let mut put = false;
+    for line in conf.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            if section == "[daemon]" && !put {
+                out.push_str(&ours);
+                put = true;
+            }
+            section = t.to_string();
+            out.push_str(line);
+            out.push('\n');
+            if section == "[daemon]" {
+                out.push_str(&ours);
+                put = true;
+            }
+            continue;
+        }
+        let key = t.split('=').next().unwrap_or("").trim();
+        if section == "[daemon]" && (key == "AutomaticLoginEnable" || key == "AutomaticLogin") {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !put {
+        out.push_str("[daemon]\n");
+        out.push_str(&ours);
+    }
+    out
+}
+
 /// The guest's OWN desktop session (`session = "here"`, a VM stand's guest
 /// only): the session the live user is logged into (Plasma, GNOME…) with
 /// its real notification service and clipboard; the scenario's files go
@@ -106,7 +148,9 @@ pub const NOTIFICATION_HOSTS: &[&str] = &[
 /// `XDG_CURRENT_DESKTOP` a real login's command gives its session.
 pub fn login_desktop(cmd: &str) -> &'static str {
     let c = cmd.to_ascii_lowercase();
-    if c.contains("hyprland") {
+    if c == LOGIN_GDM {
+        "GNOME"
+    } else if c.contains("hyprland") {
         "Hyprland"
     } else if c.contains("niri") {
         "niri"
@@ -116,10 +160,18 @@ pub fn login_desktop(cmd: &str) -> &'static str {
         "Wayfire:wlroots"
     } else if c.contains("river") {
         "river"
+    } else if c.contains("gnome") {
+        "GNOME"
     } else {
         "sway"
     }
 }
+
+/// The getty drop-in's name: drop-ins apply in name order and the last
+/// ExecStart wins, and a live ISO autologins its own user on every console
+/// (LMDE: `getty@.service.d/zz-live-config_autologin.conf`), so it sorts
+/// after any of theirs.
+pub const AUTOLOGIN_DROPIN: &str = "zzzz-brighella-autologin.conf";
 
 /// The getty drop-in that logs [`LOGIN_USER`] in on the console.
 pub fn autologin_dropin(user: &str) -> String {
@@ -1666,12 +1718,20 @@ impl SessionStand {
                 mode: if f.exec { 0o755 } else { 0o644 },
             })?;
         }
-        let profile = home.join(".bash_profile");
-        let mut prof = std::fs::read_to_string(&profile).unwrap_or_default();
-        if !prof.contains("# brighella: a real login") {
-            prof.push_str(&login_profile(cmd, LOGIN_TTY));
+        let gdm = cmd == LOGIN_GDM;
+        if gdm {
+            // GNOME's first-login assistant would stand before the desktop
+            let done = home.join(".config/gnome-initial-setup-done");
+            let _ = std::fs::create_dir_all(home.join(".config"));
+            std::fs::write(&done, "yes").map_err(|e| format!("{}: {e}", done.display()))?;
+        } else {
+            let profile = home.join(".bash_profile");
+            let mut prof = std::fs::read_to_string(&profile).unwrap_or_default();
+            if !prof.contains("# brighella: a real login") {
+                prof.push_str(&login_profile(cmd, LOGIN_TTY));
+            }
+            std::fs::write(&profile, prof).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&profile, prof).map_err(|e| e.to_string())?;
         let _ = std::fs::remove_file(home.join(".brighella-login-done"));
         let chown = format!("{uid}:{gid}");
         root_run(&["chown", "-R", &chown, &home.display().to_string()])?;
@@ -1728,24 +1788,40 @@ impl SessionStand {
         for p in [root.clone(), home.clone()] {
             root_run(&["chown", "-R", &chown, &p.display().to_string()])?;
         }
-        // The console logs the user in; its profile runs the command.
-        let dropin = format!("/etc/systemd/system/getty@tty{LOGIN_TTY}.service.d");
-        std::fs::create_dir_all(&dropin).map_err(|e| format!("{dropin}: {e}"))?;
-        std::fs::write(
-            format!("{dropin}/brighella-autologin.conf"),
-            autologin_dropin(user),
-        )
-        .map_err(|e| e.to_string())?;
-        root_run(&["systemctl", "daemon-reload"])?;
-        root_run(&[
-            "systemctl",
-            "restart",
-            &format!("getty@tty{LOGIN_TTY}.service"),
-        ])?;
-        let _ = root_run(&["chvt", &LOGIN_TTY.to_string()]);
-        st.notes.push(format!(
-            "a real login: {user} (uid {uid}) on tty{LOGIN_TTY} by autologin, the login shell runs `{cmd}`"
-        ));
+        if gdm {
+            // GDM's own automatic login (Debian's gdm3 keeps it elsewhere)
+            let conf = if Path::new("/etc/gdm3").is_dir() {
+                "/etc/gdm3/daemon.conf"
+            } else {
+                "/etc/gdm/custom.conf"
+            };
+            let old = std::fs::read_to_string(conf).unwrap_or_default();
+            std::fs::write(conf, gdm_autologin(&old, user)).map_err(|e| format!("{conf}: {e}"))?;
+            root_run(&["systemctl", "restart", "display-manager.service"])
+                .or_else(|_| root_run(&["systemctl", "restart", "gdm.service"]))?;
+            st.notes.push(format!(
+                "a real login: {user} (uid {uid}) by GDM's automatic login ({conf}), GDM starts GNOME"
+            ));
+        } else {
+            // The console logs the user in; its profile runs the command.
+            let dropin = format!("/etc/systemd/system/getty@tty{LOGIN_TTY}.service.d");
+            std::fs::create_dir_all(&dropin).map_err(|e| format!("{dropin}: {e}"))?;
+            std::fs::write(
+                format!("{dropin}/{AUTOLOGIN_DROPIN}"),
+                autologin_dropin(user),
+            )
+            .map_err(|e| e.to_string())?;
+            root_run(&["systemctl", "daemon-reload"])?;
+            root_run(&[
+                "systemctl",
+                "restart",
+                &format!("getty@tty{LOGIN_TTY}.service"),
+            ])?;
+            let _ = root_run(&["chvt", &LOGIN_TTY.to_string()]);
+            st.notes.push(format!(
+                "a real login: {user} (uid {uid}) on tty{LOGIN_TTY} by autologin, the login shell runs `{cmd}`"
+            ));
+        }
         let prefer = [
             "Hyprland",
             "niri",
@@ -1754,6 +1830,7 @@ impl SessionStand {
             "wayfire",
             "river",
             ".Hyprland-wrapped",
+            "gnome-shell",
         ];
         // The compositor's socket first; a process of the session with its
         // environment then (a compositor sets WAYLAND_DISPLAY for what it
@@ -2055,6 +2132,199 @@ pub fn window_with_words(names: &[(usize, String)], words: &[String]) -> Option<
 
 /// `notification` on the guest's own desktop: the notification on the
 /// screen (the desktop shell's accessibility tree), its button pressed.
+/// Presses an element by its own action: the one named `click` (GNOME
+/// Shell's buttons have press, release, click), `press` or `activate`,
+/// else the first. The name of the action taken, or every error seen.
+fn a11y_press(bus: &zbus::blocking::Connection, o: &A11yObj) -> Result<String, String> {
+    let n: i32 = a11y_call(bus, o, "org.a11y.atspi.Action", "GetNActions", &()).unwrap_or(0);
+    let names: Vec<String> = (0..n.max(1))
+        .map(|i| a11y_call(bus, o, "org.a11y.atspi.Action", "GetName", &(i,)).unwrap_or_default())
+        .collect();
+    let mut errors = Vec::new();
+    for i in action_order(&names) {
+        let r = bus.call_method(
+            Some(o.0.as_str()),
+            o.1.as_str(),
+            Some("org.a11y.atspi.Action"),
+            "DoAction",
+            &(i as i32,),
+        );
+        match r {
+            Ok(_) => return Ok(names.get(i).cloned().unwrap_or_default()),
+            Err(e) => errors.push(format!("{}: {e}", names.get(i).map_or("?", |x| x.as_str()))),
+        }
+    }
+    Err(format!("{} action(s) {names:?}: {}", n, errors.join("; ")))
+}
+
+/// A left click at the middle of an element by the host (a VM guest's
+/// channel, `BRIGHELLA_CHANNEL`, `POST /click`): the point clicked.
+fn host_click(bus: &zbus::blocking::Connection, o: &A11yObj) -> Result<(u32, u32), String> {
+    let chan =
+        std::env::var("BRIGHELLA_CHANNEL").map_err(|_| "no host to click (not a VM guest)")?;
+    // Screen coordinates (ATSPI_COORD_TYPE_SCREEN = 0); on Wayland they are
+    // unknown (i32::MIN), and the desktop shell's one window — GNOME's "Main
+    // stage" — covers the screen: its window coordinates (1) are the same.
+    let mut seen = Vec::new();
+    let mut point = None;
+    for kind in [0u32, 1] {
+        let e: Option<(i32, i32, i32, i32)> =
+            a11y_call(bus, o, "org.a11y.atspi.Component", "GetExtents", &(kind,));
+        seen.push(format!("{e:?}"));
+        if let Some(p) = e.and_then(middle) {
+            point = Some(p);
+            break;
+        }
+    }
+    let (x, y) = point.ok_or_else(|| {
+        format!(
+            "the element has no place on the screen: {}",
+            seen.join(", ")
+        )
+    })?;
+    let out = Command::new("curl")
+        .args(["-sf", "--max-time", "20", "--data-binary"])
+        .arg(format!("{x} {y}"))
+        .arg(format!("{chan}/click"))
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if out.status.success() {
+        Ok((x, y))
+    } else {
+        Err(format!("the host did not click ({})", out.status))
+    }
+}
+
+/// Asks the VM host for input (`POST /keys`, `/click-text`): its answer.
+fn host_post(path: &str, body: &str) -> Result<String, String> {
+    let chan = std::env::var("BRIGHELLA_CHANNEL").map_err(|_| "no host (not a VM guest)")?;
+    let out = Command::new("curl")
+        .args([
+            "-s",
+            "--max-time",
+            "70",
+            "-w",
+            "\n%{http_code}",
+            "--data-binary",
+        ])
+        .arg(body)
+        .arg(format!("{chan}{path}"))
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (said, code) = text.rsplit_once('\n').unwrap_or((&text, ""));
+    if code.trim() == "200" {
+        Ok(said.to_string())
+    } else {
+        Err(format!("the host answered {}: {said}", code.trim()))
+    }
+}
+
+/// AT-SPI's state "focused" (ATSPI_STATE_FOCUSED).
+pub const STATE_FOCUSED: u32 = 12;
+
+/// Whether a state set (`GetState`: bits in 32-bit words) has a state.
+pub fn has_state(words: &[u32], state: u32) -> bool {
+    words
+        .get((state / 32) as usize)
+        .is_some_and(|w| w & (1 << (state % 32)) != 0)
+}
+
+/// The name of the hosts' button with one of these names that has the
+/// keyboard focus.
+fn focused_button(bus: &zbus::blocking::Connection, names: &[String]) -> Option<String> {
+    host_nodes(bus).into_iter().find_map(|x| {
+        if !x.role.contains("button") || !names.iter().any(|l| x.name.trim() == l.trim()) {
+            return None;
+        }
+        let st: Vec<u32> = a11y_call(bus, &x.obj, "org.a11y.atspi.Accessible", "GetState", &())?;
+        has_state(&st, STATE_FOCUSED).then_some(x.name)
+    })
+}
+
+/// Every element of the hosts with the keyboard focus: "[role] name".
+fn focused_nodes(bus: &zbus::blocking::Connection) -> Vec<String> {
+    host_nodes(bus)
+        .into_iter()
+        .filter(|x| {
+            a11y_call::<_, Vec<u32>>(bus, &x.obj, "org.a11y.atspi.Accessible", "GetState", &())
+                .is_some_and(|st| has_state(&st, STATE_FOCUSED))
+        })
+        .map(|x| format!("[{}] {}", x.role, x.name))
+        .collect()
+}
+
+/// The ways a person reaches a notification's button with the keyboard:
+/// the key that brings the notification under the keyboard, the key that
+/// moves the focus and how many times. GNOME: Super+N focuses the banner on
+/// the screen, Super+V opens the list (the calendar comes first in Tab
+/// order, the notifications before it in Shift+Tab's).
+pub const KEYBOARD_ROUTES: &[(&str, &str, usize)] = &[
+    ("meta_l+n", "tab", 6),
+    ("meta_l+n", "down", 4),
+    ("meta_l+n", "right", 4),
+    ("meta_l+v", "shift+tab", 12),
+    ("meta_l+v", "tab", 24),
+];
+
+/// Presses a notification button as a person with the keyboard does: a
+/// route of [`KEYBOARD_ROUTES`], Tab until the accessibility tree says the
+/// button has the focus, then Enter. Without the focus seen nothing is
+/// pressed (a blind Enter could press another button).
+fn keyboard_press(bus: &zbus::blocking::Connection, names: &[String]) -> Result<String, String> {
+    let mut tried = Vec::new();
+    for (open, step, tabs) in KEYBOARD_ROUTES {
+        host_post("/keys", open)?;
+        std::thread::sleep(Duration::from_millis(800));
+        for k in 0..=*tabs {
+            if k > 0 {
+                host_post("/keys", step)?;
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            if let Some(name) = focused_button(bus, names) {
+                host_post("/keys", "ret")?;
+                return Ok(format!(
+                    "{open} and {step}×{k}: the focus on «{name}» (accessibility), then Enter"
+                ));
+            }
+        }
+        let f = focused_nodes(bus);
+        tried.push(format!(
+            "{open} and {step}×{tabs}, the focus then: {}",
+            if f.is_empty() {
+                "nowhere in the shell".to_string()
+            } else {
+                f.join(", ")
+            }
+        ));
+        let _ = host_post("/keys", "esc");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!(
+        "the keyboard did not bring the focus to the button ({})",
+        tried.join("; ")
+    ))
+}
+
+/// The middle of an element's extents (x, y, width, height).
+pub fn middle(e: (i32, i32, i32, i32)) -> Option<(u32, u32)> {
+    let (x, y, w, h) = e;
+    (w > 0 && h > 0 && x >= 0 && y >= 0).then(|| ((x + w / 2) as u32, (y + h / 2) as u32))
+}
+
+/// The order actions are tried in: click, press, activate, then the rest.
+pub fn action_order(names: &[String]) -> Vec<usize> {
+    let rank = |x: &str| match x.to_ascii_lowercase().as_str() {
+        "click" => 0,
+        "press" => 1,
+        "activate" => 2,
+        _ => 3,
+    };
+    let mut idx: Vec<usize> = (0..names.len().max(1)).collect();
+    idx.sort_by_key(|&i| names.get(i).map_or(3, |x| rank(x)));
+    idx
+}
+
 fn here_notification(
     contains: &[String],
     button: &[String],
@@ -2098,16 +2368,46 @@ fn here_notification(
                     seen.join(" | ")
                 ));
             };
-            let done: Option<bool> =
-                a11y_call(&bus, &b.obj, "org.a11y.atspi.Action", "DoAction", &(0i32,));
-            return if done.is_some() {
-                Outcome::Pass(format!(
-                    "on the screen: {}; pressed «{}» (its own action)",
+            return match a11y_press(&bus, &b.obj) {
+                Ok(how) => Outcome::Pass(format!(
+                    "on the screen: {}; pressed «{}» (its own action «{how}»)",
                     seen.join(" | "),
                     b.name
-                ))
-            } else {
-                Outcome::Fail(format!("pressing «{}» failed", b.name))
+                )),
+                // No action (GNOME Shell's notification buttons): a mouse
+                // click at its middle by the host of a VM guest; without a
+                // place on the screen, the keyboard as a person uses it;
+                // last, the words read on the host's screen (OCR).
+                Err(e) => {
+                    let mut why = vec![format!("no action of its own: {}", e.trim())];
+                    let how = match host_click(&bus, &b.obj) {
+                        Ok((x, y)) => Ok(format!("clicked at {x},{y}")),
+                        Err(c) => {
+                            why.push(format!("clicking: {c}"));
+                            match keyboard_press(&bus, button) {
+                                Ok(k) => Ok(format!("pressed with the keyboard: {k}")),
+                                Err(k) => {
+                                    why.push(format!("keyboard: {k}"));
+                                    host_post("/click-text", &b.name)
+                                        .map(|o| format!("clicked by the words on the screen: {o}"))
+                                }
+                            }
+                        }
+                    };
+                    match how {
+                        Ok(how) => Outcome::Pass(format!(
+                            "on the screen: {}; «{}» {how} ({})",
+                            seen.join(" | "),
+                            b.name,
+                            why.join("; ")
+                        )),
+                        Err(o) => Outcome::Fail(format!(
+                            "pressing «{}» failed: {}; OCR: {o}",
+                            b.name,
+                            why.join("; ")
+                        )),
+                    }
+                }
             };
         }
         if Instant::now() >= end {
@@ -2465,6 +2765,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gdm_logs_the_user_in_by_its_own_config() {
+        let fedora = "# GDM configuration storage\n\n[daemon]\n# Uncomment the line below to force the login screen to use Xorg\n#WaylandEnable=false\n\n[security]\n\n[xdmcp]\n";
+        let c = gdm_autologin(fedora, "bglogin");
+        assert!(c.contains("[daemon]\nAutomaticLoginEnable=True\nAutomaticLogin=bglogin\n"));
+        assert!(c.contains("#WaylandEnable=false") && c.contains("[xdmcp]"));
+        // another user's autologin is replaced, not doubled
+        let again = gdm_autologin(
+            "[daemon]\nAutomaticLogin=liveuser\nAutomaticLoginEnable=False\n",
+            "bglogin",
+        );
+        assert_eq!(
+            again,
+            "[daemon]\nAutomaticLoginEnable=True\nAutomaticLogin=bglogin\n"
+        );
+        assert_eq!(
+            gdm_autologin("", "u"),
+            "[daemon]\nAutomaticLoginEnable=True\nAutomaticLogin=u\n"
+        );
+    }
+
+    #[test]
+    fn focus_is_read_from_the_state_words() {
+        assert!(has_state(&[1 << STATE_FOCUSED, 0], STATE_FOCUSED));
+        assert!(!has_state(&[1 << 11, 0], STATE_FOCUSED));
+        assert!(has_state(&[0, 1 << 1], 33));
+        assert!(!has_state(&[], STATE_FOCUSED));
+        // every route opens with keys the host knows
+        for (open, step, _) in KEYBOARD_ROUTES {
+            assert!(crate::vm_stand::parse_keys(open).is_some(), "{open}");
+            assert!(crate::vm_stand::parse_keys(step).is_some(), "{step}");
+        }
+    }
+
+    #[test]
     fn kinds_have_a_compositor_and_a_desktop() {
         for k in SESSION_KINDS {
             assert!(!desktop_of(k).is_empty());
@@ -2634,6 +2968,50 @@ mod tests {
         );
         assert_eq!(desktop_of("login:niri-session"), "niri");
         assert_eq!(desktop_of("login:sway"), "sway");
+    }
+
+    #[test]
+    fn a_click_goes_to_the_middle() {
+        assert_eq!(middle((100, 40, 80, 20)), Some((140, 50)));
+        assert_eq!(middle((0, 0, 0, 10)), None);
+        assert_eq!(middle((-1, 0, 10, 10)), None);
+    }
+
+    #[test]
+    fn a_button_is_clicked_before_pressed() {
+        let n = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            action_order(&n(&["press", "release", "click"])),
+            vec![2, 0, 1]
+        );
+        assert_eq!(action_order(&n(&["activate"])), vec![0]);
+        assert_eq!(action_order(&[]), vec![0]);
+    }
+
+    #[test]
+    fn a_gnome_login_is_a_gnome_desktop() {
+        assert_eq!(
+            login_desktop("env XDG_SESSION_TYPE=wayland gnome-session"),
+            "GNOME"
+        );
+        assert_eq!(login_desktop("niri-session"), "niri");
+        assert_eq!(login_desktop("gdm"), "GNOME");
+        assert!(kind_ok("login:gdm"));
+        assert!(login_command_ok(
+            "env XDG_SESSION_TYPE=wayland gnome-session"
+        ));
+    }
+
+    #[test]
+    fn the_autologin_dropin_sorts_after_a_live_isos_own() {
+        let mut names = [
+            AUTOLOGIN_DROPIN,
+            "zz-live-config_autologin.conf",
+            "autologin.conf",
+            "override.conf",
+        ];
+        names.sort();
+        assert_eq!(names.last(), Some(&AUTOLOGIN_DROPIN));
     }
 
     #[test]

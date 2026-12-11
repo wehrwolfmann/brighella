@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- `console_user` for a console machine: the agent, `setup` and the robot run
+  as that user (sudo without a password, lingering), not root — uwsm refuses
+  root. A VM scenario's `[[stand.file]]` may copy a guest's file from
+  `/usr/share/` (Hyprland's example config).
+- `gpu = "gl"` is `"virgl"`; `render_node = "/dev/dri/renderD129"` picks the
+  host's GPU that draws the guest.
+- `session = "login:gdm"`: on an installed GNOME machine GDM's own automatic
+  login logs the person in; `login:env XDG_SESSION_TYPE=wayland
+  gnome-session` is a GNOME desktop, not sway. The getty autologin drop-in
+  sorts after a live ISO's own.
+- A `session = "here"` notification button without an action is pressed by
+  the keyboard, else by the VM host: the guest's channel takes `POST /click`,
+  `/keys` and `/click-text` (the host reads the screen with tesseract and
+  clicks the phrase).
+- A VM run brings back the run user's whole journal of the boot
+  (`collected/journal-uid.txt`), where a session's own systemd manager logs.
 - `full_text` scrolls a card title cut by the bottom of a small window into
   view before reading it (an item crossing the window's edge, or a scroll
   bar reaching under it, no longer counts as wholly in view).
