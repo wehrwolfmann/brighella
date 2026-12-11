@@ -98,6 +98,8 @@ offline = true                       # the window gets no network (bwrap --unsha
 expect_blocked = true                # the window will call pkexec (a stub): go on, do not stop
 window_size = [1920, 1000]           # the window size instead of the whole 1920×1200 stand screen:
                                      # maximized on 1920×1080 minus a panel and the title bar
+window_kind = "appimage"             # only for this kind of --window ("appimage" or "package");
+                                     # another kind skips the scenario
 screen = [1366, 768]                 # the stand's screen (Xvfb) instead of 1920×1200
 panel = 40                           # a panel strip at the bottom: the free area
                                      # (_NET_WORKAREA) the window sees is the screen without it

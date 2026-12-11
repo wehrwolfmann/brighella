@@ -610,6 +610,13 @@ pub struct StandConfig {
     /// title bar. Checked with `do = "fits"`.
     #[serde(default)]
     pub window_size: Option<[u32; 2]>,
+    /// The scenario is about one kind of window only ([`WindowKind`]:
+    /// `"appimage"` or `"package"`): what only an AppImage does (its first-run
+    /// wizard, add-ons it copies into the home) is not checked on a package,
+    /// and the other way round. Another kind of `--window` skips the scenario
+    /// (exit code [`SKIPPED_CODE`]).
+    #[serde(default)]
+    pub window_kind: Option<String>,
     /// `[width, height]` of the stand's screen (Xvfb) instead of
     /// [`STAND_SCREEN`]: a laptop's 1366×768, where a dialog taller than the
     /// screen hides its buttons. A window that does not fit is spread over it.
@@ -2309,6 +2316,15 @@ impl WindowKind {
         }
     }
 
+    /// The kind a scenario names (`[stand] window_kind`).
+    pub fn named(name: &str) -> Option<Self> {
+        match name.trim() {
+            "appimage" => Some(WindowKind::AppImage),
+            "package" => Some(WindowKind::Package),
+            _ => None,
+        }
+    }
+
     /// The word in the journal and in golden file names.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -2622,6 +2638,13 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         if w < 320 || h < 240 || w > sw || h > sh {
             return Err(format!(
                 "scenario: [stand] window_size = [{w}, {h}]: from 320×240 up to the stand screen {sw}×{sh}"
+            ));
+        }
+    }
+    if let Some(k) = raw.stand.window_kind.as_deref() {
+        if WindowKind::named(k).is_none() {
+            return Err(format!(
+                "scenario: [stand] window_kind = \"{k}\" (appimage or package)"
             ));
         }
     }
@@ -10683,6 +10706,15 @@ mod stand_system_tests {
 
     fn stand(body: &str) -> Result<Scenario, String> {
         parse(&format!("name = \"t\"\n[stand]\n{body}{STEP}"))
+    }
+
+    #[test]
+    fn window_kind_names_appimage_or_package() {
+        assert_eq!(WindowKind::named("appimage"), Some(WindowKind::AppImage));
+        assert_eq!(WindowKind::named("package"), Some(WindowKind::Package));
+        assert!(stand("window_kind = \"appimage\"\n").is_ok());
+        let e = stand("window_kind = \"snap\"\n").unwrap_err();
+        assert!(e.contains("window_kind"), "{e}");
     }
 
     #[test]

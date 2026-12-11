@@ -5,6 +5,8 @@
 - `full_text` scrolls a card title cut by the bottom of a small window into
   view before reading it (an item crossing the window's edge, or a scroll
   bar reaching under it, no longer counts as wholly in view).
+- `[stand] window_kind = "appimage"` (or `"package"`): a scenario for one kind
+  of `--window` only; the other kind skips it.
 - OCR reads a window in Polish or Portuguese with tesseract's `pol` or `por`
   (with `eng`), when installed.
 - Live OCR: a step with `ocr = true` and `only = "both"` (or `"live"`) runs in

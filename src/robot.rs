@@ -9843,6 +9843,31 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         return Ok((r, code));
     }
 
+    // A scenario about one kind of window (`[stand] window_kind`): another
+    // kind has nothing of it to check.
+    if let Some(want) = scen
+        .stand
+        .window_kind
+        .as_deref()
+        .and_then(sc::WindowKind::named)
+    {
+        let have = sc::WindowKind::of_window(&a.window);
+        if have != want {
+            let why = format!(
+                "SKIPPED: the scenario is for the {} window only, this one is the {}",
+                want.as_str(),
+                have.as_str()
+            );
+            journal.line(&why);
+            let r = format!(
+                "{} accessibility robot — scenario \"{}\"\nfile: {}\n\n== Summary ==\n  {why}\n",
+                app().name(),
+                scen.name,
+                path.display()
+            );
+            return Ok((r, sc::SKIPPED_CODE));
+        }
+    }
     // A scenario on this machine's live folders (`[stand] share`) cannot
     // run where they are not: skipped, as a desktop stand without its
     // programs.
