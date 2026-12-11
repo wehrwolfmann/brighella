@@ -1382,8 +1382,8 @@ struct RawStep {
     /// `log`: which log of the stand ([`STAND_LOGS`]).
     #[serde(default)]
     log: Option<String>,
-    /// `stand_process`: which process of a desktop stand
-    /// ([`STAND_PROCESSES`]).
+    /// `stand_process`: which process of the stand ([`STAND_PROCESSES`]; the
+    /// client only on a desktop stand).
     #[serde(default)]
     process: Option<String>,
     /// `stand_process`: stop it with this signal, `"TERM"` or `"KILL"`.
@@ -2039,8 +2039,10 @@ pub enum Action {
     },
     /// Stops (`stop`: `"TERM"`/`"KILL"` to that process only, not its
     /// group — the daemon's children go as they would on a person's
-    /// machine) or starts again (`stop: None`) a process of the desktop
-    /// stand, [`STAND_PROCESSES`].
+    /// machine) or starts again (`stop: None`) a process of the stand,
+    /// [`STAND_PROCESSES`]. The daemon is the desktop stand's own, or else
+    /// the one the application started (found under the robot, started again
+    /// with its command line, environment and folder).
     StandProcess {
         process: String,
         stop: Option<String>,
@@ -2276,7 +2278,7 @@ pub const STAND_LOGS: &[&str] = &[
     "daemon", "client", "host", "desktop", "wm", "window", "xvfb", "dbus",
 ];
 
-/// The processes of a desktop stand a `stand_process` step stops and starts.
+/// The processes of a stand a `stand_process` step stops and starts.
 pub const STAND_PROCESSES: &[&str] = &["daemon", "client"];
 
 /// `x_window`: the states of an X window judged by its `WM_STATE`.
@@ -3268,12 +3270,14 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 Action::Color { area, rgb, threshold, share, absent }
             }
             "stand_process" => {
-                if desktop.is_none() {
-                    return Err(format!("step {n} (stand_process): needs a desktop stand"));
-                }
                 let process = r.process.clone().ok_or_else(|| format!("step {n} (stand_process): needs process ({})", STAND_PROCESSES.join(", ")))?;
                 if !STAND_PROCESSES.contains(&process.as_str()) {
                     return Err(format!("step {n} (stand_process): process = \"{process}\" ({})", STAND_PROCESSES.join(", ")));
+                }
+                // The daemon may be the one the application started on any
+                // stand; the client is the desktop stand's.
+                if process != "daemon" && desktop.is_none() {
+                    return Err(format!("step {n} (stand_process): the {process} needs a desktop stand"));
                 }
                 if process == "client" && raw.stand.display_spawn.as_deref() != Some("stand") {
                     return Err(format!("step {n} (stand_process): the client is the stand's with [stand] display_spawn = \"stand\" only"));
@@ -11376,6 +11380,31 @@ mod stand_system_tests {
         ))
         .is_err());
     }
+    #[test]
+    fn the_applications_daemon_restarts_on_a_plain_stand() {
+        let s = parse(
+            "name = \"d\"\n[[step]]\ndo = \"stand_process\"\nprocess = \"daemon\"\nstop = \"TERM\"\n\
+             [[step]]\ndo = \"stand_process\"\nprocess = \"daemon\"\nstart = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            s.steps[0].action,
+            Action::StandProcess {
+                process: "daemon".into(),
+                stop: Some("TERM".into())
+            }
+        );
+        // The client stays the desktop stand's; nothing of it runs live.
+        assert!(parse(
+            "name = \"d\"\n[[step]]\ndo = \"stand_process\"\nprocess = \"client\"\nstart = true\n"
+        )
+        .is_err());
+        assert!(parse(
+            "name = \"d\"\n[[step]]\ndo = \"stand_process\"\nprocess = \"daemon\"\nstop = \"TERM\"\nonly = \"live\"\n"
+        )
+        .is_err());
+    }
+
     #[test]
     fn a_stand_client_outlives_its_daemon() {
         let d = "name = \"d\"\n[stand]\ndesktop = \"mate\"\nwallpaper = \"1\"\ndisplay_client = \"/c/waywallen-x11\"\ndisplay_spawn = \"stand\"\nbackground = \"#208080\"\n";

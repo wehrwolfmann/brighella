@@ -1275,6 +1275,35 @@ state = "withdrawn"                  # normal | iconic | withdrawn (by WM_STATE;
                                      # is also not viewable), polled until the timeout
 ```
 
+`process = "daemon"` works on ANY stand, not only a desktop one: where the stand
+did not start a daemon itself (a plain stand, or `window = true`), the step
+stops the wallpaper daemon the application started — the one process under
+the robot whose file (or `argv[0]`) is the application's daemon
+(`App::wallpaper_engine`: its system daemon, `waywallen`, the fallbacks), never
+one of the person's session. Its command line, environment and working folder
+are read from `/proc` first; `start = true` runs it again the same way, in the
+window's sandbox, as the stand's own (output in `daemon.log`, stopped with the
+stand) — what `systemctl --user restart` does to a person's daemon. Without
+`--ws-port` on its command line the start only checks the daemon stays up; the
+next steps wait for the application to reconnect:
+
+```toml
+[[step]]
+do = "stand_process"                 # the daemon the application started
+process = "daemon"
+stop = "TERM"
+
+[[step]]
+do = "stand_process"
+process = "daemon"
+start = true
+
+[[step]]
+do = "wait"                          # the window is alive and talks to it again
+name = "About waywallen"
+timeout = 60
+```
+
 A stopped daemon's group members still there 2 s after it exited are
 stopped and named in the step's line (the renderers it started should go
 with it by themselves). After `start = true` the daemon shows the wallpaper
