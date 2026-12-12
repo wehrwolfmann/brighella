@@ -146,6 +146,10 @@ fn visible_middle(
     (right > left && bottom > top).then(|| ((left + right) / 2, (top + bottom) / 2))
 }
 
+/// The most reads of the screen `no_overlap` with `ink` makes while the
+/// cards in view keep changing under it (previews still arriving).
+const INK_READS: u32 = 4;
+
 /// Why a `reachable` target fails: out of view, and no scroll bar of the
 /// window brings it in (`tried` — the bars moved in vain), so only the mouse
 /// wheel gets there; `area` — the list that clips it, when the tree has one.
@@ -9655,8 +9659,39 @@ impl Run<'_> {
         if cards.is_empty() {
             return Err("no card wholly in view, even scrolled to".into());
         }
-        self.keep_desktop_below();
-        let (read, picture) = self.ocr_read_picture(0)?;
+        // The page may change between the walk of the tree and the read of
+        // the screen: a grid of previews still arriving shows the "⏳" of a
+        // tile in the tree and the tile's picture on the screen, and a word
+        // read in the picture is then taken for text drawn over the "⏳".
+        // The tree is walked again after the read; the read counts only when
+        // the cards in view held still across it (a few reads at most).
+        let mut reads = 0;
+        let (read, picture) = loop {
+            self.keep_desktop_below();
+            let got = self.ocr_read_picture(0)?;
+            reads += 1;
+            let nodes = self.s.at.walk(&self.s.main(), true);
+            let laid: Vec<sc::Laid> = nodes
+                .iter()
+                .map(|n| sc::Laid {
+                    depth: n.depth,
+                    role: n.role.clone(),
+                    name: n.name.clone(),
+                    rect: self.s.at.extents(n),
+                    visible: n.has(STATE_VISIBLE),
+                    showing: n.has(STATE_SHOWING),
+                })
+                .collect();
+            let after = in_view(self, &nodes, &laid);
+            if sc::same_cards(&cards, &after) || after.is_empty() || reads >= INK_READS {
+                break got;
+            }
+            self.drv.log(format!(
+                "ink: the cards in view changed while the screen was read (read {reads}), read again"
+            ));
+            cards = after;
+            std::thread::sleep(Duration::from_millis(500));
+        };
         // Held against the elements: the ink of each line, not the box
         // tesseract drew round it (`sc::ink_band`).
         let lines: Vec<sc::OcrLine> = match &picture {

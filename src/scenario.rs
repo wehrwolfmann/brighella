@@ -5796,6 +5796,16 @@ pub fn laid_cards(items: &[Laid], target: &Target, inner: Option<&Target>) -> Ve
         .collect()
 }
 
+/// The same cards laid out the same way: names, rectangles and drawn parts
+/// (the index in a walk of the tree may differ). `no_overlap` with `ink`
+/// reads the screen again while they keep changing.
+pub fn same_cards(a: &[LaidCard], b: &[LaidCard]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| (&x.name, x.rect, &x.parts) == (&y.name, y.rect, &y.parts))
+}
+
 /// How far two rectangles run into each other: the overlap along x and
 /// along y, pixels (negative: the gap between them).
 fn overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> (i32, i32) {
@@ -10314,6 +10324,29 @@ message = "window borders are returned separately"
         };
         let l = line("x", (0, 0, 10, 10));
         assert_eq!(ink_band(&busy, (0, 0), &l), l);
+    }
+
+    #[test]
+    fn cards_are_the_same_while_nothing_but_their_index_changed() {
+        let tile = |hourglass: bool| LaidCard {
+            index: 0,
+            name: "3240 × 2430".into(),
+            rect: (1240, 207, 324, 285),
+            parts: hourglass
+                .then(|| LaidPart {
+                    role: "label".into(),
+                    name: "⏳".into(),
+                    rect: (1376, 255, 51, 48),
+                })
+                .into_iter()
+                .collect(),
+        };
+        let mut moved = tile(true);
+        moved.index = 7;
+        assert!(same_cards(&[tile(true)], &[moved]));
+        // The preview arrived: its "⏳" is no longer drawn.
+        assert!(!same_cards(&[tile(true)], &[tile(false)]));
+        assert!(!same_cards(&[tile(true)], &[]));
     }
 
     #[test]
