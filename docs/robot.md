@@ -1344,7 +1344,10 @@ it showed before (its own restore); a step waits for the client's
 waywallen-display check, not in a project tree).
 
 `[[stand.file]] from = "tools/robot-scenarios/media/robot-green.mp4"` copies a file of
-the tree (a path from the tree root, as `golden`) instead of `text`.
+the tree (a path from the tree root, as `golden`) instead of `text`. A package file of
+this machine may be copied too — `from = "/usr/lib/wine/x86_64-windows/aero.msstyles"`
+(under `/usr/lib/` or `/usr/share/`, no `..`); where it is missing the scenario is
+SKIPPED (exit code 5). In a VM scenario such a path is the guest's.
 
 The waywallen «Apply» is a QmlMaterial button: not in the tree, and tesseract does
 not read its dark label on the light button. The scenarios click it at its place
