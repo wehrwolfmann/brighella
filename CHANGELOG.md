@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `[[stand.file]]` may copy a package file of this machine on the ordinary
+  stand too: `from = "/usr/lib/…"` or `"/usr/share/…"` (no `..`), read as it
+  is there — Wine's own `aero.msstyles` for a Windows style import, without
+  a copy of it in the tree. A machine without that file skips the scenario
+  (exit code 5), as one without a desktop stand's programs.
 - New step `own_pictures`: every card wholly in view shows a picture of its
   own. The application names the files a card's picture may come from
   (`App::card_picture_sources`); the robot matches each card's picture box

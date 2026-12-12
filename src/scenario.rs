@@ -2721,11 +2721,11 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     f.path
                 ));
             }
-            // A file of the system the stand runs on (a VM guest's package
-            // file: `/usr/share/hypr/hyprland.lua`) is taken as it is there.
-            let system = raw.stand.vm.is_some()
-                && from.starts_with("/usr/share/")
-                && plain_relative(&from["/usr/share/".len()..]);
+            // A file of the system the stand runs on — a VM guest's package
+            // file (`/usr/share/hypr/hyprland.lua`), or on the ordinary stand
+            // a package file of this machine (Wine's `aero.msstyles`) — is
+            // taken as it is there, read only.
+            let system = system_stand_file(from).is_some();
             if !plain_relative(from) && !system {
                 return Err(format!(
                     "scenario: [[stand.file]] {}: from = \"{from}\" is not a plain path from the tree root",
@@ -4947,9 +4947,41 @@ pub fn golden_file(scenario: &std::path::Path, golden: &str) -> std::path::PathB
 pub fn resolve_stand_files(scenario: &std::path::Path, stand: &mut StandConfig) {
     for f in &mut stand.files {
         if let Some(from) = &f.from {
+            if system_stand_file(from).is_some() {
+                continue;
+            }
             f.from = Some(golden_file(scenario, from).to_string_lossy().into_owned());
         }
     }
+}
+
+/// Folders a `[[stand.file]]` may copy a file of this system from: the
+/// packages' own files, never the person's.
+pub const SYSTEM_FILE_ROOTS: &[&str] = &["/usr/share/", "/usr/lib/"];
+
+/// `from` names a package file of the system (under [`SYSTEM_FILE_ROOTS`],
+/// no `..`): its root.
+pub fn system_stand_file(from: &str) -> Option<&'static str> {
+    SYSTEM_FILE_ROOTS
+        .iter()
+        .copied()
+        .find(|r| from.starts_with(r) && plain_relative(&from[r.len()..]))
+}
+
+/// The system files the stand copies that this machine does not have: the
+/// scenario is skipped there (a package it reads is not installed). A VM's
+/// files are the guest's, looked for there.
+pub fn missing_system_files(stand: &StandConfig) -> Vec<String> {
+    if stand.vm.is_some() {
+        return Vec::new();
+    }
+    stand
+        .files
+        .iter()
+        .filter_map(|f| f.from.as_deref())
+        .filter(|from| system_stand_file(from).is_some() && !std::path::Path::new(from).is_file())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Keys a step may press, with their X keysyms.
@@ -12225,5 +12257,26 @@ mod stand_system_tests {
             "name = \"d\"\n[[step]]\ndo = \"x_window\"\nx_class = \"x\"\nstate = \"normal\"\n"
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod system_stand_file_tests {
+    use super::*;
+
+    #[test]
+    fn package_files_only() {
+        assert_eq!(
+            system_stand_file("/usr/lib/wine/x86_64-windows/aero.msstyles"),
+            Some("/usr/lib/")
+        );
+        assert_eq!(
+            system_stand_file("/usr/share/hypr/hyprland.lua"),
+            Some("/usr/share/")
+        );
+        assert_eq!(system_stand_file("/usr/lib/../../etc/shadow"), None);
+        assert_eq!(system_stand_file("/home/x/.ssh/id_rsa"), None);
+        assert_eq!(system_stand_file("/usr/lib/"), None);
+        assert_eq!(system_stand_file("tools/robot-scenarios/data/a.png"), None);
     }
 }

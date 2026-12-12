@@ -10533,6 +10533,23 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             return Ok((r, sc::SKIPPED_CODE));
         }
     }
+    if !a.live {
+        let missing = sc::missing_system_files(&scen.stand);
+        if !missing.is_empty() {
+            let why = format!(
+                "SKIPPED: this machine lacks the system files the stand copies: {}",
+                missing.join("; ")
+            );
+            journal.line(&why);
+            let r = format!(
+                "{} accessibility robot — scenario \"{}\"\nfile: {}\n\n== Summary ==\n  {why}\n",
+                app().name(),
+                scen.name,
+                path.display()
+            );
+            return Ok((r, sc::SKIPPED_CODE));
+        }
+    }
     if !a.live && !scen.stand.share.is_empty() {
         let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
         let (_, missing) = share_expanded(&scen.stand.share, &home, &a.out);
