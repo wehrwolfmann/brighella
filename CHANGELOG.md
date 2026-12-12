@@ -10,7 +10,8 @@
   the first tick that differs; `compare` does that for any hashes file. How
   to record and replay is a fact of the application:
   `App::playthrough_runtime`, or `--runtime FACTS.toml` for the `brighella`
-  binary.
+  binary. Reads the `midp-playthrough` format version 2 and reports the
+  runtime's `scheduler` with every recording and replay.
 - `scroll` (over an element of the tree) turns the wheel over the middle of
   the part of it in view — cut to the window, to its scrolled area and to
   the ancestor that clips it — not over its whole middle: a row whose lower

@@ -4,7 +4,7 @@
 //! A playthrough is a file the game's runtime writes: the keys of the run,
 //! each with the number of the LOGICAL tick (frame) it reached the game on,
 //! and the hash of every frame the run showed (the `midp-playthrough` format,
-//! version 1 — see `docs/robot.md`, "Playthroughs"). The robot does not know
+//! version 2 — see `docs/robot.md`, "Playthroughs"). The robot does not know
 //! how a runtime records or replays; the application tells it through
 //! [`Runtime`] (its [`crate::App::playthrough_runtime`] hook, or a facts file
 //! given with `--runtime`). What the robot does itself:
@@ -36,7 +36,7 @@ use serde_json::Value;
 pub const FORMAT: &str = "midp-playthrough";
 
 /// The newest version of the format the robot reads.
-pub const VERSION: i64 = 1;
+pub const VERSION: i64 = 2;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Facts: how the application records and replays
@@ -215,12 +215,32 @@ impl Script {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Recording {
     pub jar: String,
+    /// The runtime's scheduler rules (`det-v1`, `none`; empty in a version 1
+    /// file, which predates the field).
+    pub scheduler: String,
     pub ticks: usize,
     pub events: usize,
     pub nudges: usize,
     pub meta: BTreeMap<String, String>,
     /// The hash of every frame 0 … ticks-1 (empty: the file has none).
     pub frames: Vec<String>,
+}
+
+impl Recording {
+    /// How the runtime scheduled the run, for the report: its scheduler rules,
+    /// and the ticks it asked for itself ("nudges") when there are any.
+    pub fn schedule(&self) -> String {
+        let s = if self.scheduler.is_empty() {
+            "scheduler -".to_string()
+        } else {
+            format!("scheduler {}", self.scheduler)
+        };
+        if self.nudges > 0 {
+            format!("{s}, {} nudges", self.nudges)
+        } else {
+            s
+        }
+    }
 }
 
 /// Run-length frames `[{tick, sha256}]` → one hash per tick.
@@ -298,7 +318,13 @@ pub fn parse_recording(text: &str) -> Result<Recording, String> {
         Some(a) => expand_frames(a, ticks)?,
         None => Vec::new(),
     };
+    let scheduler = v
+        .get("scheduler")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     Ok(Recording {
+        scheduler,
         jar: v
             .get("jar")
             .and_then(Value::as_str)
@@ -541,12 +567,12 @@ fn replay(rt: &Runtime, file: &Path, times: usize, out: &Path) -> Result<i32, St
     let mut report = String::new();
     let _ = writeln!(
         report,
-        "playthrough {} ({}): {} ticks, {} key events, {} nudges; runtime {}",
+        "playthrough {} ({}): {} ticks, {} key events, {}; runtime {}",
         file.display(),
         rec.jar,
         rec.ticks,
         rec.events,
-        rec.nudges,
+        rec.schedule(),
         if rt.name.is_empty() { "-" } else { &rt.name }
     );
     let mut failed = 0;
@@ -820,11 +846,11 @@ fn record(
         (Ok(()), Ok(rec)) => {
             let distinct: std::collections::BTreeSet<&String> = rec.frames.iter().collect();
             let line = format!(
-                "recorded {}: {} ticks, {} key events, {} nudges, {} distinct frames",
+                "recorded {}: {} ticks, {} key events, {}, {} distinct frames",
                 out.display(),
                 rec.ticks,
                 rec.events,
-                rec.nudges,
+                rec.schedule(),
                 distinct.len()
             );
             println!("{line}");
@@ -910,8 +936,8 @@ mod tests {
     use super::*;
 
     const DOC: &str = r#"{
-      "format": "midp-playthrough", "version": 1, "jar": "Game.jar",
-      "meta": {"clock": "fixed"}, "ticks": 5,
+      "format": "midp-playthrough", "version": 2, "jar": "Game.jar",
+      "scheduler": "none", "meta": {"clock": "fixed"}, "ticks": 5,
       "events": [{"tick": 1, "action": "nudge"}, {"tick": 1, "key": "FIRE", "action": "press"}],
       "frames": [{"tick": 0, "sha256": "a"}, {"tick": 2, "sha256": "b"}]
     }"#;
@@ -926,6 +952,10 @@ mod tests {
         assert_eq!(r.jar, "Game.jar");
         assert_eq!(r.ticks, 5);
         assert_eq!((r.events, r.nudges), (1, 1));
+        assert_eq!(r.scheduler, "none");
+        assert_eq!(r.schedule(), "scheduler none, 1 nudges");
+        let det = parse_recording(&DOC.replace("\"none\"", "\"det-v1\"")).unwrap();
+        assert_eq!(det.scheduler, "det-v1");
         assert_eq!(r.frames, v(&["a", "a", "b", "b", "b"]));
         assert_eq!(r.meta.get("clock").map(String::as_str), Some("fixed"));
     }
@@ -933,7 +963,7 @@ mod tests {
     #[test]
     fn another_format_or_a_newer_version_is_refused() {
         assert!(parse_recording(&DOC.replace("midp-playthrough", "x")).is_err());
-        assert!(parse_recording(&DOC.replace("\"version\": 1", "\"version\": 9")).is_err());
+        assert!(parse_recording(&DOC.replace("\"version\": 2", "\"version\": 9")).is_err());
         assert!(parse_recording("[]").is_err());
     }
 
