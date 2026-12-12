@@ -20,6 +20,11 @@
   the read: a grid whose previews were still arriving had the "⏳" of a
   tile in the tree and its picture on the screen, and a word read in the
   picture was taken for text drawn over the "⏳".
+- `[[stand.store_item]]` takes `preview` and `file` — files of the tree for the
+  item's store picture and its downloadable file. The application stages them
+  where a download would have put them, so a store card shows a real picture
+  and has a real file with no network (Rexon: a 4K wallpaper with a small
+  preview for its large view).
 - `[[stand.file]]` may copy a package file of this machine on the ordinary
   stand too: `from = "/usr/lib/…"` or `"/usr/share/…"` (no `..`), read as it
   is there — Wine's own `aero.msstyles` for a Windows style import, without

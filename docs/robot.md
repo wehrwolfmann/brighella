@@ -126,6 +126,10 @@ section = "conky"                    # Appearance section key
 id = "9000001"                       # store number (pair it with an install log
 name = "Robot Store Clock"           # entry in $XDG_CONFIG_HOME/rexon/ocs_installed.json
 author = "rexon-robot"               # to make it "installed from the store")
+preview = "tools/robot-scenarios/media/w-preview.jpg"  # optional: its store picture (a tree file),
+                                     # put where the app's picture cache keeps downloads
+file = "tools/robot-scenarios/media/w.png"  # optional: its downloadable file (a tree file),
+                                     # laid out as a file the app fetched earlier
 
 [[step]]
 do = "open"                          # a section tab, then a subsection (sidebar row, sub-tab)

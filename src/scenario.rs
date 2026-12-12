@@ -940,6 +940,17 @@ pub struct StandStoreItem {
     pub author: String,
     #[serde(default)]
     pub description: String,
+    /// The item's store picture: a file of the tree (a path from its root,
+    /// like a golden picture), absolute after [`resolve_stand_files`]. The
+    /// application puts it where its picture cache would hold the download,
+    /// so the card shows it without the network.
+    #[serde(default)]
+    pub preview: Option<String>,
+    /// The item's downloadable file (the file name is the store's), a file of
+    /// the tree like `preview`: the application lays it out as a file it
+    /// fetched earlier — the stand has no store server to download it from.
+    #[serde(default)]
+    pub file: Option<String>,
 }
 
 /// One program of `[[stand.command]]`: `name` (a plain command name, not
@@ -2737,6 +2748,16 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
     for it in &raw.stand.store_items {
         if it.id.trim().is_empty() || it.name.trim().is_empty() {
             return Err("scenario: [[stand.store_item]] needs id and name".to_string());
+        }
+        for (key, value) in [("preview", &it.preview), ("file", &it.file)] {
+            if let Some(path) = value {
+                if !plain_relative(path) {
+                    return Err(format!(
+                        "scenario: [[stand.store_item]] {}: {key} = \"{path}\" is not a plain path from the tree root",
+                        it.id
+                    ));
+                }
+            }
         }
         if !app().store_section_ok(&it.section) {
             return Err(format!(
@@ -4951,6 +4972,13 @@ pub fn resolve_stand_files(scenario: &std::path::Path, stand: &mut StandConfig) 
                 continue;
             }
             f.from = Some(golden_file(scenario, from).to_string_lossy().into_owned());
+        }
+    }
+    for it in &mut stand.store_items {
+        for value in [&mut it.preview, &mut it.file] {
+            if let Some(path) = value.as_deref() {
+                *value = Some(golden_file(scenario, path).to_string_lossy().into_owned());
+            }
         }
     }
 }
@@ -8980,6 +9008,49 @@ message = "window borders are returned separately"
             bad("[[stand.store_item]]\nsection = \"conky\"\nid = \"\"\nname = \"n\"\n")
                 .contains("needs id")
         );
+        // A store item's picture and file are files of the tree.
+        assert!(bad(
+            "[[stand.store_item]]\nsection = \"wallpapers\"\nid = \"1\"\nname = \"n\"\npreview = \"/etc/a.jpg\"\n"
+        )
+        .contains("preview = \"/etc/a.jpg\" is not a plain path"));
+        assert!(bad(
+            "[[stand.store_item]]\nsection = \"wallpapers\"\nid = \"1\"\nname = \"n\"\nfile = \"../a.png\"\n"
+        )
+        .contains("file = \"../a.png\" is not a plain path"));
+    }
+
+    #[test]
+    fn a_store_item_s_picture_and_file_become_the_tree_s() {
+        let mut stand = StandConfig {
+            store_items: vec![StandStoreItem {
+                section: "wallpapers".into(),
+                id: "9000002".into(),
+                name: "W".into(),
+                preview: Some("tools/robot-scenarios/media/small.jpg".into()),
+                file: Some("tools/robot-scenarios/media/big.png".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let tree = std::env::temp_dir().join(format!("brighella-store-{}", std::process::id()));
+        std::fs::create_dir_all(tree.join("tools/robot-scenarios")).unwrap();
+        resolve_stand_files(&tree.join("tools/robot-scenarios/x.toml"), &mut stand);
+        let it = &stand.store_items[0];
+        assert_eq!(
+            it.preview.as_deref().map(std::path::Path::new),
+            Some(tree.join("tools/robot-scenarios/media/small.jpg").as_path())
+        );
+        assert_eq!(
+            it.file.as_deref().map(std::path::Path::new),
+            Some(tree.join("tools/robot-scenarios/media/big.png").as_path())
+        );
+        let _ = std::fs::remove_dir_all(&tree);
+        // Without them nothing changes.
+        let plain: StandConfig =
+            toml::from_str("[[store_item]]\nsection = \"conky\"\nid = \"1\"\nname = \"n\"\n")
+                .unwrap();
+        assert_eq!(plain.store_items[0].preview, None);
+        assert_eq!(plain.store_items[0].file, None);
     }
 
     #[test]
