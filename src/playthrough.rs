@@ -4,7 +4,7 @@
 //! A playthrough is a file the game's runtime writes: the keys of the run,
 //! each with the number of the LOGICAL tick (frame) it reached the game on,
 //! and the hash of every frame the run showed (the `midp-playthrough` format,
-//! version 2 — see `docs/robot.md`, "Playthroughs"). The robot does not know
+//! version 3 — see `docs/robot.md`, "Playthroughs"). The robot does not know
 //! how a runtime records or replays; the application tells it through
 //! [`Runtime`] (its [`crate::App::playthrough_runtime`] hook, or a facts file
 //! given with `--runtime`). What the robot does itself:
@@ -38,8 +38,9 @@ use serde_json::Value;
 /// The `format` of a playthrough (and of a hashes file).
 pub const FORMAT: &str = "midp-playthrough";
 
-/// The newest version of the format the robot reads.
-pub const VERSION: i64 = 2;
+/// The newest version of the format the robot reads (3 adds `env`: what the
+/// game saw of the machine, `microedition.locale`).
+pub const VERSION: i64 = 3;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Facts: how the application records and replays
@@ -221,6 +222,9 @@ pub struct Recording {
     /// The runtime's scheduler rules (`det-v1`, `none`; empty in a version 1
     /// file, which predates the field).
     pub scheduler: String,
+    /// `env` "microedition.locale" of a version 3 file (empty before: the
+    /// runtime's default then).
+    pub locale: String,
     pub ticks: usize,
     pub events: usize,
     pub nudges: usize,
@@ -253,6 +257,11 @@ impl Recording {
             "scheduler -".to_string()
         } else {
             format!("scheduler {}", self.scheduler)
+        };
+        let s = if self.locale.is_empty() {
+            s
+        } else {
+            format!("{s}, locale {}", self.locale)
         };
         if self.nudges > 0 {
             format!("{s}, {} nudges", self.nudges)
@@ -342,8 +351,16 @@ pub fn parse_recording(text: &str) -> Result<Recording, String> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let locale = v
+        .get("env")
+        .filter(|_| version >= 3)
+        .and_then(|e| e.get("microedition.locale"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     Ok(Recording {
         scheduler,
+        locale,
         jar: v
             .get("jar")
             .and_then(Value::as_str)
@@ -1062,6 +1079,15 @@ mod tests {
         assert_eq!(det.scheduler, "det-v1");
         assert_eq!(r.frames, v(&["a", "a", "b", "b", "b"]));
         assert_eq!(r.meta.get("clock").map(String::as_str), Some("fixed"));
+        assert_eq!(r.locale, "");
+        // version 3: the locale the game saw
+        let v3 = DOC.replace("\"version\": 2", "\"version\": 3").replace(
+            "\"none\"",
+            "\"det-v1\", \"env\": {\"microedition.locale\": \"ru-RU\"}",
+        );
+        let r3 = parse_recording(&v3).unwrap();
+        assert_eq!(r3.locale, "ru-RU");
+        assert_eq!(r3.schedule(), "scheduler det-v1, locale ru-RU, 1 nudges");
     }
 
     #[test]

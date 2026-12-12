@@ -1991,14 +1991,17 @@ Exit codes: 0 — recorded / every run matched; 1 — the display, the window or
 the runtime failed (no playthrough, no hashes); 2 — bad arguments, a bad
 script or facts file; 3 — a run diverged.
 
-The file (`"format": "midp-playthrough"`, `"version": 2`) is JSON with one
+The file (`"format": "midp-playthrough"`, `"version": 3`) is JSON with one
 event or frame per line; the robot reads `ticks`, `events` (a `"nudge"`
 event is a tick the runtime asked for itself, see the runtime's own
 documentation), `scheduler` (the runtime's scheduling rules — for midp-rt
 `det-v1`, its deterministic scheduler, or `none`; the report shows it),
+`env` (version 3: what the game saw of the machine — `microedition.locale`,
+fixed by the runtime instead of the host's language; the report shows it),
 `meta` and `frames` — the ticks on which the frame hash changes
 (`{"tick": 0, "sha256": …}` first), so a still screen costs one line. A
 reader refuses a newer version. Whether a replay can honour a recording made
 under other rules (an older version, another scheduler) is the runtime's
 call: midp-rt refuses a version 1 file — recorded without its scheduler —
-and asks for it to be recorded again.
+and asks for it to be recorded again, and replays a version 2 file (no
+`env`) with its default locale, `en-US`.
