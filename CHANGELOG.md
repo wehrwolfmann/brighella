@@ -8,6 +8,13 @@
   part is under the bottom of a 700 px window had its middle below the
   window, and the step failed with "the wheel point … is outside every app
   window". Nothing of it in view fails the step with its place.
+- `no_overlap` with `ink`: a row of a line's box that stands out from edge
+  to edge is no letter — the bottom of a picture above a title. It parts
+  the bands of ink like an empty row, and the plain background is looked
+  for in the other rows. The bottom 12 rows of a wide picture glued to a
+  Wallhaven tile's title "1920 × 1200" left the card's background under
+  half of the box, the box was kept as read (38 px high for a 19 px
+  title), and the title was taken for text drawn past its element.
 - `[[stand.file]]` may copy a package file of this machine on the ordinary
   stand too: `from = "/usr/lib/…"` or `"/usr/share/…"` (no `..`), read as it
   is there — Wine's own `aero.msstyles` for a Windows style import, without
