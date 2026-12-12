@@ -15,6 +15,11 @@
   Wallhaven tile's title "1920 × 1200" left the card's background under
   half of the box, the box was kept as read (38 px high for a 19 px
   title), and the title was taken for text drawn past its element.
+- `no_overlap` with `ink` walks the tree again after reading the screen and
+  reads once more (up to four times) while the cards in view changed under
+  the read: a grid whose previews were still arriving had the "⏳" of a
+  tile in the tree and its picture on the screen, and a word read in the
+  picture was taken for text drawn over the "⏳".
 - `[[stand.file]]` may copy a package file of this machine on the ordinary
   stand too: `from = "/usr/lib/…"` or `"/usr/share/…"` (no `..`), read as it
   is there — Wine's own `aero.msstyles` for a Windows style import, without
