@@ -5993,19 +5993,33 @@ pub fn ink_band(pic: &crate::visual_compare::Rgba, origin: (i32, i32), l: &OcrLi
     let Some(bg) = vc::dominant_color(&cut) else {
         return l.clone();
     };
-    if vc::color_share(&cut, bg, vc::DEFAULT_PIXEL_THRESHOLD) < 0.5 {
-        return l.clone();
-    }
     let top = area.y.max(0) as i32 + origin.1;
     let width = cut.width as usize;
+    let stands_out = |p: &[u8]| (0..3).any(|c| p[c].abs_diff(bg[c]) > INK_CONTRAST);
+    // A row that stands out from edge to edge is no letter: the bottom of a
+    // picture above a title fills whole rows of the box (12 of 38 over a
+    // Wallhaven tile, as tall as the letters). It parts bands like an empty
+    // row, and the background is the plain one of the box when it holds
+    // most of the other rows. A box with no such background is kept as read.
     let inked: Vec<bool> = cut
         .data
         .chunks_exact(width * 4)
-        .map(|row| {
-            row.chunks_exact(4)
-                .any(|p| (0..3).any(|c| p[c].abs_diff(bg[c]) > INK_CONTRAST))
-        })
+        .map(|row| row.chunks_exact(4).any(stands_out) && !row.chunks_exact(4).all(stands_out))
         .collect();
+    let (mut near, mut total) = (0usize, 0usize);
+    for row in cut.data.chunks_exact(width * 4) {
+        if row.chunks_exact(4).all(stands_out) {
+            continue;
+        }
+        total += width;
+        near += row
+            .chunks_exact(4)
+            .filter(|p| (0..3).all(|c| p[c].abs_diff(bg[c]) <= vc::DEFAULT_PIXEL_THRESHOLD))
+            .count();
+    }
+    if total == 0 || (near as f64) < total as f64 * 0.5 {
+        return l.clone();
+    }
     // Bands of ink rows: (first row, rows), bridging gaps under INK_GAP.
     let mut bands: Vec<(i32, i32)> = Vec::new();
     let mut last_ink: Option<i32> = None;
@@ -10263,6 +10277,35 @@ message = "window borders are returned separately"
         let boxed = line("n", (1140, 696, 7, 25));
         let band = ink_band(&pic, (1085, 685), &boxed);
         assert!(band.y >= 706 && band.y + band.h <= 725, "{band:?}");
+        // A wide picture's bottom edge fills 12 of the 38 rows of the box
+        // read round a Wallhaven tile's title "1920 × 1200" (300x19 at
+        // 238,379; the stand, 11.12.2026): the card's background is under
+        // half of the box, but the letters (382–393) are still told apart.
+        let pic = fixture("ink-title-under-wide-picture.png");
+        let boxed = line("1920 x1200", (237, 365, 92, 38));
+        let band = ink_band(&pic, (220, 350), &boxed);
+        assert!(band.y >= 379 && band.y + band.h <= 398, "{band:?}");
+        let tile = LaidCard {
+            index: 0,
+            name: "1920 × 1200".into(),
+            rect: (226, 207, 324, 285),
+            parts: vec![
+                LaidPart {
+                    role: "label".into(),
+                    name: "1920 × 1200".into(),
+                    rect: (238, 379, 300, 19),
+                },
+                LaidPart {
+                    role: "label".into(),
+                    name: "wallhaven.cc".into(),
+                    rect: (238, 402, 300, 16),
+                },
+            ],
+        };
+        let (_, bad) = check_ink(&[band], std::slice::from_ref(&tile), INK_SLACK);
+        assert!(bad.is_empty(), "{bad:?}");
+        let (_, bad) = check_ink(&[boxed], &[tile], INK_SLACK);
+        assert_eq!(bad.len(), 1, "the box as read stands out: {bad:?}");
         // A box over no plain background is kept as read.
         let busy = crate::visual_compare::Rgba {
             width: 10,
