@@ -109,6 +109,13 @@ window_manager = "openbox"           # a window manager on the stand (marco, xfw
 window_args = ["-reverse"]           # arguments of the window: Qt mirrors it right to left
                                      # (no right-to-left translation needed)
 
+[stand.network]                      # a slow, unreliable network (not with offline): a
+slow = ["images.pling.com"]          #   proxy for these hosts and subdomains (empty: all)
+delay = 3.0                          #   wait before each connection, s
+drop = 0.25                          #   share refused before the tunnel opens
+cut = 0.25                           #   share closed after the first 12 KiB of the answer
+seed = 11                            #   which ones fail: the same on every run
+
 [[stand.file]]                       # a file written into the stand profile first
 path = "~/.config/conky/W/conky.conf"   # ~/ or $XDG_{CONFIG,DATA,CACHE,STATE}_HOME/
 text = "conky.text = [[W]]"          # {home} {config} {data} {cache} {state} → real paths
@@ -204,7 +211,24 @@ common colour; an empty card's picture is kept as `NN-<step>-empty-K.png`;
 the rows of a side panel are list items too),
 `unique` (no two matching cards carry one `AccessibleId` — Qt Quick
 `Accessible.id`: two items may share a title, one item shown twice is a defect;
-cards without ids fail, they cannot be told apart; the same size limits), `rows`
+cards without ids fail, they cannot be told apart; the same size limits),
+`own_pictures` (within the step's timeout, looked at again every 1.5 s:
+every card on screen shows ITS OWN picture — `part` is the card's picture
+box, filled the way a frame fills (scaled to cover and cut in the middle,
+or a small picture at its own size in the middle); the files a card's
+picture comes from are a fact of the application (`App::card_picture_sources`
+by the card's `AccessibleId`: its picture, then its spares). A card fails
+when it shows a stand-in or one colour, when none of its files is there,
+or when what it shows is none of its files — and if it is another card's
+file, the report names that card (a picture left from the previous page or
+search, or delivered to the wrong card). Two cards that look the same
+while each shows its own file are the source's content: a `NOTE (not a
+defect)` in the report says whether the source gives both one file or
+alike files of one series; without the application's facts such cards
+fail. Pictures are compared by 8×8 colour fingerprints; `alike` is the mean
+distance per channel that is still one picture, default 8 (one picture
+drawn again stays within ~4, two pictures of one series are 11.6 apart and
+more); the failed cards' pictures are kept as `NN-<step>-card-K.png`), `rows`
 (the named elements of the main window that match — the cards — are grouped in
 rows by their top edge; the cards of a row must have one height within 2 px, and
 with `inner` the first such element inside each card — its action button — one top

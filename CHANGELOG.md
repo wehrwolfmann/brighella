@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- New step `own_pictures`: every card wholly in view shows a picture of its
+  own. The application names the files a card's picture may come from
+  (`App::card_picture_sources`); the robot matches each card's picture box
+  on screen against them. A card showing another card's file fails with both
+  names; cards that look alike while each shows its own file are a note (the
+  source serves one file for several items, or a series of near twins).
+- `[stand.network]`: the window talks through the stand's own CONNECT proxy,
+  which holds back, drops or cuts the connections to the named hosts by a
+  seeded plan; its log is `network.log` in the report directory. Pictures in
+  JPEG, GIF and WebP are decoded too.
 - New step `reachable` (`name`/`role` of one element): it is in view, or a
   vertical scroll bar of its window brings it into view. Only the bars are
   moved (their action, else their value), never the wheel: a list without a

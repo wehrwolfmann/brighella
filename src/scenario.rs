@@ -728,6 +728,125 @@ pub struct StandConfig {
     /// language does, without that language's translation.
     #[serde(default)]
     pub window_args: Vec<String>,
+    /// A slow and unreliable network for the window (`[stand.network]`): its
+    /// connections go through a proxy of the stand that holds back and cuts
+    /// those to some hosts, as a busy picture server does. See
+    /// [`StandNetwork`]. Not with `offline`.
+    #[serde(default)]
+    pub network: Option<StandNetwork>,
+}
+
+/// `[stand.network]`: the stand's proxy between the window and the network.
+///
+/// Every connection of the window goes through a local proxy
+/// (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` in its environment, `CONNECT`
+/// tunnels). A connection to one of `slow` (a host or a parent domain; empty:
+/// every host) waits `delay` seconds before it is opened, and a share of them
+/// fails: `drop` — closed before the tunnel opens (a refused or reset
+/// connection), `cut` — closed after the first [`NETWORK_CUT_BYTES`] of the
+/// answer (a transfer broken half-way). Which connection fails is decided by
+/// its number and `seed`, so a run can be repeated.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StandNetwork {
+    #[serde(default)]
+    pub slow: Vec<String>,
+    #[serde(default)]
+    pub delay: f64,
+    #[serde(default)]
+    pub drop: f64,
+    #[serde(default)]
+    pub cut: f64,
+    #[serde(default)]
+    pub seed: u64,
+}
+
+// The shares and the wait are checked finite in [`StandNetwork::check`].
+impl Eq for StandNetwork {}
+
+/// What the stand's proxy does with one connection ([`StandNetwork::plan`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NetworkFate {
+    /// Through, untouched.
+    Pass,
+    /// Closed before the tunnel opens.
+    Drop,
+    /// Closed after the first [`NETWORK_CUT_BYTES`] of the answer.
+    Cut,
+}
+
+/// How much of an answer a `cut` connection lets through: more than a TLS
+/// handshake, less than any picture.
+pub const NETWORK_CUT_BYTES: usize = 12 * 1024;
+
+impl StandNetwork {
+    /// Is `host` one of the slow ones?
+    pub fn is_slow(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.slow.is_empty()
+            || self.slow.iter().any(|s| {
+                let s = s.trim().trim_end_matches('.').to_ascii_lowercase();
+                host == s || host.ends_with(&format!(".{s}"))
+            })
+    }
+
+    /// The wait and the fate of connection number `n` to `host`.
+    pub fn plan(&self, host: &str, n: u64) -> (std::time::Duration, NetworkFate) {
+        if !self.is_slow(host) {
+            return (std::time::Duration::ZERO, NetworkFate::Pass);
+        }
+        // splitmix64: an even spread from consecutive numbers.
+        let mut z = self.seed ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let u = (z >> 11) as f64 / (1u64 << 53) as f64;
+        let fate = if u < self.drop {
+            NetworkFate::Drop
+        } else if u < self.drop + self.cut {
+            NetworkFate::Cut
+        } else {
+            NetworkFate::Pass
+        };
+        (
+            std::time::Duration::from_secs_f64(self.delay.max(0.0)),
+            fate,
+        )
+    }
+
+    fn check(&self, offline: bool) -> Result<(), String> {
+        if offline {
+            return Err("scenario: [stand.network] and offline together: an offline window has no network to slow down".into());
+        }
+        if !(0.0..=120.0).contains(&self.delay) {
+            return Err(format!(
+                "scenario: [stand.network] delay = {}: seconds, from 0 up to 120",
+                self.delay
+            ));
+        }
+        for (what, v) in [("drop", self.drop), ("cut", self.cut)] {
+            if !(0.0..=1.0).contains(&v) {
+                return Err(format!(
+                    "scenario: [stand.network] {what} = {v}: a share 0…1"
+                ));
+            }
+        }
+        if self.drop + self.cut > 1.0 {
+            return Err(
+                "scenario: [stand.network] drop + cut is more than every connection".into(),
+            );
+        }
+        if let Some(h) = self
+            .slow
+            .iter()
+            .find(|h| h.trim().is_empty() || h.contains(['/', ':', ' ']))
+        {
+            return Err(format!(
+                "scenario: [stand.network] slow: {h:?} is not a host name"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl StandConfig {
@@ -1415,6 +1534,10 @@ struct RawStep {
     /// picture counts as empty (default [`DEFAULT_FLAT_SHARE`]).
     #[serde(default)]
     flat: Option<f64>,
+    /// `own_pictures`: how far two fingerprints may be and still be one
+    /// picture (default [`DEFAULT_PICTURE_ALIKE`]).
+    #[serde(default)]
+    alike: Option<f64>,
     /// `fits`: `vertical` (default), `horizontal` or `both`.
     #[serde(default)]
     axis: Option<String>,
@@ -2083,6 +2206,23 @@ pub enum Action {
         /// Only cards of this size.
         size: SizeReq,
     },
+    /// Every card (`target`) on screen shows ITS OWN picture within the
+    /// step's timeout, and no two items show one picture. `part` is the
+    /// card's picture box (shares of the card), filled the way a picture
+    /// fills its frame (scaled to cover it and cut in the middle, or a
+    /// smaller one at its own size in the middle). The files a card's
+    /// picture comes from are a fact of the application
+    /// ([`crate::app::App::card_picture_sources`]); two cards that look the
+    /// same while each shows its own file are the source's content, not a
+    /// defect, and the report says so. See [`judge_own_pictures`].
+    OwnPictures {
+        target: Target,
+        size: SizeReq,
+        part: [f64; 4],
+        waiting: Vec<String>,
+        flat: f64,
+        alike: f64,
+    },
     /// A file the window wrote (or removed): it exists — every match of a
     /// `*` counts, at least `min_count` (default 1) holding every text of
     /// `contains` and none of `lacks` — or, with `gone`, nothing matches
@@ -2212,6 +2352,14 @@ pub const DEFAULT_ABSENT_SHARE: f64 = 0.5;
 /// is empty — a dark tile, a background with nothing drawn. A small throbber
 /// on black (a few hundred pixels of a card) is still something.
 pub const DEFAULT_FLAT_SHARE: f64 = 0.998;
+
+/// Default of `alike` (`own_pictures`): the mean colour distance (0…255 per
+/// channel) of two 8×8 fingerprints that are still one picture. Measured on
+/// 160 store wallpapers (a search of the KDE Store, 11.12.2026): one picture
+/// drawn again — scaled, moved by two pixels, recompressed — stays within
+/// 4.2; two different pictures of one series by one author are 11.6 apart
+/// and more.
+pub const DEFAULT_PICTURE_ALIKE: f64 = 8.0;
 
 /// `"#rrggbb"` → its three bytes.
 pub fn parse_rgb(s: &str) -> Option<[u8; 3]> {
@@ -2600,6 +2748,9 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
     }
     check_stand_fakes(&raw.stand)?;
     check_stand_system(&raw.stand)?;
+    if let Some(net) = &raw.stand.network {
+        net.check(raw.stand.offline)?;
+    }
     if let Some([w, h]) = raw.stand.screen {
         if !(640..=7680).contains(&w) || !(480..=4320).contains(&h) {
             return Err(format!(
@@ -2963,6 +3114,34 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 Action::Unique {
                     target,
                     size: size_of(r, n)?,
+                }
+            }
+            "own_pictures" => {
+                need_target(&target)?;
+                let part = r.part.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+                let [l, t, rt, b] = part;
+                if ![l, t, rt, b].iter().all(|v| (0.0..=1.0).contains(v)) || rt <= l || b <= t {
+                    return Err(format!(
+                        "step {n} (own_pictures): part = [left, top, right, bottom], shares 0…1, right > left, bottom > top"
+                    ));
+                }
+                let flat = r.flat.unwrap_or(DEFAULT_FLAT_SHARE);
+                if !(flat > 0.0 && flat <= 1.0) {
+                    return Err(format!("step {n} (own_pictures): flat is a share 0…1"));
+                }
+                let alike = r.alike.unwrap_or(DEFAULT_PICTURE_ALIKE);
+                if !(alike > 0.0 && alike < 255.0) {
+                    return Err(format!(
+                        "step {n} (own_pictures): alike is a colour distance, above 0 and below 255"
+                    ));
+                }
+                Action::OwnPictures {
+                    target,
+                    size: size_of(r, n)?,
+                    part,
+                    waiting: r.waiting.clone(),
+                    flat,
+                    alike,
                 }
             }
             "rows" => {
@@ -3490,15 +3669,21 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, own_pictures, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run)"
                 ))
             }
         };
-        if !matches!(action, Action::Pictures { .. })
+        if !matches!(action, Action::Pictures { .. } | Action::OwnPictures { .. })
             && (r.part.is_some() || !r.waiting.is_empty() || r.flat.is_some())
         {
             return Err(format!(
-                "step {n} ({}): part, waiting and flat are only for pictures",
+                "step {n} ({}): part, waiting and flat are only for pictures and own_pictures",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::OwnPictures { .. }) && r.alike.is_some() {
+            return Err(format!(
+                "step {n} ({}): alike is only for own_pictures",
                 r.kind
             ));
         }
@@ -3659,7 +3844,10 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         }
         if !matches!(
             action,
-            Action::Assert { .. } | Action::Pictures { .. } | Action::Unique { .. }
+            Action::Assert { .. }
+                | Action::Pictures { .. }
+                | Action::Unique { .. }
+                | Action::OwnPictures { .. }
         ) && [r.min_width, r.max_width, r.min_height, r.max_height]
             .iter()
             .any(Option::is_some)
@@ -3669,7 +3857,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     .all(Option::is_none))
         {
             return Err(format!(
-                "step {n} ({}): min_/max_width and _height are only for assert, pictures and unique (max_width also for focus)",
+                "step {n} ({}): min_/max_width and _height are only for assert, pictures, unique and own_pictures (max_width also for focus)",
                 r.kind
             ));
         }
@@ -3975,6 +4163,9 @@ fn default_label(a: &Action) -> String {
         }
         Action::Unique { target, .. } => {
             format!("assert no two {} are one item", target.describe())
+        }
+        Action::OwnPictures { target, .. } => {
+            format!("assert every {} shows its own picture", target.describe())
         }
         Action::Rows { target, .. } => {
             format!("assert the rows of {} are even", target.describe())
@@ -6123,6 +6314,239 @@ pub fn check_unique_ids(items: &[Seen], target: &Target, size: &SizeReq) -> (usi
         ));
     }
     (cards.len(), bad)
+}
+
+/// One card of an `own_pictures` step as it is on screen: the rectangle of
+/// its picture box, or the stand-in it shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardBox {
+    pub name: String,
+    /// `AccessibleId`: what the application knows the item by.
+    pub id: String,
+    /// It shows a stand-in named one of `waiting`.
+    pub waiting: bool,
+    /// The picture box on screen (x, y, width, height).
+    pub rect: (i32, i32, i32, i32),
+}
+
+/// The cards (`target`, on screen, with a place) of `items` and their
+/// picture boxes (`part`, shares of the card), as [`judge_pictures`] finds
+/// them, with their ids.
+pub fn card_boxes(
+    items: &[Seen],
+    target: &Target,
+    size: &SizeReq,
+    part: [f64; 4],
+    waiting: &[String],
+) -> Vec<CardBox> {
+    let pictures = judge_pictures(items, target, size, part, waiting);
+    let ids: Vec<&Seen> = items
+        .iter()
+        .filter(|it| {
+            it.shown && is_card(it, target, size) && it.rect.is_some_and(|r| r.2 > 0 && r.3 > 0)
+        })
+        .collect();
+    pictures
+        .into_iter()
+        .zip(ids)
+        .map(|(p, it)| match p {
+            CardPicture::Waiting { name } => CardBox {
+                name,
+                id: it.id.clone(),
+                waiting: true,
+                rect: it.rect.unwrap_or_default(),
+            },
+            CardPicture::Area { name, rect } => CardBox {
+                name,
+                id: it.id.clone(),
+                waiting: false,
+                rect,
+            },
+        })
+        .collect()
+}
+
+/// What a card of an `own_pictures` step shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// The stand-in of a picture on its way.
+    Waiting,
+    /// Nothing: one colour.
+    Empty,
+    /// A picture.
+    Picture,
+}
+
+/// One file a card's picture may come from, as it is on disk now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnSource {
+    pub file: String,
+    /// A digest of its bytes: two files with one digest are one picture.
+    pub digest: u64,
+}
+
+/// A card of an `own_pictures` step with what the robot found for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnCard {
+    pub name: String,
+    pub id: String,
+    pub shown: Shown,
+    /// The application names the files of this card's picture (some may not
+    /// be on disk yet): its picture can be checked against them.
+    pub known: bool,
+    /// Those of them that are on disk and are pictures.
+    pub sources: Vec<OwnSource>,
+}
+
+/// The verdict of an `own_pictures` step.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OwnVerdict {
+    /// What is wrong, one line each; empty — the step passes.
+    pub bad: Vec<String>,
+    /// What the report should know but is no defect: items whose pictures
+    /// look alike in the source itself.
+    pub notes: Vec<String>,
+    /// Cards whose picture matched one of their own files.
+    pub own: usize,
+    /// Cards the application names no files for.
+    pub unknown: usize,
+}
+
+/// Judges the cards of an `own_pictures` step (`near`: its `alike`).
+///
+/// `shows(i, j, s)` — how far the picture card `i` shows is from source `s`
+/// of card `j` drawn into card `i`'s box; `alike(i, k)` — how far the
+/// pictures of cards `i` and `k` are on screen. Both are mean colour
+/// distances of fingerprints ([`crate::visual_compare::print_distance`]);
+/// `near` and less is one picture.
+///
+/// A card fails when it shows no picture (a stand-in, one colour), when its
+/// application names files for it but none of them is there, or when what
+/// it shows is none of its own files — and then, if it is the file of
+/// another card on screen, the report names that card: a picture that went
+/// to the wrong card. Two cards that show one picture while each shows its
+/// own file are the source's content (two items with one file, or pictures
+/// of one series) — a note, not a failure; without the application's facts
+/// for one of them they fail, as nothing tells the source from a defect.
+pub fn judge_own_pictures(
+    cards: &[OwnCard],
+    near: f64,
+    shows: impl Fn(usize, usize, usize) -> f64,
+    alike: impl Fn(usize, usize) -> f64,
+) -> OwnVerdict {
+    let mut v = OwnVerdict::default();
+    let label = |c: &OwnCard| {
+        if c.id.trim().is_empty() {
+            format!("\"{}\"", c.name)
+        } else {
+            format!("\"{}\" (id {})", c.name, c.id)
+        }
+    };
+    // Which of its own files each card shows (index into its sources).
+    let mut own: Vec<Option<usize>> = vec![None; cards.len()];
+    for (i, c) in cards.iter().enumerate() {
+        match c.shown {
+            Shown::Waiting => {
+                v.bad
+                    .push(format!("{}: still the stand-in, no picture", label(c)));
+                continue;
+            }
+            Shown::Empty => {
+                v.bad.push(format!("{}: an empty picture", label(c)));
+                continue;
+            }
+            Shown::Picture => {}
+        }
+        if !c.known {
+            v.unknown += 1;
+            continue;
+        }
+        if c.sources.is_empty() {
+            v.bad.push(format!(
+                "{}: shows something, but no file of its own picture is there",
+                label(c)
+            ));
+            continue;
+        }
+        let (best, d) = (0..c.sources.len())
+            .map(|s| (s, shows(i, i, s)))
+            .fold((0, f64::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
+        if d <= near {
+            own[i] = Some(best);
+            v.own += 1;
+            continue;
+        }
+        let other = cards.iter().enumerate().find_map(|(j, o)| {
+            (j != i && o.id != c.id)
+                .then(|| (0..o.sources.len()).find(|&s| shows(i, j, s) <= near))
+                .flatten()
+                .map(|s| (j, s))
+        });
+        match other {
+            Some((j, s)) => v.bad.push(format!(
+                "{} shows the picture of {} ({})",
+                label(c),
+                label(&cards[j]),
+                cards[j].sources[s].file
+            )),
+            None => v.bad.push(format!(
+                "{}: the picture on screen is none of its own files (closest {d:.1}, one picture is {near} or less)",
+                label(c)
+            )),
+        }
+    }
+    // Cards that look the same: groups of one picture.
+    let shown: Vec<usize> = (0..cards.len())
+        .filter(|&i| cards[i].shown == Shown::Picture)
+        .collect();
+    let mut group: Vec<usize> = (0..cards.len()).collect();
+    fn root(g: &mut [usize], mut i: usize) -> usize {
+        while g[i] != i {
+            g[i] = g[g[i]];
+            i = g[i];
+        }
+        i
+    }
+    for (a, &i) in shown.iter().enumerate() {
+        for &k in &shown[a + 1..] {
+            if cards[i].id != cards[k].id && alike(i, k) <= near {
+                let (ri, rk) = (root(&mut group, i), root(&mut group, k));
+                group[rk] = ri;
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &i in &shown {
+        let r = root(&mut group, i);
+        groups.entry(r).or_default().push(i);
+    }
+    for members in groups.values().filter(|m| m.len() > 1) {
+        let names: Vec<String> = members.iter().map(|&i| label(&cards[i])).collect();
+        let names = names.join(", ");
+        if members.iter().all(|&i| own[i].is_some()) {
+            let digests: Vec<u64> = members
+                .iter()
+                .map(|&i| cards[i].sources[own[i].unwrap_or(0)].digest)
+                .collect();
+            if digests.iter().all(|d| *d == digests[0]) {
+                v.notes.push(format!(
+                    "{names}: one picture — the source gives these items one and the same file (the source's content, not a defect)"
+                ));
+            } else {
+                v.notes.push(format!(
+                    "{names}: look alike — each shows its own file, and the files themselves are alike (the source's content, not a defect)"
+                ));
+            }
+        } else if let Some(&u) = members.iter().find(|&&i| !cards[i].known) {
+            v.bad.push(format!(
+                "{names} show one picture; {} names no picture file for {}, so the source cannot be told from a defect",
+                app().name(),
+                label(&cards[u])
+            ));
+        }
+        // A member that shows a wrong file is already reported above.
+    }
+    v
 }
 
 // ============================================================================
@@ -8789,6 +9213,273 @@ message = "window borders are returned separately"
         ] {
             let e = parse(&text).unwrap_err();
             assert!(e.contains(err), "{e}");
+        }
+    }
+
+    #[test]
+    fn own_pictures_step_parses() {
+        let w = "name = \"t\"\n";
+        let sc = parse(&format!(
+            "{w}[[step]]\ndo = \"own_pictures\"\nrole = \"list item\"\nmin_height = 200\npart = [0.0, 0.0, 1.0, 0.6]\ntimeout = 90\n"
+        ))
+        .unwrap();
+        assert!(matches!(
+            &sc.steps[0].action,
+            Action::OwnPictures { part, alike, size, .. }
+                if *part == [0.0, 0.0, 1.0, 0.6]
+                    && *alike == DEFAULT_PICTURE_ALIKE
+                    && size.min_height == Some(200)
+        ));
+        assert_eq!(sc.steps[0].timeout, Duration::from_secs(90));
+        for (text, err) in [
+            (
+                format!("{w}[[step]]\ndo = \"own_pictures\"\n"),
+                "own_pictures",
+            ),
+            (
+                format!("{w}[[step]]\ndo = \"own_pictures\"\nrole = \"list item\"\nalike = 0\n"),
+                "alike is a colour distance",
+            ),
+            (
+                format!("{w}[[step]]\ndo = \"pictures\"\nrole = \"list item\"\nalike = 5\n"),
+                "only for own_pictures",
+            ),
+        ] {
+            let e = parse(&text).unwrap_err();
+            assert!(e.contains(err), "{e}");
+        }
+    }
+
+    fn own(name: &str, id: &str, shown: Shown, files: &[(&str, u64)]) -> OwnCard {
+        OwnCard {
+            name: name.into(),
+            id: id.into(),
+            shown,
+            known: true,
+            sources: files
+                .iter()
+                .map(|(f, d)| OwnSource {
+                    file: (*f).into(),
+                    digest: *d,
+                })
+                .collect(),
+        }
+    }
+
+    /// Distances from a table: what card `i` shows is the picture `shown[i]`;
+    /// a source is the picture its file name says ("a.jpg" is picture "a").
+    fn judge(cards: &[OwnCard], shown: &[&str]) -> OwnVerdict {
+        let pic = |f: &str| f.split('.').next().unwrap_or("").to_string();
+        judge_own_pictures(
+            cards,
+            DEFAULT_PICTURE_ALIKE,
+            |i, j, s| {
+                if shown[i] == pic(&cards[j].sources[s].file) {
+                    1.0
+                } else {
+                    40.0
+                }
+            },
+            |i, k| if shown[i] == shown[k] { 1.0 } else { 40.0 },
+        )
+    }
+
+    #[test]
+    fn every_card_showing_its_own_file_passes() {
+        let cards = [
+            own("Beach", "1", Shown::Picture, &[("a.jpg", 1)]),
+            own("Beach", "2", Shown::Picture, &[("b.jpg", 2)]),
+        ];
+        let v = judge(&cards, &["a", "b"]);
+        assert!(v.bad.is_empty() && v.notes.is_empty(), "{v:?}");
+        assert_eq!(v.own, 2);
+    }
+
+    #[test]
+    fn a_card_showing_another_cards_file_is_named() {
+        // The defect class of the owner's report (11.12.2026): a card keeps the
+        // picture of a card of the previous page or search.
+        let cards = [
+            own("Beach night", "2240620", Shown::Picture, &[("a.jpg", 1)]),
+            own("Moon beach", "2194603", Shown::Picture, &[("b.jpg", 2)]),
+        ];
+        let v = judge(&cards, &["a", "a"]);
+        assert_eq!(v.bad.len(), 1, "{v:?}");
+        assert!(
+            v.bad[0].contains(
+                "\"Moon beach\" (id 2194603) shows the picture of \"Beach night\" (id 2240620)"
+            ),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn a_picture_of_nobody_on_screen_fails() {
+        let cards = [own("Beach", "1", Shown::Picture, &[("a.jpg", 1)])];
+        let v = judge(&cards, &["z"]);
+        assert!(v.bad[0].contains("none of its own files"), "{v:?}");
+    }
+
+    #[test]
+    fn the_spare_picture_counts_as_its_own() {
+        // The first file did not load; the card took its second one.
+        let cards = [own(
+            "Sirin",
+            "2370501",
+            Shown::Picture,
+            &[("a.gif", 1), ("b.png", 2)],
+        )];
+        let v = judge(&cards, &["b"]);
+        assert!(v.bad.is_empty(), "{v:?}");
+    }
+
+    #[test]
+    fn one_file_for_two_items_is_the_source_content() {
+        // KDE Store: one author's products with one and the same logo file.
+        let cards = [
+            own(
+                "Tomo Fuji Sakura",
+                "2383013",
+                Shown::Picture,
+                &[("a.png", 7)],
+            ),
+            own("Kokoro", "2383008", Shown::Picture, &[("a2.png", 7)]),
+        ];
+        let v = judge_own_pictures(
+            &cards,
+            DEFAULT_PICTURE_ALIKE,
+            |i, j, _| if i == j { 1.0 } else { 40.0 },
+            |_, _| 1.0,
+        );
+        assert!(v.bad.is_empty(), "{v:?}");
+        assert_eq!(v.notes.len(), 1);
+        assert!(v.notes[0].contains("one and the same file"), "{v:?}");
+    }
+
+    #[test]
+    fn alike_files_of_a_series_are_the_source_content() {
+        let cards = [
+            own(
+                "Beach vector mountain",
+                "2211090",
+                Shown::Picture,
+                &[("a.jpg", 1)],
+            ),
+            own(
+                "Beach vector mountain",
+                "2204746",
+                Shown::Picture,
+                &[("b.jpg", 2)],
+            ),
+        ];
+        let v = judge_own_pictures(
+            &cards,
+            DEFAULT_PICTURE_ALIKE,
+            |i, j, _| if i == j { 2.0 } else { 6.0 },
+            |_, _| 3.0,
+        );
+        assert!(v.bad.is_empty(), "{v:?}");
+        assert!(v.notes[0].contains("files themselves are alike"), "{v:?}");
+    }
+
+    #[test]
+    fn alike_cards_without_facts_fail() {
+        let mut a = own("X", "1", Shown::Picture, &[]);
+        let mut b = own("Y", "2", Shown::Picture, &[]);
+        a.known = false;
+        b.known = false;
+        let v = judge_own_pictures(&[a, b], DEFAULT_PICTURE_ALIKE, |_, _, _| 40.0, |_, _| 1.0);
+        assert_eq!(v.unknown, 2);
+        assert!(v.bad[0].contains("cannot be told from a defect"), "{v:?}");
+    }
+
+    #[test]
+    fn no_picture_yet_fails_and_names_the_card() {
+        let cards = [
+            own("A", "1", Shown::Empty, &[]),
+            own("B", "2", Shown::Waiting, &[]),
+            own("C", "3", Shown::Picture, &[]),
+        ];
+        let v = judge(&cards, &["", "", "c"]);
+        assert_eq!(v.bad.len(), 3, "{v:?}");
+        assert!(v.bad[0].contains("\"A\" (id 1): an empty picture"));
+        assert!(v.bad[1].contains("stand-in"));
+        assert!(v.bad[2].contains("no file of its own picture"));
+    }
+
+    #[test]
+    fn card_boxes_carry_ids_and_the_picture_part() {
+        let items = vec![
+            seen(0, "list item", "A", "11", (0, 0, 300, 285)),
+            seen(1, "label", "Preparing a preview", "", (0, 0, 10, 10)),
+            seen(0, "list item", "B", "12", (300, 0, 300, 285)),
+        ];
+        let b = card_boxes(
+            &items,
+            &cards(),
+            &SizeReq::default(),
+            [0.0, 0.0, 1.0, 0.6],
+            &["Preparing".into()],
+        );
+        assert_eq!(b.len(), 2);
+        assert!(b[0].waiting && b[0].id == "11");
+        assert_eq!((b[1].id.as_str(), b[1].rect), ("12", (300, 0, 300, 171)));
+    }
+
+    #[test]
+    fn stand_network_parses_and_plans() {
+        let sc = parse(
+            "name = \"t\"\n[stand.network]\nslow = [\"images.pling.com\"]\ndelay = 2.5\ndrop = 0.25\ncut = 0.25\nseed = 7\n\n[[step]]\ndo = \"sleep\"\nseconds = 1\n",
+        )
+        .unwrap();
+        let net = sc.stand.network.clone().unwrap();
+        assert!(net.is_slow("images.pling.com") && net.is_slow("cdn.images.pling.com"));
+        assert!(!net.is_slow("api.opendesktop.org") && !net.is_slow("xpling.com"));
+        assert_eq!(
+            net.plan("api.opendesktop.org", 3),
+            (Duration::ZERO, NetworkFate::Pass)
+        );
+        let fates: Vec<NetworkFate> = (0..400)
+            .map(|n| net.plan("images.pling.com", n).1)
+            .collect();
+        let count = |f| fates.iter().filter(|x| **x == f).count();
+        // A quarter each, give or take: the spread is even, not exact.
+        for f in [NetworkFate::Drop, NetworkFate::Cut] {
+            assert!((70..=130).contains(&count(f)), "{f:?}: {}", count(f));
+        }
+        assert_eq!(
+            net.plan("images.pling.com", 5).0,
+            Duration::from_millis(2500)
+        );
+        // The same seed, the same run.
+        assert_eq!(
+            fates,
+            (0..400)
+                .map(|n| net.plan("images.pling.com", n).1)
+                .collect::<Vec<_>>()
+        );
+        for (text, err) in [
+            (
+                "[stand]\noffline = true\n[stand.network]\ndelay = 1\n",
+                "offline together",
+            ),
+            (
+                "[stand.network]\ndrop = 0.7\ncut = 0.5\n",
+                "more than every connection",
+            ),
+            ("[stand.network]\ndrop = 2\n", "a share 0…1"),
+            ("[stand.network]\ndelay = 500\n", "from 0 up to 120"),
+            (
+                "[stand.network]\nslow = [\"https://x\"]\n",
+                "not a host name",
+            ),
+            ("[stand.network]\nspeed = 1\n", "unknown field"),
+        ] {
+            let e = parse(&format!(
+                "name = \"t\"\n{text}\n[[step]]\ndo = \"sleep\"\nseconds = 1\n"
+            ))
+            .unwrap_err();
+            assert!(e.contains(err), "{text}: {e}");
         }
     }
 
