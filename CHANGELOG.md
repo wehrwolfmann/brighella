@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `edge-check`: a port of a Palm OS game against every recording of the
+  original in a folder (`--etalons`). Reads the `palm-playthrough` format
+  (version 1, and the `palm-playthrough-hashes` files of its replays) and
+  the timelines of the game's state; extracts what each tap of the original
+  meant from its developer journal (walk to a tile, talk, answer) and gives
+  it to the port (`--port-bin`), then compares the state step by step (map,
+  tile, HP, mana, gold, XP, level, class, stats, name — `--keys`) and the
+  events (map, talk, items). With `--frames` and a port that draws the
+  original's screen (`--original`) also frame by frame, with the pictures of
+  the first differing frame. A table in `report.md` and the same in
+  `report.json`; exit code 0 / 3 / 1 — all matched / a divergence / no
+  verdict.
+- `playthrough`: the pictures of a differing frame (`pair_pictures`) are a
+  function of their own, shared with `edge-check`.
 - `playthrough compare` names the last recorded key before the first
   differing tick and, when the run's hashes file says so, why the run
   stopped early; with `--frames-recorded DIR --frames-run DIR` it saves the

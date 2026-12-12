@@ -22,11 +22,14 @@
 //! (`brighella --window PATH ...`).
 //!
 //! Besides the accessibility tree, the robot records and replays
-//! playthroughs of games (`<robot> playthrough …`, [`playthrough`]).
+//! playthroughs of games (`<robot> playthrough …`, [`playthrough`]) and checks
+//! a port of a Palm OS game against the original's recordings (`<robot>
+//! edge-check …`, [`palm`]).
 
 pub mod app;
 pub mod desktop_entry;
 pub mod desktop_stand;
+pub mod palm;
 pub mod pkg_cache;
 pub mod playthrough;
 mod robot;

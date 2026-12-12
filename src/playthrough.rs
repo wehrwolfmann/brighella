@@ -447,17 +447,38 @@ pub fn divergence_pictures(
     run_frames: &Path,
     out: &Path,
 ) -> Result<String, String> {
+    pair_pictures(
+        tick,
+        &recorded_frames.join(frame_file(tick)),
+        &run_frames.join(frame_file(tick)),
+        out,
+        ("recorded", "run"),
+    )
+}
+
+/// The pictures of one differing frame: `recorded` and `run` (picture files
+/// of the same size) are saved into `out` as `tick_NNNN_<label>.png`, with
+/// `tick_NNNN_diff.png` — the recorded frame greyed, the differing pixels
+/// red. Bit for bit. Returns the line for the report. Shared by the
+/// `midp-playthrough` comparison and the Palm one ([`crate::palm`]).
+pub fn pair_pictures(
+    tick: usize,
+    recorded: &Path,
+    run: &Path,
+    out: &Path,
+    labels: (&str, &str),
+) -> Result<String, String> {
     use crate::visual_compare as vc;
-    let rec = vc::load(&recorded_frames.join(frame_file(tick)))?;
-    let run = vc::load(&run_frames.join(frame_file(tick)))?;
+    let rec = vc::load(recorded)?;
+    let run = vc::load(run)?;
     let p = vc::Params {
         pixel_threshold: 0,
         tolerance: 0.0,
         mask: Vec::new(),
     };
     let v = vc::compare(&run, &rec, &p);
-    vc::save(&rec, &out.join(format!("tick_{tick:04}_recorded.png")))?;
-    vc::save(&run, &out.join(format!("tick_{tick:04}_run.png")))?;
+    vc::save(&rec, &out.join(format!("tick_{tick:04}_{}.png", labels.0)))?;
+    vc::save(&run, &out.join(format!("tick_{tick:04}_{}.png", labels.1)))?;
     vc::save(&v.diff, &out.join(format!("tick_{tick:04}_diff.png")))?;
     let at = match v.bbox {
         Some(b) => format!(" in {}x{} at {},{}", b.w, b.h, b.x, b.y),

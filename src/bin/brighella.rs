@@ -10,6 +10,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("playthrough") {
         std::process::exit(brighella::playthrough::main(&args[1..]));
     }
+    // A Palm port against the original's recordings: no window either.
+    if args.first().map(String::as_str) == Some("edge-check") {
+        std::process::exit(brighella::palm::main(&args[1..]));
+    }
     let window = args
         .iter()
         .enumerate()
@@ -27,6 +31,9 @@ fn main() {
         }
         eprintln!("usage: brighella --window PATH [--scenario FILE | --all[=DIR]] [OPTIONS]");
         eprintln!("       brighella playthrough (record|replay|compare) ... --runtime FACTS.toml");
+        eprintln!(
+            "       brighella edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]"
+        );
         std::process::exit(2);
     };
     let exe = Path::new(&window)

@@ -2005,3 +2005,97 @@ under other rules (an older version, another scheduler) is the runtime's
 call: midp-rt refuses a version 1 file — recorded without its scheduler —
 and asks for it to be recorded again, and replays a version 2 file (no
 `env`) with its default locale, `en-US`.
+
+## Palm playthroughs and a port: `edge-check`
+
+A Palm OS game is recorded in a deterministic emulator (cp-uarm
+`--deterministic`: a fixed number of CPU cycles per 1/60 s frame, a clock of
+emulated time, every input on a frame boundary). The recording is a
+**`palm-playthrough`** file, version 1:
+
+```json
+{"format": "palm-playthrough", "version": 1, "device": "PalmTungstenE2",
+ "screen": {"width": 320, "height": 320}, "ticks": 3696,
+ "events": [{"tick": 700, "cmd": ["pen", "17", "350"]},
+            {"tick": 800, "cmd": ["install", "original/Edge_Data.prc"], "sha256": "…"}],
+ "frames": [{"tick": 0, "sha256": "…"}, {"tick": 67, "sha256": "…"}]}
+```
+
+`events` are the emulator's input commands in words (`pen X Y`, `pen up`,
+`key …`, `install`, `launch`) with their frame; `frames` — the frames on
+which the screen changed (sha256 of the RGB24 rows). A replay writes the
+frames alone as `"format": "palm-playthrough-hashes"`, the same `frames` and
+`ticks`. The robot reads both and refuses a newer version.
+
+Next to the playthrough the recording leaves a **timeline**
+(`NAME.timeline.jsonl`): one JSON object per line, each with `tick`, written
+when the state changed — `map_id`, `hero{tile_x, tile_y, hp, max_hp, mana,
+max_mana, gold, xp, level, combat_class, str … cha, name}`, … — and `events`:
+lines of the game's own developer journal (`{"kind": "trace", "text": "Go
+Toward Target. 10 9"}`), random draws (`{"kind": "rand_call", …}`), watched
+globals. A port of the game writes a timeline of the same form (its events
+are `{"kind": "port", …}`, and it counts its draws in `rand_draws`).
+
+A port does not show the original's screen (another camera, another
+resolution), so it is checked by MEANING:
+
+```text
+<robot> edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]
+        [--keys K1,K2,…] [--orig-frames DIR] [--fresh] [--window N]
+```
+
+For every etalon of `--etalons` (default `emulator/playthrough`: each
+`NAME.json` of format `palm-playthrough` that has `NAME.timeline.jsonl`):
+
+1. **The semantic actions** — what each tap of the original meant, from its
+   journal: `new_game` (the first frame on a map: name, class, raw stats),
+   `go_toward X Y`, `talk NAME`, `choose INDEX` (a tap on a row of answers
+   while a talk is open), `unmapped_tap X Y` (a tap with no meaning within
+   `--window` frames, default 60 — the port skips it). The same rules as
+   the EDGE port's `emulator/playthrough.py semantics`. They are kept in
+   `OUT/NAME/actions.jsonl` and taken from there while the file is newer
+   than the etalon (`--fresh` extracts them again).
+2. **The port's replay**: `PORT-BIN OUT/NAME/actions.jsonl --ticks TICKS -o
+   OUT/NAME/port.timeline.jsonl` (the output in `OUT/NAME/port.log`).
+   Default port binary: `edge-replay` from PATH.
+3. **The state, step by step**: rows before the game (`map_id` 0) are left
+   out, repeats collapse, and the sequences of states are compared step by
+   step — the frames may differ (the port walks at another pace), the order
+   and the values may not. Keys: `--keys`, default `map_id`, the hero's
+   tile, HP and mana (and their maxima), gold, XP, level, class, stats and
+   name; `inventory`, `quests` and `flags` join as soon as both timelines
+   have them. `rand_draws` is a key too (the original's counted from its
+   `rand_call` events), not a default one: the report always shows the
+   draws of both sides in a column of its own.
+4. **The events**, in order: `map N` (from the state), `talk NAME`
+   (original: "Talk to NAME?"; port: "talk NAME: Talking…", any other
+   outcome is `talk NAME — failed: …`), `item +N` / `item -N` (original:
+   "Added Item #N"; port: `ItemGained(N)` / `ItemLost(N)`).
+5. **The frames**, with `--frames`, when the port's `--help` names
+   `--original`: the port is run with `--original --hashes-out
+   OUT/NAME/port.hashes.json --frames-dir OUT/NAME/port.frames` (it draws
+   the original's 320×320 screen and writes the emulator's hashes form), and
+   the frames are compared tick by tick with the etalon's. On the first
+   differing frame the robot saves `tick_K_original.png`, `tick_K_port.png`
+   and `tick_K_diff.png` into `OUT/NAME/diverged/` — from the original's
+   PNGs (`--orig-frames DIR` — `DIR/NAME/` or `DIR` itself — default
+   `ETALONS/NAME.frames/`: cp-uarm's `--frames-dir`, `frame_NNNNNNN.png`,
+   only the frames that changed) and the port's. A port without
+   `--original`, or an etalon without the original's PNGs, is said so in the
+   report.
+
+The output: one line per etalon on stdout, and in `OUT` (default
+`edge-check/`) `report.md` — a table "etalon / ticks / steps (original /
+port) / matched until / first divergence (the field, was / became) / the
+original's journal before it (repeats collapsed, storage noise left out) /
+random draws / verdict" and the events of both sides — and `report.json`
+(`"format": "brighella-edge-check"`, the same per etalon, for a CI-like run).
+
+```text
+start_tavern: match — —
+tavern_buy: diverged — state step 2 (original frame 3928): the port has no such step; the original changed hero.gold 50 -> 49
+```
+
+Exit codes: 0 — every etalon matched; 3 — an etalon diverged (in meaning,
+or in frames with `--frames`); 1 — none diverged but one had no verdict (the
+port failed, no port hashes with `--frames`, no etalons); 2 — bad arguments.
