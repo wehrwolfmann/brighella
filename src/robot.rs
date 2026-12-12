@@ -116,6 +116,36 @@ fn span_in_window(span: (i32, i32), window: (i32, i32)) -> (i32, i32) {
     (span.0.max(wy), span.1.min(wy + wh))
 }
 
+/// The middle of the part of `rect` that is seen: cut to the window, to the
+/// visible span of its scrolled area (`port`) and to the rectangle of the
+/// ancestor that clips it (`area`). `None` when nothing of it is seen. The
+/// wheel over an element turns there: the middle of a row whose lower part
+/// is under the bottom of a small window lies outside the window.
+fn visible_middle(
+    rect: (i32, i32, i32, i32),
+    window: (i32, i32, i32, i32),
+    port: Option<(i32, i32)>,
+    area: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32)> {
+    let (x, y, w, h) = rect;
+    let (wx, wy, ww, wh) = window;
+    let mut left = x.max(wx);
+    let mut right = (x + w).min(wx + ww);
+    let mut top = y.max(wy);
+    let mut bottom = (y + h).min(wy + wh);
+    if let Some((pt, pb)) = port {
+        top = top.max(pt);
+        bottom = bottom.min(pb);
+    }
+    if let Some((ax, ay, aw, ah)) = area {
+        left = left.max(ax);
+        right = right.min(ax + aw);
+        top = top.max(ay);
+        bottom = bottom.min(ay + ah);
+    }
+    (right > left && bottom > top).then(|| ((left + right) / 2, (top + bottom) / 2))
+}
+
 /// Why a `reachable` target fails: out of view, and no scroll bar of the
 /// window brings it in (`tried` — the bars moved in vain), so only the mouse
 /// wheel gets there; `area` — the list that clips it, when the tree has one.
@@ -7885,11 +7915,38 @@ impl Run<'_> {
             Action::Scroll {
                 target, notches, ..
             } => {
-                let (node, _) = found!(self.wait_for(target, false, s.timeout));
+                let (node, ctx) = found!(self.wait_for(target, false, s.timeout));
                 let Some((x, y, w, h)) = self.s.at.extents(&node) else {
                     return Outcome::Fail(format!("{} has no place on screen", node.short()));
                 };
-                self.scroll_at(node.short(), (x + w / 2, y + h / 2), *notches, settle)
+                // The middle of the part in view: the element may stand
+                // partly under the edge of its area or of the window.
+                let win = self.s.windows().into_iter().find(|win| {
+                    if ctx.is_empty() {
+                        win.main
+                    } else {
+                        win.title == ctx
+                    }
+                });
+                let at = match win.and_then(|win| self.s.placed(&node, &win)) {
+                    Some(p) => match visible_middle(
+                        p.rect,
+                        p.window,
+                        p.port,
+                        p.area.as_ref().map(|(_, r)| *r),
+                    ) {
+                        Some(at) => at,
+                        None => {
+                            return Outcome::Fail(format!(
+                                "nothing of {} is in view to turn the wheel over ({})",
+                                node.short(),
+                                p.brief()
+                            ))
+                        }
+                    },
+                    None => (x + w / 2, y + h / 2),
+                };
+                self.scroll_at(node.short(), at, *notches, settle)
             }
             Action::ClickAt { .. }
             | Action::Remember { .. }
@@ -11336,6 +11393,38 @@ mod tests {
         assert!(!window_clips_flat_item((900, 900, 200, 40), win));
         // No place at all (an item hidden with visible: false).
         assert!(!window_clips_flat_item((100, 900, 0, 0), win));
+    }
+
+    #[test]
+    fn the_wheel_turns_over_the_part_in_view() {
+        let win = (0, 0, 1366, 700);
+        // Wholly in view: its middle.
+        assert_eq!(
+            visible_middle((251, 300, 800, 62), win, None, None),
+            Some((651, 331))
+        );
+        // Its lower part under the bottom of the window: the middle of the
+        // 14 px that are seen, not 717 (below the window).
+        assert_eq!(
+            visible_middle((251, 686, 800, 62), win, Some((75, 700)), None),
+            Some((651, 693))
+        );
+        // Cut by the visible span of its area and by the clipping ancestor.
+        assert_eq!(
+            visible_middle(
+                (251, 50, 800, 62),
+                win,
+                Some((75, 700)),
+                Some((0, 75, 1366, 625))
+            ),
+            Some((651, 93))
+        );
+        // Nothing of it is seen.
+        assert_eq!(
+            visible_middle((251, 780, 800, 62), win, Some((75, 700)), None),
+            None
+        );
+        assert_eq!(visible_middle((1400, 300, 80, 20), win, None, None), None);
     }
 
     #[test]

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `scroll` (over an element of the tree) turns the wheel over the middle of
+  the part of it in view — cut to the window, to its scrolled area and to
+  the ancestor that clips it — not over its whole middle: a row whose lower
+  part is under the bottom of a 700 px window had its middle below the
+  window, and the step failed with "the wheel point … is outside every app
+  window". Nothing of it in view fails the step with its place.
 - `[[stand.file]]` may copy a package file of this machine on the ordinary
   stand too: `from = "/usr/lib/…"` or `"/usr/share/…"` (no `..`), read as it
   is there — Wine's own `aero.msstyles` for a Windows style import, without
