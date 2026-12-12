@@ -18,7 +18,10 @@
 //!   file, and compares every run with the recording itself: "match" or the
 //!   first tick whose frame differs;
 //! * `compare`: the same comparison of a playthrough and any hashes file
-//!   (another runtime — a port of the game — writes the same form).
+//!   (another runtime — a port of the game — writes the same form). With the
+//!   frames of both sides (`frame_NNNN.png` folders) it also saves the first
+//!   differing frame of each and a picture of the differing pixels, and it names
+//!   the last key before that tick — where a person starts looking.
 //!
 //! The comparison and the file reading are pure functions with tests here;
 //! the display, the window and the processes are the outer shell.
@@ -221,9 +224,25 @@ pub struct Recording {
     pub ticks: usize,
     pub events: usize,
     pub nudges: usize,
+    /// The key events (nudges left out), in file order.
+    pub keys: Vec<KeyEvent>,
     pub meta: BTreeMap<String, String>,
     /// The hash of every frame 0 … ticks-1 (empty: the file has none).
     pub frames: Vec<String>,
+}
+
+/// A recorded key: the tick it reached the game on, the key's name (or code)
+/// and `press` / `release` / `tap`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub tick: usize,
+    pub key: String,
+    pub action: String,
+}
+
+/// The last key on or before tick `k`.
+pub fn last_key_before(keys: &[KeyEvent], k: usize) -> Option<&KeyEvent> {
+    keys.iter().filter(|e| e.tick <= k).max_by_key(|e| e.tick)
 }
 
 impl Recording {
@@ -332,6 +351,23 @@ pub fn parse_recording(text: &str) -> Result<Recording, String> {
             .into(),
         ticks,
         events: events.len() - nudges,
+        keys: events
+            .iter()
+            .filter(|e| e.get("action").and_then(Value::as_str) != Some("nudge"))
+            .map(|e| KeyEvent {
+                tick: e.get("tick").and_then(Value::as_u64).unwrap_or(0) as usize,
+                key: match e.get("key") {
+                    Some(Value::String(k)) => k.clone(),
+                    Some(k) => k.to_string(),
+                    None => String::new(),
+                },
+                action: e
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("press")
+                    .to_string(),
+            })
+            .collect(),
         nudges,
         meta,
         frames,
@@ -378,6 +414,46 @@ pub fn compare(recorded: &[String], run: &[String]) -> Outcome {
     }
 }
 
+/// The name of frame `tick` in a frames folder (midp-rt's and jrt's
+/// `--frames-dir`: frame i is the screen after tick i).
+pub fn frame_file(tick: usize) -> String {
+    format!("frame_{tick:04}.png")
+}
+
+/// Saves frame `tick` of both sides into `out` (`tick_NNNN_recorded.png`,
+/// `tick_NNNN_run.png`) and the pixels that differ (`tick_NNNN_diff.png`: the
+/// recorded frame greyed, differing pixels red). Bit for bit: any change of a
+/// channel counts. Returns the line for the report.
+pub fn divergence_pictures(
+    tick: usize,
+    recorded_frames: &Path,
+    run_frames: &Path,
+    out: &Path,
+) -> Result<String, String> {
+    use crate::visual_compare as vc;
+    let rec = vc::load(&recorded_frames.join(frame_file(tick)))?;
+    let run = vc::load(&run_frames.join(frame_file(tick)))?;
+    let p = vc::Params {
+        pixel_threshold: 0,
+        tolerance: 0.0,
+        mask: Vec::new(),
+    };
+    let v = vc::compare(&run, &rec, &p);
+    vc::save(&rec, &out.join(format!("tick_{tick:04}_recorded.png")))?;
+    vc::save(&run, &out.join(format!("tick_{tick:04}_run.png")))?;
+    vc::save(&v.diff, &out.join(format!("tick_{tick:04}_diff.png")))?;
+    let at = match v.bbox {
+        Some(b) => format!(" in {}x{} at {},{}", b.w, b.h, b.x, b.y),
+        None => String::new(),
+    };
+    Ok(format!(
+        "frame {tick}: {} of {} pixels differ{at}; pictures in {}",
+        v.differing,
+        v.compared,
+        out.display()
+    ))
+}
+
 fn short(h: &str) -> &str {
     &h[..h.len().min(16)]
 }
@@ -413,7 +489,7 @@ pub fn outcome_line(run: usize, o: &Outcome) -> String {
 pub const USAGE: &str = "\
 usage: <robot> playthrough record --script FILE --out PLAYTHROUGH [--game FILE] [--runtime FACTS] [--log-dir DIR]
        <robot> playthrough replay PLAYTHROUGH [--times N] [--out DIR] [--runtime FACTS]
-       <robot> playthrough compare PLAYTHROUGH HASHES";
+       <robot> playthrough compare PLAYTHROUGH HASHES [--frames-recorded DIR --frames-run DIR [--out DIR]]";
 
 /// `<robot> playthrough …`: returns the exit code (0 — done / every run
 /// matched; 1 — the runtime or the display failed; 2 — bad arguments; 3 — a
@@ -525,7 +601,7 @@ fn run_cli(args: &[String]) -> Result<i32, String> {
             replay(&rt, &file, times.max(1), &out)
         }
         "compare" => {
-            let o = opts(rest, &[])?;
+            let o = opts(rest, &["frames-recorded", "frames-run", "out"])?;
             let [file, hashes] = o.positional.as_slice() else {
                 return Err("compare: a playthrough and a hashes file".into());
             };
@@ -533,11 +609,39 @@ fn run_cli(args: &[String]) -> Result<i32, String> {
             let run = read_recording(Path::new(hashes))?;
             let out = compare(&rec.frames, &run.frames);
             println!("{}", outcome_line(1, &out));
-            Ok(if matches!(out, Outcome::Match { .. }) {
-                0
-            } else {
-                3
-            })
+            let Outcome::Diverged { tick, got, .. } = &out else {
+                return Ok(0);
+            };
+            if let Some(why) = run.meta.get("stopped") {
+                println!("  the run stopped: {}", why.lines().next().unwrap_or(""));
+            }
+            match last_key_before(&rec.keys, *tick) {
+                Some(k) => println!(
+                    "  last key before it: tick {} {} {} ({} ticks earlier)",
+                    k.tick,
+                    k.key,
+                    k.action,
+                    tick - k.tick
+                ),
+                None => println!("  no key was pressed before it"),
+            }
+            match (o.named.get("frames-recorded"), o.named.get("frames-run")) {
+                (Some(a), Some(b)) if !got.is_empty() => {
+                    let dir = o
+                        .named
+                        .get("out")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| Path::new(hashes).with_extension("diverged"));
+                    match divergence_pictures(*tick, Path::new(a), Path::new(b), &dir) {
+                        Ok(line) => println!("  {line}"),
+                        Err(e) => println!("  no pictures: {e}"),
+                    }
+                }
+                (None, None) => {}
+                (Some(_), Some(_)) => {}
+                _ => return Err("compare: give both --frames-recorded and --frames-run".into()),
+            }
+            Ok(3)
         }
         "-h" | "--help" => Err(String::new()),
         other => Err(format!("unknown playthrough command {other}")),
@@ -958,6 +1062,47 @@ mod tests {
         assert_eq!(det.scheduler, "det-v1");
         assert_eq!(r.frames, v(&["a", "a", "b", "b", "b"]));
         assert_eq!(r.meta.get("clock").map(String::as_str), Some("fixed"));
+    }
+
+    #[test]
+    fn the_keys_are_read_and_the_last_one_before_a_tick_is_found() {
+        let r = parse_recording(DOC).unwrap();
+        assert_eq!(
+            r.keys,
+            vec![KeyEvent {
+                tick: 1,
+                key: "FIRE".into(),
+                action: "press".into()
+            }]
+        );
+        assert_eq!(last_key_before(&r.keys, 0), None);
+        assert_eq!(last_key_before(&r.keys, 4).map(|k| k.tick), Some(1));
+    }
+
+    #[test]
+    fn the_first_differing_frame_is_saved_with_its_difference() {
+        use crate::visual_compare as vc;
+        let dir = std::env::temp_dir().join(format!("brighella-pt-pics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pic = |px: [u8; 4]| vc::Rgba {
+            width: 4,
+            height: 3,
+            data: px.repeat(12),
+        };
+        let mut run = pic([0, 0, 0, 255]);
+        run.data[4 * 5..4 * 5 + 4].copy_from_slice(&[255, 255, 255, 255]); // pixel (1, 1)
+        vc::save(&pic([0, 0, 0, 255]), &dir.join("rec").join(frame_file(7))).unwrap();
+        vc::save(&run, &dir.join("run").join(frame_file(7))).unwrap();
+        let line =
+            divergence_pictures(7, &dir.join("rec"), &dir.join("run"), &dir.join("out")).unwrap();
+        assert!(
+            line.contains("1 of 12 pixels differ in 1x1 at 1,1"),
+            "{line}"
+        );
+        for f in ["recorded", "run", "diff"] {
+            assert!(dir.join("out").join(format!("tick_0007_{f}.png")).is_file());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

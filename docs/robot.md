@@ -1913,6 +1913,7 @@ to it). The recording window must write `{file}` when it gets SIGTERM.
         [--runtime FACTS] [--log-dir DIR]
 <robot> playthrough replay PLAYTHROUGH [--times N] [--out DIR] [--runtime FACTS]
 <robot> playthrough compare PLAYTHROUGH HASHES
+        [--frames-recorded DIR --frames-run DIR [--out DIR]]
 ```
 
 **record** raises an X display of its own (Xvfb, and the first window
@@ -1956,6 +1957,35 @@ or `run N: diverged at tick K — expected … got …` (or "the run ended befor
 it"). The summary counts the runs and the distinct frame sequences among
 them; `<out>/report.txt` keeps it. **compare** does the same for a hashes
 file made by anything else — a port of the game writing the same form.
+
+**Comparing a port.** A port of the game (for Arlecchino: a J2ME game
+translated to Rust, replayed by its `trace --playthrough` under the same
+scheduler rules) writes its frame hashes in the playthrough's form, and
+`compare` tells where it parts from the recording. When it does, the report
+also says what a person looks at first:
+
+```text
+run 1: diverged at tick 533 — expected 0210b925fab932db got db1999518d7e702e
+  last key before it: tick 521 RIGHT press (12 ticks earlier)
+  frame 533: 366 of 76800 pixels differ in 139x6 at 45,225; pictures in …/diverged
+```
+
+* `the run stopped: …` — the hashes file says why the run ended early
+  (`meta.stopped`, e.g. a construct the port does not have yet);
+* `last key before it` — the last recorded key on or before that tick (the
+  first frame that differs is often a few ticks after a key);
+* with the frames of both sides (`--frames-recorded`, `--frames-run`: folders
+  of `frame_NNNN.png`, frame *i* being the screen after tick *i* — what
+  midp-rt's and the port's `--frames-dir` write) it saves
+  `tick_K_recorded.png`, `tick_K_run.png` and `tick_K_diff.png` (the recorded
+  frame greyed, the differing pixels red) into `--out` (default
+  `<HASHES>.diverged/`). The comparison is bit for bit: any changed channel
+  counts.
+
+Arlecchino's `arlecchino port-check GAME.jar --playthrough FILE --port-bin
+TRACE` does the whole chain in one command (the reference, the port's
+replay, this comparison and the pictures); `compare` is the piece the robot
+owns, for any runtime that writes the form.
 
 Exit codes: 0 — recorded / every run matched; 1 — the display, the window or
 the runtime failed (no playthrough, no hashes); 2 — bad arguments, a bad

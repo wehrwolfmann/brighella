@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `playthrough compare` names the last recorded key before the first
+  differing tick and, when the run's hashes file says so, why the run
+  stopped early; with `--frames-recorded DIR --frames-run DIR` it saves the
+  differing frame of both sides and a picture of the differing pixels
+  (`--out`). For comparing a port of a game with the original's recording.
 - `playthrough record|replay|compare`: playthroughs of games. `record` plays
   a robot script of keys with XTest into the application's recording window
   on an X display of its own (with a window manager, so the window takes the
