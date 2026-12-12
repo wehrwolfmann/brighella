@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `playthrough record|replay|compare`: playthroughs of games. `record` plays
+  a robot script of keys with XTest into the application's recording window
+  on an X display of its own (with a window manager, so the window takes the
+  keys) and stops it; `replay` runs the application's headless replay N
+  times and compares every run with the recording, frame by frame, naming
+  the first tick that differs; `compare` does that for any hashes file. How
+  to record and replay is a fact of the application:
+  `App::playthrough_runtime`, or `--runtime FACTS.toml` for the `brighella`
+  binary.
 - `scroll` (over an element of the tree) turns the wheel over the middle of
   the part of it in view — cut to the window, to its scrolled area and to
   the ancestor that clips it — not over its whole middle: a row whose lower

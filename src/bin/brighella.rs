@@ -6,6 +6,10 @@ use std::path::Path;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Playthroughs drive a runtime of their own (`--runtime FACTS.toml`), not a window binary.
+    if args.first().map(String::as_str) == Some("playthrough") {
+        std::process::exit(brighella::playthrough::main(&args[1..]));
+    }
     let window = args
         .iter()
         .enumerate()
@@ -22,6 +26,7 @@ fn main() {
             eprintln!("brighella: --window PATH is required (the application's window binary)");
         }
         eprintln!("usage: brighella --window PATH [--scenario FILE | --all[=DIR]] [OPTIONS]");
+        eprintln!("       brighella playthrough (record|replay|compare) ... --runtime FACTS.toml");
         std::process::exit(2);
     };
     let exe = Path::new(&window)

@@ -180,6 +180,14 @@ pub trait App: Sync + Send {
     fn card_picture_sources(&self, _dirs: &StandDirs, _card_id: &str) -> Vec<PathBuf> {
         Vec::new()
     }
+
+    /// `playthrough record` / `replay`: how the application's runtime records
+    /// a playthrough of a game in a window and replays it headless (command
+    /// lines, the window's name, the keysyms of its keys). `None`: the
+    /// application has none; a `--runtime FACTS.toml` then gives them.
+    fn playthrough_runtime(&self) -> Option<crate::playthrough::Runtime> {
+        None
+    }
 }
 
 /// An application with no hooks: just a window binary. What the `brighella`

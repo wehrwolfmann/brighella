@@ -1872,3 +1872,98 @@ on_screen = true
 `on_screen` judges only on the stand (the free area of a live session is not
 known) and not together with `gone`.
 
+
+## Playthroughs of games: `playthrough`
+
+A game is checked by what it shows, frame by frame, for the same input. A
+**playthrough** is a recorded run: every key, with the LOGICAL tick (frame)
+on which it reached the game — not a moment of wall time — and the hash of
+every frame the run showed. Replaying it gives the game the same keys on the
+same ticks; if the runtime is deterministic, the frames are the same, and the
+first frame that is not names the place where two runs (or the original and
+a port of the game) part.
+
+The robot does not know how a game runtime records or replays. The
+application gives it the facts — `App::playthrough_runtime` in a project's
+own binary, or a facts file with `--runtime`:
+
+```toml
+# tools/brighella/playthrough.toml of Arlecchino (midp-rt, a J2ME runtime)
+name = "Arlecchino midp-rt"
+window_name = "^MicroEmulator$"          # xdotool search --name
+record = ["arlecchino", "run", "{game}", "--record", "{file}",
+          "--size", "240x320", "--fixed-clock"]
+replay = ["arlecchino", "replay", "{file}", "--hashes-out", "{hashes}",
+          "-o", "{dir}"]
+
+[keys]                                    # script key → X keysym of the window
+FIRE = "Return"
+SOFT_LEFT = "F1"
+SOFT_RIGHT = "F2"
+UP = "Up"
+```
+
+Placeholders: `{game}`, `{file}` (the playthrough), `{ticks}` (the script's
+tick limit, 0 — none), `{hashes}` and `{dir}` (a replay's own output),
+`{facts_dir}` (the folder of the facts file — for a runtime that lives next
+to it). The recording window must write `{file}` when it gets SIGTERM.
+
+```text
+<robot> playthrough record --script FILE --out PLAYTHROUGH [--game FILE]
+        [--runtime FACTS] [--log-dir DIR]
+<robot> playthrough replay PLAYTHROUGH [--times N] [--out DIR] [--runtime FACTS]
+<robot> playthrough compare PLAYTHROUGH HASHES
+```
+
+**record** raises an X display of its own (Xvfb, and the first window
+manager it finds — Openbox, Marco, Xfwm4, Metacity — so that the window takes
+the keyboard focus: a Java window under bare Xvfb does not take XTest keys),
+starts the runtime's recording window there, waits for the window, and plays
+the robot script with XTest, as a person would: each key goes down and up at
+its moment of wall time, counted from the window's appearance. At `end_ms` it
+sends SIGTERM to the runtime's process group, and the runtime writes the
+playthrough. Nothing appears on the live desktop. The log folder
+(`<PLAYTHROUGH>.robot/` by default) has `journal.txt` (every key move with
+its time), `runtime.log`, `xvfb.log`, `wm.log`.
+
+```toml
+# a robot script
+game = "~/J2ME/Flitzer.jar"   # --game wins
+end_ms = 20000                 # stop the recording 20 s after the window appeared
+ticks = 0                      # the runtime's tick limit ({ticks}), 0 — none
+
+[[press]]
+at_ms = 2500
+key = "FIRE"                   # a name of [keys], else an X keysym
+hold_ms = 120                  # default 120
+
+[[press]]
+at_ms = 9000
+key = "RIGHT"
+hold_ms = 300
+times = 4                      # four presses …
+every_ms = 600                 # … 600 ms apart (longer than hold_ms)
+```
+
+The wall-clock moments are only how the robot plays; what the file keeps is
+the tick each key landed on, so the same script played twice may make two
+different playthroughs. Each of them must replay to its own frames.
+
+**replay** runs the runtime's replay `--times N` times (separate processes),
+each writing its frame hashes to `<out>/run-N/hashes.json`, and compares each
+run with the playthrough itself, tick by tick: `run N: match — all F frames`,
+or `run N: diverged at tick K — expected … got …` (or "the run ended before
+it"). The summary counts the runs and the distinct frame sequences among
+them; `<out>/report.txt` keeps it. **compare** does the same for a hashes
+file made by anything else — a port of the game writing the same form.
+
+Exit codes: 0 — recorded / every run matched; 1 — the display, the window or
+the runtime failed (no playthrough, no hashes); 2 — bad arguments, a bad
+script or facts file; 3 — a run diverged.
+
+The file (`"format": "midp-playthrough"`, `"version": 1`) is JSON with one
+event or frame per line; the robot reads `ticks`, `events` (a `"nudge"`
+event is a tick the runtime asked for itself, see the runtime's own
+documentation), `meta` and `frames` — the ticks on which the frame hash
+changes (`{"tick": 0, "sha256": …}` first), so a still screen costs one line.
+A reader refuses a newer version.

@@ -20,11 +20,15 @@
 //!
 //! A project with no facts of its own runs the `brighella` binary itself
 //! (`brighella --window PATH ...`).
+//!
+//! Besides the accessibility tree, the robot records and replays
+//! playthroughs of games (`<robot> playthrough …`, [`playthrough`]).
 
 pub mod app;
 pub mod desktop_entry;
 pub mod desktop_stand;
 pub mod pkg_cache;
+pub mod playthrough;
 mod robot;
 pub mod scenario;
 pub mod session_stand;
