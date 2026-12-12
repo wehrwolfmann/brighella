@@ -29,6 +29,7 @@ zbus = { version = "5", default-features = false, features = ["blocking-api", "a
 # libX11 through dlopen at call time (the desktop stand's icon window):
 # no link-time dependency on X.
 x11-dl = "2.21"
-# Screenshots and golden pictures are PNG.
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Screenshots and golden pictures are PNG; the pictures an application shows
+# (`own_pictures` reads their files) are also JPEG, GIF and WebP.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 libc = "0.2"

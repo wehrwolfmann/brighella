@@ -28,6 +28,7 @@ pub mod pkg_cache;
 mod robot;
 pub mod scenario;
 pub mod session_stand;
+pub mod stand_network;
 pub mod stand_system;
 pub mod tray;
 pub mod visual_compare;

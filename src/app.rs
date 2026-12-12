@@ -169,6 +169,17 @@ pub trait App: Sync + Send {
     fn lint_journal(&self, _language: &str, _text: &str) -> Vec<String> {
         Vec::new()
     }
+
+    /// `do = "own_pictures"`: the files the picture of the card with this
+    /// accessible id comes from — its own picture first, then the spares the
+    /// application falls back to — under the window's folders `dirs`, whether
+    /// they are on disk yet or not. Empty: the application does not know (the
+    /// card's picture is not checked against a file, and a card that looks
+    /// like another one fails, as nothing tells the source's content from a
+    /// defect).
+    fn card_picture_sources(&self, _dirs: &StandDirs, _card_id: &str) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 /// An application with no hooks: just a window binary. What the `brighella`

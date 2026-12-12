@@ -357,6 +357,154 @@ pub fn variety(img: &Rgba) -> Variety {
     }
 }
 
+// ── Fingerprints: is this the same picture, drawn at another size? ─────────
+
+/// Side of a fingerprint, cells.
+pub const PRINT_SIDE: usize = 8;
+
+/// A picture's fingerprint: the mean colour of each cell of a
+/// [`PRINT_SIDE`]² grid over an area of it, RGB. Scaling, a pixel or two of
+/// shift and recompression barely move it; another picture does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Print(pub Vec<f32>);
+
+/// The fingerprint of the area `[x0, x1) × [y0, y1)` of `img` (pixels,
+/// fractional): each cell is the mean of the pixels whose centres fall in it.
+/// An area outside the picture is clamped to it.
+pub fn print_area(img: &Rgba, x0: f64, y0: f64, x1: f64, y1: f64) -> Print {
+    let (w, h) = (img.width as f64, img.height as f64);
+    let (x0, x1) = (x0.clamp(0.0, w), x1.clamp(0.0, w));
+    let (y0, y1) = (y0.clamp(0.0, h), y1.clamp(0.0, h));
+    let n = PRINT_SIDE;
+    let mut sum = vec![0f64; n * n * 3];
+    let mut cnt = vec![0u32; n * n];
+    if x1 > x0 && y1 > y0 {
+        let (cw, ch) = ((x1 - x0) / n as f64, (y1 - y0) / n as f64);
+        let (px0, px1) = (x0.floor() as u32, (x1.ceil() as u32).min(img.width));
+        let (py0, py1) = (y0.floor() as u32, (y1.ceil() as u32).min(img.height));
+        for y in py0..py1 {
+            let cy = y as f64 + 0.5;
+            if cy < y0 || cy >= y1 {
+                continue;
+            }
+            let gy = (((cy - y0) / ch) as usize).min(n - 1);
+            for x in px0..px1 {
+                let cx = x as f64 + 0.5;
+                if cx < x0 || cx >= x1 {
+                    continue;
+                }
+                let gx = (((cx - x0) / cw) as usize).min(n - 1);
+                let p = ((y * img.width + x) * 4) as usize;
+                let k = gy * n + gx;
+                for c in 0..3 {
+                    sum[k * 3 + c] += img.data[p + c] as f64;
+                }
+                cnt[k] += 1;
+            }
+        }
+    }
+    Print(
+        (0..n * n * 3)
+            .map(|i| {
+                let c = cnt[i / 3];
+                if c == 0 {
+                    0.0
+                } else {
+                    (sum[i] / c as f64) as f32
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The mean distance of two fingerprints per colour channel, 0…255.
+pub fn print_distance(a: &Print, b: &Print) -> f64 {
+    if a.0.len() != b.0.len() || a.0.is_empty() {
+        return f64::INFINITY;
+    }
+    a.0.iter()
+        .zip(&b.0)
+        .map(|(x, y)| (x - y).abs() as f64)
+        .sum::<f64>()
+        / a.0.len() as f64
+}
+
+/// How a picture fills a box of `box_w × box_h`: the part of the box it
+/// covers and the part of the picture shown there. Both are
+/// `(x0, y0, x1, y1)`, the box's in box pixels, the picture's in picture
+/// pixels.
+pub type Placement = ((f64, f64, f64, f64), (f64, f64, f64, f64));
+
+/// The ways a picture of `pic_w × pic_h` may fill a box: scaled to cover it
+/// and cut in the middle (always), and — when it fits inside — at its own
+/// size in the middle.
+pub fn placements(pic_w: u32, pic_h: u32, box_w: f64, box_h: f64) -> Vec<Placement> {
+    let (pw, ph) = (pic_w as f64, pic_h as f64);
+    if pw <= 0.0 || ph <= 0.0 || box_w <= 0.0 || box_h <= 0.0 {
+        return Vec::new();
+    }
+    let scale = (box_w / pw).max(box_h / ph);
+    let (vw, vh) = (box_w / scale, box_h / scale);
+    let (sx, sy) = ((pw - vw) / 2.0, (ph - vh) / 2.0);
+    let mut out = vec![((0.0, 0.0, box_w, box_h), (sx, sy, sx + vw, sy + vh))];
+    if pw <= box_w && ph <= box_h {
+        let (bx, by) = ((box_w - pw) / 2.0, (box_h - ph) / 2.0);
+        out.push(((bx, by, bx + pw, by + ph), (0.0, 0.0, pw, ph)));
+    }
+    out
+}
+
+/// Shrinks a rectangle `(x0, y0, x1, y1)` by `inset` of its size on every
+/// side: the edges of a drawn picture carry its frame and rounded corners.
+pub fn inset_rect(r: (f64, f64, f64, f64), inset: f64) -> (f64, f64, f64, f64) {
+    let (dx, dy) = ((r.2 - r.0) * inset, (r.3 - r.1) * inset);
+    (r.0 + dx, r.1 + dy, r.2 - dx, r.3 - dy)
+}
+
+/// How far `shown` (the box as drawn on screen) is from `pic` drawn into
+/// that box the way a frame fills it ([`placements`]); the nearest way
+/// counts. The outer `inset` of the covered part is left out.
+pub fn shown_distance(shown: &Rgba, pic: &Rgba, inset: f64) -> f64 {
+    let (bw, bh) = (shown.width as f64, shown.height as f64);
+    placements(pic.width, pic.height, bw, bh)
+        .into_iter()
+        .map(|(b, p)| {
+            let b = inset_rect(b, inset);
+            let p = inset_rect(p, inset);
+            print_distance(
+                &print_area(shown, b.0, b.1, b.2, b.3),
+                &print_area(pic, p.0, p.1, p.2, p.3),
+            )
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// A digest of a file's bytes (FNV-1a, 64 bits): two files with one digest
+/// hold one picture.
+pub fn digest(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Reads a picture file of any format `image` knows (PNG, JPEG, GIF — its
+/// first frame —, WebP), by its bytes, not its name: a cache names files
+/// after a link whose extension may lie.
+pub fn decode(path: &Path) -> Result<Rgba, String> {
+    let img = image::ImageReader::open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .with_guessed_format()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .decode()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .to_rgba8();
+    Ok(Rgba {
+        width: img.width(),
+        height: img.height(),
+        data: img.into_raw(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,5 +796,88 @@ mod tests {
             data: vec![0, 0, 0, 255, 32, 192, 64, 255, 34, 194, 66, 255],
         };
         assert_eq!(dominant_color(&three), Some([0x28, 0xc8, 0x48]));
+    }
+
+    /// A picture whose colour runs from left to right and top to bottom:
+    /// every part of it differs from every other.
+    fn gradient(w: u32, h: u32, flip: bool) -> Rgba {
+        let mut data = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let (fx, fy) = (x as f64 / w as f64, y as f64 / h as f64);
+                let a = if flip { 1.0 - fx } else { fx };
+                data.extend_from_slice(&[(a * 255.0) as u8, (fy * 255.0) as u8, 128, 255]);
+            }
+        }
+        Rgba {
+            width: w,
+            height: h,
+            data,
+        }
+    }
+
+    /// `pic` as a frame fills a `bw × bh` box: scaled to cover it, cut in
+    /// the middle (nearest pixel).
+    fn drawn_cover(pic: &Rgba, bw: u32, bh: u32) -> Rgba {
+        let ((_, _, _, _), (sx, sy, ex, ey)) =
+            placements(pic.width, pic.height, bw as f64, bh as f64)[0];
+        let mut data = Vec::new();
+        for y in 0..bh {
+            for x in 0..bw {
+                let px = (sx + (x as f64 + 0.5) / bw as f64 * (ex - sx)) as u32;
+                let py = (sy + (y as f64 + 0.5) / bh as f64 * (ey - sy)) as u32;
+                let p = ((py.min(pic.height - 1) * pic.width + px.min(pic.width - 1)) * 4) as usize;
+                data.extend_from_slice(&pic.data[p..p + 4]);
+            }
+        }
+        Rgba {
+            width: bw,
+            height: bh,
+            data,
+        }
+    }
+
+    #[test]
+    fn a_picture_drawn_smaller_and_cut_is_still_itself() {
+        let pic = gradient(1920, 1080, false);
+        let shown = drawn_cover(&pic, 288, 170);
+        assert!(shown_distance(&shown, &pic, 0.06) < 2.0);
+        // Another picture in the same box is far.
+        let other = gradient(1920, 1080, true);
+        assert!(shown_distance(&shown, &other, 0.06) > 30.0);
+    }
+
+    #[test]
+    fn a_small_picture_at_its_own_size_is_itself() {
+        let pic = gradient(100, 60, false);
+        let mut shown = solid(288, 170, [20, 30, 40, 255]);
+        for y in 0..60u32 {
+            for x in 0..100u32 {
+                let (bx, by) = (94 + x, 55 + y);
+                let d = ((by * 288 + bx) * 4) as usize;
+                let s = ((y * 100 + x) * 4) as usize;
+                shown.data[d..d + 4].copy_from_slice(&pic.data[s..s + 4]);
+            }
+        }
+        assert!(shown_distance(&shown, &pic, 0.06) < 2.0);
+    }
+
+    #[test]
+    fn placements_cover_and_pad() {
+        let p = placements(1000, 500, 300.0, 170.0);
+        assert_eq!(p.len(), 1, "a large picture only covers");
+        let (b, src) = p[0];
+        assert_eq!(b, (0.0, 0.0, 300.0, 170.0));
+        // 170/500 is the larger scale: the full height, the middle of the width.
+        assert!((src.1 - 0.0).abs() < 1e-9 && (src.3 - 500.0).abs() < 1e-9);
+        assert!(((src.2 - src.0) - 300.0 / 0.34).abs() < 1e-6);
+        assert_eq!(placements(100, 50, 300.0, 170.0).len(), 2);
+        assert!(placements(0, 50, 300.0, 170.0).is_empty());
+    }
+
+    #[test]
+    fn digest_tells_bytes_apart() {
+        assert_eq!(digest(b"abc"), digest(b"abc"));
+        assert_ne!(digest(b"abc"), digest(b"abd"));
     }
 }

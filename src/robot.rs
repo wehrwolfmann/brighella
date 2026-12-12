@@ -69,12 +69,13 @@
 //! read-only HOME and `[stand] share`; `import` (ImageMagick) for
 //! screenshots, `xdotool` for live ones.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::app::{app, env_var, DaemonRequest, WebPageHost};
@@ -1345,6 +1346,40 @@ impl Stand {
         }
         if !env.iter().any(|(k, _)| k == "XDG_SESSION_TYPE") {
             env.push(("XDG_SESSION_TYPE".into(), "x11".into()));
+        }
+        // `[stand.network]`: every connection of the window through the
+        // stand's proxy, which holds back and cuts those to the slow hosts.
+        if let Some(net) = &config.network {
+            let log = out.join("network.log");
+            let port = crate::stand_network::start(net.clone(), log.clone())?;
+            let url = format!("http://127.0.0.1:{port}");
+            for k in [
+                "HTTPS_PROXY",
+                "https_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
+                env.retain(|(ek, _)| ek != k);
+                env.push((k.into(), url.clone()));
+            }
+            for k in ["NO_PROXY", "no_proxy"] {
+                env.retain(|(ek, _)| ek != k);
+                env.push((k.into(), "localhost,127.0.0.1".into()));
+            }
+            notes.push(format!(
+                "network: through the stand's proxy {url}; {} wait {:.1} s, {:.0} % dropped, {:.0} % cut half-way (log {})",
+                if net.slow.is_empty() {
+                    "every host".to_string()
+                } else {
+                    net.slow.join(", ")
+                },
+                net.delay,
+                net.drop * 100.0,
+                net.cut * 100.0,
+                log.display()
+            ));
         }
 
         // `[[stand.hold_lock]]`: taken now, before the window exists; a
@@ -6536,6 +6571,240 @@ impl Run<'_> {
         }
     }
 
+    /// `own_pictures`: within the step's timeout every card on screen shows
+    /// its own picture, and no two items one picture
+    /// (`sc::judge_own_pictures`). Looked at again every second and a half:
+    /// pictures arrive one by one, and one may stand in the wrong card for a
+    /// moment while the grid is refilled.
+    fn own_pictures(&mut self, s: &Step) -> Outcome {
+        let Action::OwnPictures {
+            target,
+            size,
+            part,
+            waiting,
+            flat,
+            alike: near,
+        } = &s.action
+        else {
+            return Outcome::Fail("not an own_pictures step".into());
+        };
+        let (part, flat, near) = (*part, *flat, *near);
+        // The outer share of a picture box left out of the fingerprints: its
+        // frame, rounded corners and badges on the edge.
+        const INSET: f64 = 0.06;
+        let slug = sc::file_slug(self.step_no, &s.label);
+        let tmp = self.out.join(format!("{slug}-screen.png"));
+        // Decoded files by path, kept while their size and time stay.
+        type Decoded = (u64, std::time::SystemTime, Rc<visual_compare::Rgba>, u64);
+        let mut files: HashMap<PathBuf, Decoded> = HashMap::new();
+        let t0 = Instant::now();
+        let mut looks = 0;
+        loop {
+            looks += 1;
+            // Only cards wholly in view: one cut by the edge of its scrolled
+            // area (the last row above the page buttons) is SHOWING too, and
+            // its rectangle would cut out whatever covers its hidden part.
+            let win = self.s.windows().into_iter().find(|w| w.main);
+            let nodes = self.s.at.walk(&self.s.main(), true);
+            let mut clipped = 0;
+            // The visible span of the grid, found once a look: `placed` walks
+            // the whole window, and doing that for every card made one look of
+            // a store page last tens of seconds. All cards of the size asked
+            // for sit in one scrolled grid; the side panel's rows are smaller.
+            let mut view: Option<Option<(i32, i32)>> = None;
+            let seen: Vec<sc::Seen> = nodes
+                .iter()
+                .map(|n| {
+                    let mut shown = n.shown;
+                    // Only a card's own rectangle is used: every other node is
+                    // left without asking the bus for it.
+                    let card = target.matches(&n.role, &n.name, "", "");
+                    let rect = if card { self.s.at.extents(n) } else { None };
+                    let sized = rect.is_some_and(|(_, _, w, h)| size.check(w, h).is_empty());
+                    if shown && sized {
+                        if let (Some(win), Some((_, y, _, h))) = (&win, rect) {
+                            let find = || {
+                                self.s.placed(n, win).and_then(|p| {
+                                    p.port.or(Some((p.window.1, p.window.1 + p.window.3)))
+                                })
+                            };
+                            // Without a size every matching row counts, and
+                            // rows of other areas have spans of their own.
+                            let span = if size.is_empty() {
+                                find()
+                            } else {
+                                *view.get_or_insert_with(find)
+                            };
+                            if span.is_some_and(|(top, bottom)| y < top - 2 || y + h > bottom + 2) {
+                                shown = false;
+                                clipped += 1;
+                            }
+                        }
+                    }
+                    sc::Seen {
+                        depth: n.depth,
+                        role: n.role.clone(),
+                        name: n.name.clone(),
+                        id: n.id.clone(),
+                        rect,
+                        shown,
+                    }
+                })
+                .collect();
+            let t_tree = t0.elapsed();
+            let boxes = sc::card_boxes(&seen, target, size, part, waiting);
+            if boxes.is_empty() {
+                if t0.elapsed() >= s.timeout {
+                    return Outcome::Fail(format!("no {} on screen to judge", target.describe()));
+                }
+                std::thread::sleep(Duration::from_millis(1500));
+                continue;
+            }
+            let screen = match self.capture_screen(&tmp) {
+                Ok(p) => p,
+                Err(e) => return Outcome::Fail(format!("no screenshot: {e}")),
+            };
+            let mut crops: Vec<Option<visual_compare::Rgba>> = Vec::new();
+            let mut cards: Vec<sc::OwnCard> = Vec::new();
+            let mut pics: Vec<Vec<Rc<visual_compare::Rgba>>> = Vec::new();
+            for b in &boxes {
+                let crop = (!b.waiting)
+                    .then(|| {
+                        visual_compare::crop(
+                            &screen,
+                            visual_compare::Rect {
+                                x: b.rect.0 as i64,
+                                y: b.rect.1 as i64,
+                                w: b.rect.2 as i64,
+                                h: b.rect.3 as i64,
+                            },
+                        )
+                        .ok()
+                    })
+                    .flatten();
+                let shown = match &crop {
+                    None if b.waiting => sc::Shown::Waiting,
+                    None => sc::Shown::Empty,
+                    Some(c) if visual_compare::flat_share(c) >= flat => sc::Shown::Empty,
+                    Some(_) => sc::Shown::Picture,
+                };
+                let named = if b.id.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    app().card_picture_sources(&self.dirs, &b.id)
+                };
+                let mut sources = Vec::new();
+                let mut own_pics = Vec::new();
+                for f in &named {
+                    let Ok(meta) = std::fs::metadata(f) else {
+                        continue;
+                    };
+                    let stamp = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    let fresh = files
+                        .get(f)
+                        .is_some_and(|(len, t, _, _)| *len == meta.len() && *t == stamp);
+                    if !fresh {
+                        let Ok(pic) = visual_compare::decode(f) else {
+                            continue;
+                        };
+                        let digest = std::fs::read(f)
+                            .map(|b| visual_compare::digest(&b))
+                            .unwrap_or(0);
+                        files.insert(f.clone(), (meta.len(), stamp, Rc::new(pic), digest));
+                    }
+                    let (_, _, pic, digest) = &files[f];
+                    sources.push(sc::OwnSource {
+                        file: f.to_string_lossy().into_owned(),
+                        digest: *digest,
+                    });
+                    own_pics.push(pic.clone());
+                }
+                cards.push(sc::OwnCard {
+                    name: b.name.clone(),
+                    id: b.id.clone(),
+                    shown,
+                    known: !named.is_empty(),
+                    sources,
+                });
+                crops.push(crop);
+                pics.push(own_pics);
+            }
+            let t_files = t0.elapsed();
+            let prints: Vec<Option<visual_compare::Print>> = crops
+                .iter()
+                .map(|c| {
+                    c.as_ref().map(|c| {
+                        let r = visual_compare::inset_rect(
+                            (0.0, 0.0, c.width as f64, c.height as f64),
+                            INSET,
+                        );
+                        visual_compare::print_area(c, r.0, r.1, r.2, r.3)
+                    })
+                })
+                .collect();
+            let verdict = sc::judge_own_pictures(
+                &cards,
+                near,
+                |i, j, k| match &crops[i] {
+                    Some(c) => visual_compare::shown_distance(c, &pics[j][k], INSET),
+                    None => f64::INFINITY,
+                },
+                |i, k| match (&prints[i], &prints[k]) {
+                    (Some(a), Some(b)) => visual_compare::print_distance(a, b),
+                    _ => f64::INFINITY,
+                },
+            );
+            self.drv.log(format!(
+                "own_pictures: look {looks}: tree {:.1} s, files {:.1} s, judged {:.1} s",
+                t_tree.as_secs_f64(),
+                t_files.as_secs_f64(),
+                t0.elapsed().as_secs_f64()
+            ));
+            let summary = format!(
+                "{} × {} wholly in view after {:.0} s ({looks} looks, {clipped} cut by the view's edge not judged): {} show their own picture, {} without files named by {}",
+                cards.len(),
+                target.describe(),
+                t0.elapsed().as_secs_f64(),
+                verdict.own,
+                verdict.unknown,
+                app().name()
+            );
+            let notes = if verdict.notes.is_empty() {
+                String::new()
+            } else {
+                format!("; NOTE (not a defect): {}", verdict.notes.join("; "))
+            };
+            if verdict.bad.is_empty() {
+                return Outcome::Pass(format!("{summary}{notes}"));
+            }
+            if t0.elapsed() >= s.timeout {
+                // The pictures of the failed cards, as they were on screen.
+                let mut kept = Vec::new();
+                for (k, c) in crops.iter().enumerate() {
+                    let me = if cards[k].id.trim().is_empty() {
+                        format!("\"{}\"", cards[k].name)
+                    } else {
+                        format!("\"{}\" (id {})", cards[k].name, cards[k].id)
+                    };
+                    let failed = verdict.bad.iter().any(|l| l.starts_with(&me));
+                    if let (Some(c), true) = (c, failed) {
+                        kept.push(self.keep(&slug, &format!("card-{k}"), c));
+                    }
+                }
+                let kept = if kept.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (see {})", kept.join(", "))
+                };
+                return Outcome::Fail(format!(
+                    "{summary}; {}{kept}{notes}",
+                    verdict.bad.join("; ")
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    }
+
     /// An area of the stand's screen, now.
     fn area_picture(
         &self,
@@ -7344,6 +7613,7 @@ impl Run<'_> {
                 waiting,
                 flat,
             } => self.pictures(s, target, size, *part, waiting, *flat),
+            Action::OwnPictures { .. } => self.own_pictures(s),
             Action::Unique { target, size } => {
                 // The whole page: one item twice is a defect wherever it sits.
                 let seen = self.seen(false);
