@@ -98,7 +98,8 @@ live session.
 
 Everything in detail is in [docs/robot.md](docs/robot.md): how to run it, how
 to write scenarios, how stands and picture comparison work, and what the exit
-codes mean.
+codes mean. The automatic player for J2ME games is described in
+[docs/autoplay.md](docs/autoplay.md).
 
 ## License
 

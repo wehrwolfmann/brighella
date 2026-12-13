@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- `autoplay`: an automatic player for J2ME games that plays for hours without
+  a person (Go-Explore). On an Arlecchino port it forks the deterministic run
+  at a tick into many branches of keys, reads the port's statics through a
+  probe generated from its sources, and keeps an archive of cells (tuples of
+  expressions from the game file: map, tile, quests…) with the shortest key
+  path to each. The end of the game is an expression; paths are exported as
+  the next chapter `pN.json` and kept only if `arlecchino check-chapters`
+  replays them in the original. Two more goals: `goal = "coverage"` (new code
+  of the port: coverage sites in every method and branch, a report of methods
+  never run and stubs reached, `witness --site` for a recording that reaches
+  a site) and `mode = "original"` (no port: midp-rt runs with the state
+  observer). Hints in a file (`prefer`, `avoid`, `macro`), reports in
+  `ХОД.md` / `ход.json`, and a systemd --user service that plays a queue of
+  games (installed, not enabled, by `autoplay install-service`). See
+  docs/autoplay.md.
 - `j2me-check`: J2ME games and their ports in one command. For a corpus
   (`~/.config/brighella/j2me-corpus.toml`, outside git): Arlecchino's
   `decompile` (once), `port-rust` with readable names and without, both

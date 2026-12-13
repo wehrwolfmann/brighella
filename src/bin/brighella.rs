@@ -18,6 +18,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("j2me-check") {
         std::process::exit(brighella::j2me::main(&args[1..]));
     }
+    // An automatic player of J2ME games (Go-Explore on a port, or on the original).
+    if args.first().map(String::as_str) == Some("autoplay") {
+        std::process::exit(brighella::autoplay::main(&args[1..]));
+    }
     let window = args
         .iter()
         .enumerate()

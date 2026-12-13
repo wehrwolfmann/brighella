@@ -28,6 +28,7 @@
 //! their recordings and scouts new games (`<robot> j2me-check …`, [`j2me`]).
 
 pub mod app;
+pub mod autoplay;
 pub mod desktop_entry;
 pub mod desktop_stand;
 pub mod j2me;
