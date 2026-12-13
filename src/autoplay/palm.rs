@@ -105,8 +105,8 @@ fn d_python() -> String {
 
 /// The actions a game file may name (`[[action]] keys = [...]`); `hold` is
 /// the action's argument range (radius, frames, answer number).
-pub const ACTION_NAMES: [&str; 10] = [
-    "walk", "far", "npc", "answer", "done", "wait", "key", "get", "rest", "spell",
+pub const ACTION_NAMES: [&str; 11] = [
+    "walk", "far", "npc", "answer", "done", "wait", "key", "get", "rest", "spell", "door",
 ];
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -732,6 +732,7 @@ pub fn default_actions() -> Vec<(String, [i32; 2], f64)> {
         ("walk".into(), [1, 4], 6.0),
         ("far".into(), [5, 12], 4.0),
         ("npc".into(), [1, 6], 3.0),
+        ("door".into(), [0, 0], 2.0),
         ("answer".into(), [1, 3], 1.0),
         ("get".into(), [0, 0], 0.5),
         ("rest".into(), [0, 0], 0.3),
@@ -854,8 +855,10 @@ fn play_action(m: &mut Machine, l: &Look, mv: &Moves, rng: &mut Rng) -> Result<S
     }
     if i >= mv.actions.len() {
         let mut out = vec![];
+        let mut cur = l.clone();
         for s in &mv.macros[i - mv.actions.len()].1 {
-            out.push(play_step(m, l, s)?);
+            out.push(play_step(m, &cur, s)?);
+            cur = m.look()?;
         }
         return Ok(format!("macro: {}", out.join("; ")));
     }
@@ -908,6 +911,15 @@ fn play_action(m: &mut Machine, l: &Look, mv: &Moves, rng: &mut Rng) -> Result<S
             let n = near[(rng.next() % near.len() as u64) as usize];
             m.tap(l.tile_point(n.1, n.2), 150)?;
             Ok(format!("npc at {} {}", n.1, n.2))
+        }
+        "door" => {
+            // a door opens on the first tap and lets the hero through on the second
+            let d = [(1, 0), (-1, 0), (0, 1), (0, -1)][(rng.next() % 4) as usize];
+            let p = l.tile_point(l.x + d.0, l.y + d.1);
+            m.tap(p, 150)?;
+            let now = m.look()?;
+            m.tap(now.tile_point(l.x + d.0, l.y + d.1), 150)?;
+            Ok(format!("door {} {}", d.0, d.1))
         }
         "answer" => play_step(m, l, &Step::Answer(a.clamp(1, 3))),
         "done" => play_step(m, l, &Step::Done),

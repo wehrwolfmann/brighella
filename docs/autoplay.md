@@ -99,8 +99,9 @@ frame hashes). So:
   through the emulator's command line (`read-mem` of A5-0x7300…A5 in one
   piece, then the creature list): walk to a tile (the tap point comes from
   the camera, `etalon_macro.py`'s projection), go far in a direction, talk to
-  or hit a creature near the hero, answer a line (in a talk mostly that),
-  pick up, rest, cast, wait; after a map change it waits for the loading
+  or hit a creature near the hero, open a door and go through (two taps on a
+  tile next to the hero), answer a line (in a talk mostly that), pick up,
+  rest, cast, wait; after a map change it waits for the loading
   screen and taps DONE. A new or better cell saves a session at an exact
   frame (`until-frame N` holds the command line). The path is the emulator's
   own `--record` (every pen and key command with its frame), counted from the
@@ -130,7 +131,7 @@ port_bin = "~/build/autoplay-edge/target/release/edge-replay"
 [cells]
 fields = ["map", "x / 4", "y / 4", "level", "nz: Q[0..96]", "sum: Q[0..96] == 255"]
 finale = "Q[11] == 255"    # quest 11 "The City of Xersia": "THE CITY, AND THE LAND, IS SAVED."
-[[action]]                 # keys: walk far npc answer done wait key get rest spell
+[[action]]                 # keys: walk far npc door answer done wait key get rest spell
 keys = ["walk"]            # hold: the argument (radius, frames, answer)
 hold = [1, 4]
 weight = 6
