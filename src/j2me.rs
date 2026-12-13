@@ -1247,6 +1247,7 @@ pub fn stem_of(jar: &Path) -> String {
 
 /// What scouting found out about one jar (`scout.json`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Scout {
     pub jar: String,
     pub stem: String,
@@ -1277,6 +1278,8 @@ pub struct Scout {
     pub build: String,
     pub build_errors: usize,
     pub first_build_error: String,
+    /// Why `port-rust` failed (its last exception or error line).
+    pub port_rust_note: String,
     pub run: String,
     pub run_ticks: usize,
     pub run_distinct_frames: usize,
@@ -1499,6 +1502,17 @@ fn scout_one(
             "failed"
         }
         .into();
+        if sc.port_rust != "ok" {
+            let log = read(&crate_dir.with_extension("port-rust.log"));
+            sc.port_rust_note = log
+                .lines()
+                .rev()
+                .find(|l| {
+                    l.contains("Exception") || l.starts_with("error") || l.contains("port-rust:")
+                })
+                .map(|l| l.trim().chars().take(200).collect())
+                .unwrap_or_default();
+        }
         sc.methods = rep.methods;
         sc.methods_clean = rep.methods_clean;
         sc.todo_ai = rep.todo_ai;
@@ -1564,6 +1578,15 @@ fn scout_one(
     sc.category = category(&sc).into();
     sc.secs = t0.elapsed().as_secs_f64();
     sc
+}
+
+/// The construct a port stopped at, from port-check's "the port stopped:
+/// untranslated (api X): …" — `api X`, or the whole reason.
+pub fn first_stop_of(detail: &str) -> Option<String> {
+    let i = detail.find("untranslated (")?;
+    let rest = &detail[i + "untranslated (".len()..];
+    let end = rest.find("): ").or_else(|| rest.rfind(')'))?;
+    Some(rest[..end].to_string())
 }
 
 /// The summary of many scouted games, in Markdown.
@@ -1638,9 +1661,78 @@ pub fn scout_summary(scouts: &[Scout]) -> String {
     for (m, g) in gap.iter().take(60) {
         let _ = writeln!(out, "| `{m}` | {} |", g.len());
     }
+    // what stops a trial port first: the untranslated construct it met
+    let mut first_stop: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for s in scouts {
+        if let Some(m) = first_stop_of(&s.check_detail) {
+            first_stop.entry(m).or_default().insert(s.stem.clone());
+        }
+    }
+    let mut fs: Vec<_> = first_stop.into_iter().collect();
+    fs.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
     let _ = writeln!(
         out,
-        "\n## Every jar\n\n| jar | name | classes / KB | category | run (ticks, distinct frames) | port-rust: todo_ai (api) | build | port vs original | 3D | network | vendor |\n|---|---|---|---|---|---|---|---|---|---|---|"
+        "\n## What stops the trial port first (`the port stopped: untranslated …`)\n\n| construct | games |\n|---|---|"
+    );
+    for (m, g) in &fs {
+        let _ = writeln!(
+            out,
+            "| `{m}` | {} ({}) |",
+            g.len(),
+            g.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    // what midp-rt lacks to start a game, and why translations failed
+    let mut missing_class: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut port_fail: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for s in scouts {
+        if let Some(i) = s.run_note.find("NoClassDefFoundError: ") {
+            let c = s.run_note[i + 22..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .replace('/', ".");
+            missing_class.entry(c).or_default().insert(s.stem.clone());
+        }
+        if !s.port_rust_note.is_empty() {
+            let key: String = s
+                .port_rust_note
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(90)
+                .collect();
+            port_fail.entry(key).or_default().insert(s.stem.clone());
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\n## Classes midp-rt lacks to start the original\n\n| class | games |\n|---|---|"
+    );
+    for (c, g) in &missing_class {
+        let _ = writeln!(
+            out,
+            "| `{c}` | {} ({}) |",
+            g.len(),
+            g.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    let _ = writeln!(
+        out,
+        "\n## Why port-rust failed\n\n| reason | games |\n|---|---|"
+    );
+    for (c, g) in &port_fail {
+        let _ = writeln!(
+            out,
+            "| `{c}` | {} ({}) |",
+            g.len(),
+            g.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    let _ = writeln!(
+        out,
+        "\n## Every jar\n\n| jar | name | classes / KB | category | run (ticks, distinct frames) | port-rust: todo_ai (api) | build | port vs original | 3D | network | vendor | note |\n|---|---|---|---|---|---|---|---|---|---|---|---|"
     );
     for s in scouts {
         let check = match (s.check.as_str(), s.check_tick) {
@@ -1654,7 +1746,7 @@ pub fn scout_summary(scouts: &[Scout]) -> String {
         };
         let _ = writeln!(
             out,
-            "| {} | {} | {} / {} | **{}** | {} ({}, {}) | {} ({}) | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} / {} | **{}** | {} ({}, {}) | {} ({}) | {} | {} | {} | {} | {} | {} |",
             s.stem,
             s.midlet_name.replace('|', "/"),
             s.classes,
@@ -1670,6 +1762,11 @@ pub fn scout_summary(scouts: &[Scout]) -> String {
             s.three_d.join(","),
             s.network.join(","),
             s.vendor_api.join(","),
+            [&s.run_note, &s.port_rust_note, &s.first_build_error]
+                .into_iter()
+                .find(|x| !x.is_empty())
+                .map(|x| x.replace('|', "/"))
+                .unwrap_or_default(),
         );
     }
     out
@@ -2538,6 +2635,15 @@ mod tests {
         assert_eq!(category(&s), "needs-work");
         s.run = "failed".into();
         assert_eq!(category(&s), "no-start");
+    }
+
+    #[test]
+    fn the_construct_a_port_stopped_at_is_found() {
+        assert_eq!(
+            first_stop_of("the port has no more frames (0 of 300); untranslated (api java.lang.Thread.setPriority(int)void): Thread.currentThread().setPriority(1); —"),
+            Some("api java.lang.Thread.setPriority(int)void".into())
+        );
+        assert_eq!(first_stop_of("expected a got b"), None);
     }
 
     #[test]
