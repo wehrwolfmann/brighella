@@ -147,13 +147,14 @@ an aggregate in front: `sum:`, `nz:` (non-zero count), `max:`, `min:`, `bits:`
 **Hints** (`GAME.hints`, edited while the player runs; read every round):
 
 ```
-prefer S{64} & 0xffff >= 1      # cells where this holds are chosen more often
-avoid  SCREEN_STATE == 9        # … less often
-macro  FIRE w5 FIRE w5 FIRE     # a key sequence the branches may use
-note   the end is quest 16 "Конец" (Dusaro)
+prefer: sum: S{0..76:4} & 0xffff == 2 x1   # cells where this is larger are chosen more often (weight x1)
+avoid: SCREEN_STATE == 9                    # cells where this holds are not chosen
+macro 2: F w5 F w5 F                         # a key sequence the branches may use (weight 2)
+note: the end is quest 16 "Конец" (Dusaro)   # copied into the report
 ```
 
-(`предпочитать`, `избегать`, `приём`, `заметка` are the same in Russian.)
+(`предпочитать`, `избегать`, `приём`, `заметка` are the same in Russian; a line
+the player does not understand is listed in the report.)
 
 ## Reports
 
