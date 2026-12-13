@@ -144,6 +144,12 @@ target 3: 3 1 14            # (идти) on map 3 walk toward tile (1, 14), weig
 macro 2: tap 287 282; wait 90; answer 1; walk 18 7; tile 1 0; key up; done
 ```
 
+Mind that the operators of an expression work on every element before the
+aggregate: `nz: Q[0..96] == 0` counts the quests NOT taken (almost all), so
+as an `avoid` it forbids every cell. To avoid the state after the hero's
+death (EDGE starts over: the quests are gone) name one quest the root has:
+`avoid: Q[2] == 0`.
+
 **Etalons.** `brighella autoplay export edge.toml --cell milestones [--max N]`
 takes the shortest cell of each milestone (a new map, a quest taken or a new
 stage, a quest done, a new level, the first victory), writes the boot script
