@@ -1110,7 +1110,9 @@ impl Kit {
     }
 
     /// `arlecchino decompile JAR -o DIR` unless DIR has a `merged/` already.
-    fn decompile(&self, r: &Runner, jar: &Path, dir: &Path) -> (bool, StepEnd) {
+    /// `fast` (scouting): four jobs and no round-trip report — the merged
+    /// tree is the same, only the coverage report after it is left out.
+    fn decompile(&self, r: &Runner, jar: &Path, dir: &Path, fast: bool) -> (bool, StepEnd) {
         if dir.join("merged").is_dir() {
             return (
                 true,
@@ -1122,20 +1124,14 @@ impl Kit {
         }
         let _ = std::fs::create_dir_all(dir);
         let log = dir.with_extension("log");
-        let end = r.run(
-            &self.arl(&[
-                "decompile",
-                &s(jar),
-                "-o",
-                &s(dir),
-                "--no-metrics",
-                "-j",
-                "2",
-            ]),
-            None,
-            &[],
-            &log,
-        );
+        let mut argv = self.arl(&["decompile", &s(jar), "-o", &s(dir), "--no-metrics", "-j"]);
+        if fast {
+            argv.push("4".into());
+            argv.push("--no-roundtrip".into());
+        } else {
+            argv.push("2".into());
+        }
+        let end = r.run(&argv, None, &[], &log);
         (dir.join("merged").is_dir(), end)
     }
 
@@ -1494,7 +1490,7 @@ fn scout_one(
 
     // 3. A trial translation and build.
     let dec = dir.join("dec");
-    let (ok, end) = kit.decompile(&r, jar, &dec);
+    let (ok, end) = kit.decompile(&r, jar, &dec, true);
     sc.decompile = if ok {
         "ok"
     } else if end.timed_out {
@@ -2558,7 +2554,7 @@ fn check_corpus(
             Some(d) => expand(d),
             None => gdir.join("dec"),
         };
-        let (ok, _) = kit.decompile(&r, &jar, &dec);
+        let (ok, _) = kit.decompile(&r, &jar, &dec, false);
         let fail_all = |why: String, results: &mut Vec<RecordingResult>| {
             for p in &g.playthroughs {
                 results.push(RecordingResult {
