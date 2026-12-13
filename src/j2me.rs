@@ -123,6 +123,9 @@ pub struct ScoutOpts {
     /// Snapshots of the run kept: every this many ticks.
     #[serde(default = "default_snapshot_every")]
     pub snapshot_every: u32,
+    /// Games the summary reports on by name (parts of jar names).
+    #[serde(default)]
+    pub watch: Vec<String>,
 }
 
 impl Default for ScoutOpts {
@@ -132,6 +135,7 @@ impl Default for ScoutOpts {
             ticks: default_scout_ticks(),
             timeout_s: default_step_timeout(),
             snapshot_every: default_snapshot_every(),
+            watch: Vec::new(),
         }
     }
 }
@@ -574,6 +578,8 @@ pub struct ClassInfo {
     pub methods: BTreeSet<String>,
     /// Method references: owner, name, descriptor.
     pub calls: Vec<(String, String, String)>,
+    /// The string literals of the class (`ldc "…"`).
+    pub strings: Vec<String>,
     /// Every class named in the constant pool.
     pub classes: BTreeSet<String>,
 }
@@ -597,6 +603,7 @@ pub fn parse_class(b: &[u8]) -> Result<ClassInfo, String> {
         Class(usize),
         NameType(usize, usize),
         Ref(usize, usize),
+        Str(usize),
     }
     let mut cp = vec![Cp::None; n.max(1)];
     let mut i = 10;
@@ -620,7 +627,11 @@ pub fn parse_class(b: &[u8]) -> Result<ClassInfo, String> {
                 cp[k] = Cp::Class(u16_at(b, i)?);
                 i += 2;
             }
-            8 | 16 | 19 | 20 => i += 2,
+            8 => {
+                cp[k] = Cp::Str(u16_at(b, i)?);
+                i += 2;
+            }
+            16 | 19 | 20 => i += 2,
             9..=11 => {
                 if tag != 9 {
                     cp[k] = Cp::Ref(u16_at(b, i)?, u16_at(b, i + 2)?);
@@ -660,6 +671,7 @@ pub fn parse_class(b: &[u8]) -> Result<ClassInfo, String> {
                     c.classes.insert(s.replace('/', "."));
                 }
             }
+            Cp::Str(u) => c.strings.push(utf(*u)),
             Cp::Ref(cl, nt) => {
                 if let Some(Cp::NameType(nm, ds)) = cp.get(*nt) {
                     c.calls.push((class_name(*cl), utf(*nm), utf(*ds)));
@@ -1590,7 +1602,11 @@ pub fn first_stop_of(detail: &str) -> Option<String> {
 }
 
 /// The summary of many scouted games, in Markdown.
-pub fn scout_summary(scouts: &[Scout]) -> String {
+pub fn scout_summary(scouts: &[Scout], texts: &[Texts]) -> String {
+    let story: BTreeMap<&str, String> = texts
+        .iter()
+        .map(|t| (t.stem.as_str(), marks_cell(t)))
+        .collect();
     let mut out = String::new();
     let mut by_cat: BTreeMap<&str, Vec<&Scout>> = BTreeMap::new();
     for s in scouts {
@@ -1732,7 +1748,7 @@ pub fn scout_summary(scouts: &[Scout]) -> String {
     }
     let _ = writeln!(
         out,
-        "\n## Every jar\n\n| jar | name | classes / KB | category | run (ticks, distinct frames) | port-rust: todo_ai (api) | build | port vs original | 3D | network | vendor | note |\n|---|---|---|---|---|---|---|---|---|---|---|---|"
+        "\n## Every jar\n\n| jar | name | classes / KB | category | run (ticks, distinct frames) | port-rust: todo_ai (api) | build | port vs original | 3D | network | vendor | story signs | note |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     );
     for s in scouts {
         let check = match (s.check.as_str(), s.check_tick) {
@@ -1746,7 +1762,7 @@ pub fn scout_summary(scouts: &[Scout]) -> String {
         };
         let _ = writeln!(
             out,
-            "| {} | {} | {} / {} | **{}** | {} ({}, {}) | {} ({}) | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} / {} | **{}** | {} ({}, {}) | {} ({}) | {} | {} | {} | {} | {} | {} | {} |",
             s.stem,
             s.midlet_name.replace('|', "/"),
             s.classes,
@@ -1762,12 +1778,589 @@ pub fn scout_summary(scouts: &[Scout]) -> String {
             s.three_d.join(","),
             s.network.join(","),
             s.vendor_api.join(","),
+            story.get(s.stem.as_str()).cloned().unwrap_or_default(),
             [&s.run_note, &s.port_rust_note, &s.first_build_error]
                 .into_iter()
                 .find(|x| !x.is_empty())
                 .map(|x| x.replace('|', "/"))
                 .unwrap_or_default(),
         );
+    }
+    out
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The game's texts: signs of a story with choices
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Windows-1251, the high half (0x80 …).
+const CP1251_HIGH: [char; 64] = [
+    'Ђ', 'Ѓ', '‚', 'ѓ', '„', '…', '†', '‡', '€', '‰', 'Љ', '‹', 'Њ', 'Ќ', 'Ћ', 'Џ', 'ђ', '‘', '’',
+    '“', '”', '•', '–', '—', '?', '™', 'љ', '›', 'њ', 'ќ', 'ћ', 'џ', '\u{a0}', 'Ў', 'ў', 'Ј', '¤',
+    'Ґ', '¦', '§', 'Ё', '©', 'Є', '«', '¬', '\u{ad}', '®', 'Ї', '°', '±', 'І', 'і', 'ґ', 'µ', '¶',
+    '·', 'ё', '№', 'є', '»', 'ј', 'Ѕ', 'ѕ', 'ї',
+];
+
+fn cp1251(b: u8) -> char {
+    match b {
+        0..=0x7f => b as char,
+        0x80..=0xbf => CP1251_HIGH[(b - 0x80) as usize],
+        _ => char::from_u32(0x410 + (b - 0xc0) as u32).unwrap_or('?'),
+    }
+}
+
+/// A resource's bytes as text: UTF-8 (also Java's modified UTF-8), UTF-16
+/// (big- or little-endian, as `char` arrays and `writeChars` leave it) or
+/// Windows-1251 — whichever reads as text.
+pub fn decode_text(b: &[u8]) -> String {
+    // UTF-16: Cyrillic is 0x04xx, Latin 0x00xx — one byte of each pair is 0x00 or 0x04
+    let pairs = b.len() / 2;
+    if pairs > 8 {
+        let even = b.iter().step_by(2).filter(|x| **x == 0 || **x == 4).count();
+        let odd = b
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .filter(|x| **x == 0 || **x == 4)
+            .count();
+        let units = |be: bool| -> String {
+            let v: Vec<u16> = b
+                .chunks_exact(2)
+                .map(|c| {
+                    if be {
+                        u16::from_be_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_le_bytes([c[0], c[1]])
+                    }
+                })
+                .collect();
+            String::from_utf16_lossy(&v)
+        };
+        if even * 10 > pairs * 6 && even > odd * 2 {
+            return units(true);
+        }
+        if odd * 10 > pairs * 6 && odd > even * 2 {
+            return units(false);
+        }
+    }
+    if let Ok(t) = std::str::from_utf8(b) {
+        return t.to_string();
+    }
+    let lossy = String::from_utf8_lossy(b);
+    let bad = lossy.chars().filter(|c| *c == '\u{fffd}').count();
+    let multi = lossy
+        .chars()
+        .filter(|c| (*c as u32) >= 0x80 && *c != '\u{fffd}')
+        .count();
+    if multi > 4 * bad.max(1) {
+        return lossy.into_owned();
+    }
+    b.iter().map(|x| cp1251(*x)).collect()
+}
+
+/// The readable pieces of a text: runs between control characters with at
+/// least three letters.
+pub fn text_pieces(t: &str) -> Vec<String> {
+    t.split(|c: char| (c.is_control() && c != '\t') || c == '\u{fffd}')
+        .map(str::trim)
+        .filter(|p| p.chars().filter(|c| c.is_alphabetic()).count() >= 3)
+        .map(str::to_string)
+        .collect()
+}
+
+/// A piece of a binary resource that reads as words, not as bytes decoded
+/// by chance: mostly letters, spaces and punctuation, with two words of three
+/// letters or more in one script each, or one such long word alone.
+pub fn looks_like_text(p: &str) -> bool {
+    let n = p.chars().count();
+    let good = p
+        .chars()
+        .filter(|c| {
+            c.is_alphabetic() || *c == ' ' || ",.!?:;-—«»\"'()".contains(*c) || c.is_ascii_digit()
+        })
+        .count();
+    let words = p
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| {
+            w.chars().count() >= 3
+                && w.chars().collect::<BTreeSet<_>>().len() >= 3
+                && (w.chars().all(|c| c.is_ascii_alphabetic())
+                    || w.chars().all(|c| ('\u{400}'..='\u{4ff}').contains(&c)))
+        })
+        .count();
+    good * 10 >= n * 8 && (words >= 2 || (words == 1 && (6..=40).contains(&n) && good == n))
+}
+
+/// A sign of a story with choices, and its words (lower case; a word
+/// starting with `^` must begin a word).
+pub const STORY_MARKS: &[(&str, &str, &[&str])] = &[
+    (
+        "hero",
+        "choice of a hero / character / class / race",
+        &[
+            "выберите героя",
+            "выбор героя",
+            "выберите персонажа",
+            "выбор персонажа",
+            "выберите класс",
+            "выбор класса",
+            "выберите расу",
+            "выбор расы",
+            "выберите профессию",
+            "выберите себе",
+            "создайте героя",
+            "создание героя",
+            "создание персонажа",
+            "имя героя",
+            "^create character",
+            "^create hero",
+            "^create your hero",
+            "^choose your hero",
+            "^choose hero",
+            "^select hero",
+            "^select your hero",
+            "^choose character",
+            "^choose your character",
+            "^select character",
+            "^select your character",
+            "^choose class",
+            "^choose a class",
+            "^select class",
+            "^choose race",
+            "^select race",
+        ],
+    ),
+    (
+        "heroes",
+        "several playable heroes",
+        &[
+            "играть за ",
+            "за кого играть",
+            "играбельн",
+            "^play as ",
+            "^playable",
+            "ваши герои",
+            "ваших героев",
+            "присоединился к отряду",
+            "присоединилась к отряду",
+            "присоединяется к отряду",
+            "к вам присоедин",
+            "в ваш отряд",
+            "новый персонаж",
+            "^joins your party",
+            "^joined your party",
+            "^your heroes",
+            "^your party",
+        ],
+    ),
+    (
+        "sides",
+        "campaigns for different sides / races",
+        &[
+            "кампания за",
+            "кампании за",
+            "кампанию за",
+            "за альянс",
+            "за орду",
+            "за людей",
+            "за эльфов",
+            "за орков",
+            "за нежить",
+            "выберите сторону",
+            "выбор стороны",
+            "на чьей стороне",
+            "^choose side",
+            "^choose your side",
+            "^select side",
+            "^campaign for",
+            "^human campaign",
+            "^orc campaign",
+            "^elf campaign",
+            "^allied campaign",
+            "^axis campaign",
+            "кампания союзников",
+            "кампания германии",
+            "кампания ссср",
+        ],
+    ),
+    (
+        "class_change",
+        "change of class",
+        &[
+            "смена класса",
+            "сменить класс",
+            "смене класса",
+            "новый класс",
+            "повышение класса",
+            "^change class",
+            "^class change",
+            "^new class",
+            "^promotion",
+            "^promoted to",
+        ],
+    ),
+    (
+        "choices",
+        "choices with consequences",
+        &[
+            "ваш выбор",
+            "сделайте выбор",
+            "сделать выбор",
+            "ваше решение",
+            "последстви",
+            "^your choice",
+            "^make a choice",
+            "^choose wisely",
+            "^consequence",
+            "^your decision",
+            "если вы откажетесь",
+            "если откажешься",
+            "если согласишься",
+            "если вы согласитесь",
+            "вы предали",
+            "предать",
+            "^if you refuse",
+            "^betray",
+        ],
+    ),
+    (
+        "endings",
+        "several endings",
+        &[
+            "концовк",
+            "другой конец",
+            "плохой конец",
+            "хороший конец",
+            "^ending",
+            "^endings",
+            "^good end",
+            "^bad end",
+            "^secret end",
+        ],
+    ),
+    (
+        "unlock",
+        "opens after completing the game",
+        &[
+            "после прохождения",
+            "пройдите игру",
+            "откроется после",
+            "станет доступ",
+            "открыт новый",
+            "открыта новая",
+            "разблокир",
+            "^unlocked",
+            "^unlock ",
+            "^after completing",
+            "^complete the game",
+            "^new game+",
+            "новая игра+",
+        ],
+    ),
+];
+
+/// One sign found in a game's texts.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoryMark {
+    pub mark: String,
+    pub hits: usize,
+    /// Up to three quotes: `source: …text…`.
+    pub quotes: Vec<String>,
+}
+
+fn find_word(hay: &str, needle: &str) -> Option<usize> {
+    let (word, n) = match needle.strip_prefix('^') {
+        Some(n) => (true, n),
+        None => (false, needle),
+    };
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(n) {
+        let at = from + i;
+        let before = hay[..at].chars().next_back();
+        if !word || !before.is_some_and(char::is_alphanumeric) {
+            return Some(at);
+        }
+        from = at + n.len();
+    }
+    None
+}
+
+fn quote_around(piece: &str, at: usize) -> String {
+    let chars: Vec<(usize, char)> = piece.char_indices().collect();
+    let pos = chars.iter().position(|(i, _)| *i >= at).unwrap_or(0);
+    let start = pos.saturating_sub(50);
+    let end = (pos + 70).min(chars.len());
+    let mut q: String = chars[start..end].iter().map(|(_, c)| *c).collect();
+    q = q.split_whitespace().collect::<Vec<_>>().join(" ");
+    if start > 0 {
+        q = format!("…{q}");
+    }
+    if end < chars.len() {
+        q.push('…');
+    }
+    q
+}
+
+/// The signs in texts `(source, piece)`.
+pub fn story_marks(texts: &[(String, String)]) -> Vec<StoryMark> {
+    let mut out = Vec::new();
+    for (id, _, words) in STORY_MARKS {
+        let mut m = StoryMark {
+            mark: id.to_string(),
+            ..Default::default()
+        };
+        let mut seen = BTreeSet::new();
+        for (src, piece) in texts {
+            let low = piece.to_lowercase();
+            // quote the text as written when lower-casing kept the offsets
+            let shown = if low.len() == piece.len() {
+                piece
+            } else {
+                &low
+            };
+            for w in *words {
+                if let Some(at) = find_word(&low, w) {
+                    m.hits += 1;
+                    let q = quote_around(shown, at);
+                    if m.quotes.len() < 3 && seen.insert(q.clone()) {
+                        m.quotes.push(format!("{src}: {q}"));
+                    }
+                    break;
+                }
+            }
+        }
+        if m.hits > 0 {
+            out.push(m);
+        }
+    }
+    // several classes named in one text: a choice of class
+    let mut m = StoryMark {
+        mark: "classes".into(),
+        ..Default::default()
+    };
+    for (src, piece) in texts {
+        let low = piece.to_lowercase();
+        let named: BTreeSet<&str> = CLASS_WORDS
+            .iter()
+            .filter(|w| {
+                find_word(&low, &format!("^{w}")).is_some_and(|at| {
+                    !low[at + w.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphabetic)
+                })
+            })
+            .copied()
+            .collect();
+        if named.len() >= 3 {
+            m.hits += 1;
+            if m.quotes.len() < 3 {
+                m.quotes.push(format!("{src}: {}", quote_around(piece, 0)));
+            }
+        }
+    }
+    if m.hits > 0 {
+        out.push(m);
+    }
+    out
+}
+
+/// Character classes; three named in one text suggest a choice of class.
+pub const CLASS_WORDS: &[&str] = &[
+    "воин",
+    "маг",
+    "лучник",
+    "жрец",
+    "паладин",
+    "вор",
+    "варвар",
+    "клирик",
+    "некромант",
+    "друид",
+    "охотник",
+    "рыцарь",
+    "колдун",
+    "волшебник",
+    "разбойник",
+    "ассасин",
+    "монах",
+    "шаман",
+    "warrior",
+    "mage",
+    "archer",
+    "priest",
+    "paladin",
+    "thief",
+    "rogue",
+    "barbarian",
+    "cleric",
+    "necromancer",
+    "druid",
+    "hunter",
+    "knight",
+    "wizard",
+    "sorcerer",
+    "assassin",
+    "monk",
+    "shaman",
+];
+
+/// Every text of a jar: the string literals of its classes and its
+/// resources (images and sounds left out), in readable pieces.
+pub fn jar_texts(path: &Path) -> Result<Vec<(String, String)>, String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut z = zip::ZipArchive::new(f).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    const SKIP: &[&str] = &[
+        ".png", ".gif", ".jpg", ".jpeg", ".bmp", ".mid", ".midi", ".wav", ".amr", ".mp3", ".mmf",
+        ".ott", ".aac", ".m4a", ".3gp", ".mp4", ".m3g", ".mbac", ".mtra", ".bac",
+    ];
+    for i in 0..z.len() {
+        let Ok(mut e) = z.by_index(i) else { continue };
+        if e.is_dir() {
+            continue;
+        }
+        let name = e.name().to_string();
+        let low = name.to_lowercase();
+        if SKIP.iter().any(|x| low.ends_with(x))
+            || low.starts_with("meta-inf/") && !low.ends_with(".mf")
+        {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if e.read_to_end(&mut buf).is_err() || buf.len() > 4 << 20 {
+            continue;
+        }
+        if low.ends_with(".class") {
+            if let Ok(c) = parse_class(&buf) {
+                for st in c.strings {
+                    for p in text_pieces(&st) {
+                        out.push((name.clone(), p));
+                    }
+                }
+            }
+        } else {
+            for p in text_pieces(&decode_text(&buf)) {
+                if looks_like_text(&p) {
+                    out.push((name.clone(), p));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What the text pass found in one jar (`texts.json`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Texts {
+    pub jar: String,
+    pub stem: String,
+    pub pieces: usize,
+    /// Pieces with Cyrillic letters.
+    pub cyrillic: usize,
+    pub marks: Vec<StoryMark>,
+}
+
+pub fn texts_of(jar: &Path) -> Texts {
+    let mut t = Texts {
+        jar: s(jar),
+        stem: stem_of(jar),
+        ..Default::default()
+    };
+    if let Ok(texts) = jar_texts(jar) {
+        t.pieces = texts.len();
+        t.cyrillic = texts
+            .iter()
+            .filter(|(_, p)| p.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c)))
+            .count();
+        t.marks = story_marks(&texts);
+    }
+    t
+}
+
+/// The signs of a game in a word list for the table.
+pub fn marks_cell(t: &Texts) -> String {
+    t.marks
+        .iter()
+        .map(|m| format!("{} {}", m.mark, m.hits))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The text section of the summary: candidates by the number of signs.
+pub fn texts_summary(texts: &[Texts], watch: &[&str]) -> String {
+    let mut out = String::new();
+    let label = |id: &str| {
+        STORY_MARKS
+            .iter()
+            .find(|m| m.0 == id)
+            .map(|m| m.1)
+            .unwrap_or(if id == "classes" {
+                "three classes named in one text"
+            } else {
+                ""
+            })
+    };
+    let _ = writeln!(
+        out,
+        "\n## Story signs in the games' texts\n\nSigns: {}.\n",
+        STORY_MARKS
+            .iter()
+            .map(|m| format!("`{}` — {}", m.0, m.1))
+            .chain(std::iter::once(
+                "`classes` — three classes named in one text".to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    let mut ranked: Vec<&Texts> = texts.iter().filter(|t| !t.marks.is_empty()).collect();
+    ranked.sort_by(|a, b| {
+        b.marks
+            .len()
+            .cmp(&a.marks.len())
+            .then(
+                b.marks
+                    .iter()
+                    .map(|m| m.hits)
+                    .sum::<usize>()
+                    .cmp(&a.marks.iter().map(|m| m.hits).sum::<usize>()),
+            )
+            .then(a.stem.cmp(&b.stem))
+    });
+    let _ = writeln!(out, "### Top candidates\n");
+    for t in ranked.iter().take(25) {
+        let _ = writeln!(out, "**{}** — {}", t.stem, marks_cell(t));
+        for m in &t.marks {
+            for q in &m.quotes {
+                let _ = writeln!(
+                    out,
+                    "- {} ({}): «{}»",
+                    m.mark,
+                    label(&m.mark),
+                    q.replace('|', "/")
+                );
+            }
+        }
+        let _ = writeln!(out);
+    }
+    let _ = writeln!(
+        out,
+        "### Games asked about\n\n| game | texts (Cyrillic) | signs |\n|---|---|---|"
+    );
+    for w in watch {
+        let wl = w.to_lowercase();
+        for t in texts.iter().filter(|t| t.stem.to_lowercase().contains(&wl)) {
+            let _ = writeln!(
+                out,
+                "| {} | {} ({}) | {} |",
+                t.stem,
+                t.pieces,
+                t.cyrillic,
+                cell(&marks_cell(t))
+            );
+        }
     }
     out
 }
@@ -2163,7 +2756,8 @@ pub const USAGE: &str = "\
 usage: <robot> j2me-check [--config FILE] [--game NAME]… [--no-gate] [--no-names]
        <robot> j2me-check [--config FILE] --scout JAR… [--out DIR] [--full-3d]
        <robot> j2me-check [--config FILE] --scout-catalog CATALOG.tsv --jar-dir DIR [--out DIR]
-       <robot> j2me-check --scout-summary DIR";
+       <robot> j2me-check [--config FILE] --texts (--scout JAR… | --scout-catalog … --jar-dir DIR) [--out DIR]
+       <robot> j2me-check [--config FILE] --scout-summary DIR";
 
 struct Opts {
     config: PathBuf,
@@ -2176,6 +2770,7 @@ struct Opts {
     out: Option<PathBuf>,
     summary: Option<PathBuf>,
     full_3d: bool,
+    texts: bool,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -2190,6 +2785,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         out: None,
         summary: None,
         full_3d: false,
+        texts: false,
     };
     let mut it = args.iter().peekable();
     let mut scouting = false;
@@ -2201,6 +2797,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--no-gate" => o.no_gate = true,
             "--no-names" => o.no_names = true,
             "--full-3d" => o.full_3d = true,
+            "--texts" => o.texts = true,
             "--scout" => scouting = true,
             "--scout-catalog" => o.catalog = Some(expand(&value(a)?)),
             "--jar-dir" => o.jar_dir = Some(expand(&value(a)?)),
@@ -2281,7 +2878,24 @@ fn run(o: &Opts) -> Result<i32, String> {
                 }
             }
         }
-        let md = scout_summary(&scouts);
+        let mut texts = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut rd: Vec<_> = rd.flatten().collect();
+            rd.sort_by_key(|e| e.file_name());
+            for e in rd {
+                if let Ok(t) = std::fs::read_to_string(e.path().join("texts.json")) {
+                    if let Ok(t) = serde_json::from_str::<Texts>(&t) {
+                        texts.push(t);
+                    }
+                }
+            }
+        }
+        let cfg = load_config(o, false)?;
+        let mut md = scout_summary(&scouts, &texts);
+        if !texts.is_empty() {
+            let watch: Vec<&str> = cfg.scout.watch.iter().map(String::as_str).collect();
+            md.push_str(&texts_summary(&texts, &watch));
+        }
         let path = dir.join("summary.md");
         std::fs::write(&path, &md).map_err(|e| format!("{}: {e}", path.display()))?;
         println!("{} jars; summary: {}", scouts.len(), path.display());
@@ -2297,6 +2911,29 @@ fn run(o: &Opts) -> Result<i32, String> {
         if let (Some(c), Some(d)) = (&o.catalog, &o.jar_dir) {
             let text = std::fs::read_to_string(c).map_err(|e| format!("{}: {e}", c.display()))?;
             jars.extend(catalog_jars(&text, d));
+        }
+        if o.texts {
+            for jar in &jars {
+                let t = texts_of(jar);
+                let d = out.join(&t.stem);
+                let _ = std::fs::create_dir_all(&d);
+                let _ = std::fs::write(
+                    d.join("texts.json"),
+                    serde_json::to_string_pretty(&t).unwrap_or_default() + "\n",
+                );
+                if let Ok(all) = jar_texts(jar) {
+                    let dump: String = all.iter().map(|(src, p)| format!("{src}\t{p}\n")).collect();
+                    let _ = std::fs::write(d.join("texts.txt"), dump);
+                }
+                println!(
+                    "{}: {} pieces ({} Cyrillic); {}",
+                    t.stem,
+                    t.pieces,
+                    t.cyrillic,
+                    marks_cell(&t)
+                );
+            }
+            return Ok(0);
         }
         for jar in &jars {
             let sc = scout_one(&kit, &cfg.scout, table.as_ref(), jar, &out, o.full_3d);
@@ -2638,6 +3275,66 @@ mod tests {
     }
 
     #[test]
+    fn texts_are_decoded_in_their_encoding() {
+        assert_eq!(decode_text("Выберите героя".as_bytes()), "Выберите героя");
+        // Windows-1251
+        let cp: Vec<u8> = vec![
+            0xc2, 0xfb, 0xe1, 0xee, 0xf0, 0x20, 0xea, 0xeb, 0xe0, 0xf1, 0xf1, 0xe0, 0xa8,
+        ];
+        assert_eq!(decode_text(&cp), "Выбор классаЁ");
+        // UTF-16, both byte orders
+        let be: Vec<u8> = "Новая игра+ unlocked"
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        assert_eq!(decode_text(&be), "Новая игра+ unlocked");
+        let le: Vec<u8> = "Концовка номер два"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(decode_text(&le), "Концовка номер два");
+        assert_eq!(
+            text_pieces("\u{1}\u{3}Новая игра\u{0}ab\u{0}\u{5}Play as Bob"),
+            vec!["Новая игра".to_string(), "Play as Bob".to_string()]
+        );
+    }
+
+    #[test]
+    fn story_signs_are_found_with_quotes() {
+        let t = |s: &str| ("c1".to_string(), s.to_string());
+        let marks = story_marks(&[
+            t("Выберите героя: воин или маг"),
+            t("Кампания за орков откроется после прохождения кампании за людей"),
+            t("Pending ending of the line"),
+            t("Sending data"),
+            t("Воин, маг или лучник?"),
+            t("Магазин, воин и лучник"),
+        ]);
+        let ids: Vec<&str> = marks.iter().map(|m| m.mark.as_str()).collect();
+        assert_eq!(ids, vec!["hero", "sides", "endings", "unlock", "classes"]);
+        // "магазин" is not "маг": only the first text names three classes
+        assert_eq!(marks[4].hits, 1);
+        assert_eq!(marks[0].quotes, vec!["c1: Выберите героя: воин или маг"]);
+        // "Pending" is not an ending; "ending" as a word is
+        assert_eq!(marks[2].hits, 1);
+        let tx = Texts {
+            stem: "game".into(),
+            marks: marks.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            marks_cell(&tx),
+            "hero 1, sides 1, endings 1, unlock 1, classes 1"
+        );
+        let md = texts_summary(&[tx], &["GAM"]);
+        assert!(md.contains("**game** — hero 1"), "{md}");
+        assert!(
+            md.contains("| game | 0 (0) | hero 1, sides 1, endings 1, unlock 1, classes 1 |"),
+            "{md}"
+        );
+    }
+
+    #[test]
     fn the_construct_a_port_stopped_at_is_found() {
         assert_eq!(
             first_stop_of("the port has no more frames (0 of 300); untranslated (api java.lang.Thread.setPriority(int)void): Thread.currentThread().setPriority(1); —"),
@@ -2663,7 +3360,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let md = scout_summary(&[a, b]);
+        let md = scout_summary(&[a, b], &[]);
         assert!(
             md.contains("| `javax.microedition.lcdui.Graphics.drawX()void` | 2 | 4 |"),
             "{md}"

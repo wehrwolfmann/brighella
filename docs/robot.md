@@ -2225,6 +2225,25 @@ time limit per game) can hold each — and `--scout-summary DIR` makes
 translations lack by the number of games that want it (and by class), the
 platform members missing from the table, and one row per jar.
 
+### The game's texts: `--texts`
+
+`--texts` (with `--scout JAR…` or `--scout-catalog`) runs no emulator: it
+reads the texts of each jar — the string literals of its classes, and every
+resource that is not a picture or a sound, decoded as UTF-8 (also Java's
+modified UTF-8), UTF-16 (either byte order) or Windows-1251, whichever reads
+as text, cut into readable pieces (by-chance bytes left out) — and looks for
+signs of a story with choices: `hero` (a choice of hero, character, class or
+race), `heroes` (several playable heroes, a party), `sides` (campaigns for
+different sides or races), `class_change`, `choices` (choices with
+consequences), `endings` (several endings), `unlock` (opens after
+completing the game) and `classes` (three character classes named in one
+text). `OUT/STEM/texts.json` keeps the signs with up to three quotes each
+(`resource: …text…`), `OUT/STEM/texts.txt` every piece. `--scout-summary`
+adds a column "story signs", the top candidates with their quotes, and a
+table of the games named in `[scout] watch` (parts of jar names). Texts a
+game keeps packed or in a code page of its own are not read: they show as
+few pieces.
+
 ### Quiet and offline
 
 Every tool the robot starts runs without sound — ALSA sees a null device

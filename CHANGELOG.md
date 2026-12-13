@@ -16,7 +16,10 @@
   snapshots), a trial `port-rust` and build, its missing API, and the trial
   port against the robot's run; `--scout-catalog` and `--scout-summary` for
   many jars (which API is wanted by how many games). Every run silent and
-  offline, every step under a time limit.
+  offline, every step under a time limit. `--texts`: signs of a story with
+  choices in a jar's texts (hero or class choice, several heroes, campaigns
+  for sides, class change, choices, endings, unlocks), decoded from UTF-8,
+  UTF-16 or Windows-1251, with quotes, in the summary.
 - `playthrough`: reads versions 4 (the glyph set in `env` "text"), 5 (pointer
   events with their point) and 6 (`rms`: the file record store and the
   stores a run started with); the report shows them, and the last event
