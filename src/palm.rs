@@ -276,6 +276,8 @@ fn talk_to(text: &str) -> Option<&str> {
 /// * `new_game` — the first frame the hero stands on a map: name, class
 ///   (`combat_class`), raw stats (shown minus [`STAT_DISPLAY_BIAS`]);
 /// * `go_toward X Y`, `talk NAME` — lines of the journal;
+/// * `open_door` — "Unlocked?..." (`code7+0x2eba`): the hero opens the door
+///   in front of them (a tap on the neighbouring tile behind it).
 /// * `game_tick N` — a world tick of the original (`game_tick` events of its
 ///   timeline, from `cp-uarm --trace-pc`), in order with the other actions of
 ///   the frame;
@@ -291,6 +293,22 @@ pub fn extract_semantics(
 ) -> Vec<Value> {
     let mut actions: Vec<Value> = Vec::new();
     let mut started = false;
+    // For every `game_tick` event in stream order: is the next tick marker an
+    // `npc_tick`? (A tick body may run on into the next frame's row.)
+    let markers: Vec<&str> = rows
+        .iter()
+        .flat_map(events_of)
+        .filter_map(|e| e.get("kind").and_then(Value::as_str))
+        .filter(|k| *k == "game_tick" || *k == "npc_tick")
+        .collect();
+    let worlds: Vec<bool> = markers
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| **k == "game_tick")
+        .map(|(i, _)| markers.get(i + 1) == Some(&"npc_tick"))
+        .collect();
+    let mut game_ticks = 0usize;
+    let mut prev_marker: Option<&str> = None;
     for row in rows {
         let tick = tick_of(row);
         if !started && map_started(row) {
@@ -310,23 +328,48 @@ pub fn extract_semantics(
             }));
         }
         if !started {
+            game_ticks += events_of(row)
+                .filter(|e| e.get("kind").and_then(Value::as_str) == Some("game_tick"))
+                .count();
             continue;
         }
         for ev in events_of(row) {
-            if ev.get("kind").and_then(Value::as_str) == Some("game_tick") {
+            let kind = ev.get("kind").and_then(Value::as_str);
+            if matches!(kind, Some("game_tick") | Some("npc_tick")) {
+                prev_marker = kind;
+            }
+            if kind == Some("game_tick") {
                 // The game's own clock: one world tick of the original. It
                 // runs at the speed of the emulated CPU, so the port cannot
                 // derive it and takes it as input, in order with the rest.
+                // `world`: whether the NPC half of that tick ran (an
+                // `npc_tick` event follows before the next tick; it has a
+                // counter of its own) — it does not while a conversation
+                // form is open, and when that form closes is a matter of the
+                // UI, not of the world rules.
                 let n = ev.get("n").cloned().unwrap_or(Value::Null);
-                actions.push(json!({"tick": tick, "act": "game_tick", "n": n}));
+                let world = worlds.get(game_ticks).copied().unwrap_or(false);
+                game_ticks += 1;
+                actions.push(json!({"tick": tick, "act": "game_tick", "n": n, "world": world}));
                 continue;
             }
             let Some(text) = trace_text(ev) else { continue };
             if let Some((x, y)) = go_toward(text) {
-                actions.push(json!({"tick": tick, "act": "go_toward", "x": x, "y": y}));
+                // `in_tick`: printed by the hero's step inside a world tick
+                // (after the tick marker, before the NPC half), not by a tap —
+                // the port walks there by ticks on its own.
+                let in_tick = prev_marker == Some("game_tick");
+                actions.push(
+                    json!({"tick": tick, "act": "go_toward", "x": x, "y": y, "in_tick": in_tick}),
+                );
             }
             if let Some(name) = talk_to(text) {
                 actions.push(json!({"tick": tick, "act": "talk", "name": name}));
+            }
+            // `code7+0x2eba`: the key check before a step opens a door.
+            if text.starts_with("Unlocked?") {
+                let in_tick = prev_marker == Some("game_tick");
+                actions.push(json!({"tick": tick, "act": "open_door", "in_tick": in_tick}));
             }
         }
     }
@@ -1579,9 +1622,10 @@ mod tests {
     #[test]
     fn game_ticks_are_actions_in_order_and_do_not_mean_a_tap() {
         let rows = rows(&format!(
-            "{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n",
             r#"{"tick": 100, "map_id": 1, "hero": {"name": "Z", "combat_class": 2}}"#,
             r#"{"tick": 130, "map_id": 1, "events": [{"kind": "game_tick", "n": 1}]}"#,
+            r#"{"tick": 131, "map_id": 1, "events": [{"kind": "npc_tick", "n": 7}]}"#,
             r#"{"tick": 200, "map_id": 1, "events": [{"kind": "game_tick", "n": 2}, {"kind": "trace", "text": "Go Toward Target. 10 9"}, {"kind": "game_tick", "n": 3}]}"#,
         ));
         let mut p = play();
@@ -1603,6 +1647,12 @@ mod tests {
             ]
         );
         assert_eq!(a[5]["n"], 3);
+        // the NPC half ran in tick 1 (its marker spilled into the next
+        // frame's row), not in tick 3 (a talk)
+        assert_eq!(a[2]["world"], true);
+        assert_eq!(a[5]["world"], false);
+        // the trace came inside tick 2 (after its marker), not from a tap
+        assert_eq!(a[4]["in_tick"], true);
     }
 
     #[test]
