@@ -1963,9 +1963,17 @@ fn read_ticks(p: &Path) -> u64 {
 /// The milestones worth an etalon: the first cell of each new map, quest
 /// stage, level and victory — the shortest of each kind.
 pub fn milestones(g: &PalmGame) -> Vec<(String, CellRec)> {
+    let hints = explore::load_hints(&g.game, &g.names);
     let mut best: BTreeMap<String, CellRec> = BTreeMap::new();
     for c in g.st.cells.values() {
         let Some(w) = g.why.get(&c.key) else { continue };
+        // a state the hints avoid (the hero dead, the game started over) is no milestone
+        if c.broken
+            || c.values.get(ix("dead")).copied().unwrap_or(0) != 0
+            || hints.avoid.iter().any(|e| e.scalar(&c.values) != 0)
+        {
+            continue;
+        }
         for part in w.split(", ") {
             let kind = if part.starts_with("карта ") {
                 part.to_string()
