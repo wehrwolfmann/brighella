@@ -817,7 +817,8 @@ fn play_step(m: &mut Machine, l: &Look, s: &Step) -> Result<String, String> {
                 };
                 tapped = true;
                 cur = m.look()?;
-                if cur.map != l.map {
+                // a new map, or the hero is hit: stop walking (the next action may hit back)
+                if cur.map != l.map || cur.hp < l.hp {
                     break;
                 }
             }
@@ -1237,7 +1238,7 @@ fn branch_inner(ctx: &Ctx, job: &BranchJob, out: &mut BranchOut) -> Result<(), S
             out.log.push("ветка: предел времени".into());
             break;
         }
-        let hurt = k > 0 && look.hp < last_hp;
+        let hurt = (k > 0 && look.hp < last_hp) || (k == 0 && look.hp < look.max_hp);
         last_hp = look.hp;
         let before = look.clone();
         let what = play_action(&mut m, &look, ctx.moves, &mut rng, hurt)?;
@@ -1250,13 +1251,21 @@ fn branch_inner(ctx: &Ctx, job: &BranchJob, out: &mut BranchOut) -> Result<(), S
         }
         carry_step(&mut carry, Some(&before), &look);
         let v = values(&look, &carry);
+        let foe = look
+            .npcs
+            .iter()
+            .filter(|n| n.3 > 0)
+            .map(|n| ((n.1 - look.x).abs().max((n.2 - look.y).abs()), n.3))
+            .min();
         out.log.push(format!(
-            "[{}] {what} → карта {} ({}, {}) hp {}",
+            "[{}] {what} → карта {} ({}, {}) hp {}{}",
             m.frame + job.base,
             look.map,
             look.x,
             look.y,
-            look.hp
+            look.hp,
+            foe.map(|(d, hp)| format!(", ближайшее существо: {d} кл., hp {hp}"))
+                .unwrap_or_default()
         ));
         if !look.in_game() {
             out.log.push("ветка: не в игре (меню/другой экран)".into());
