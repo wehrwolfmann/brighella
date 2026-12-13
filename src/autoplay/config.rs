@@ -193,6 +193,9 @@ pub struct Game {
     pub actions: Vec<Action>,
     #[serde(default)]
     pub boot: Option<Boot>,
+    /// Mode `palm`: the emulator of a Palm OS game (see `palm.rs`).
+    #[serde(default)]
+    pub palm: Option<super::palm::PalmCfg>,
 }
 
 fn d_mode() -> String {
@@ -337,11 +340,28 @@ impl Game {
     pub fn load(path: &Path) -> Result<Game, String> {
         let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let g: Game = toml::from_str(&t).map_err(|e| format!("{}: {e}", path.display()))?;
-        if g.mode != "port" && g.mode != "original" {
+        if g.mode != "port" && g.mode != "original" && g.mode != "palm" {
             return Err(format!(
-                "{}: mode must be \"port\" or \"original\"",
+                "{}: mode must be \"port\", \"original\" or \"palm\"",
                 path.display()
             ));
+        }
+        if g.mode == "palm" {
+            if g.palm.is_none() {
+                return Err(format!("{}: mode \"palm\" needs [palm]", path.display()));
+            }
+            for a in &g.actions {
+                for k in &a.keys {
+                    if !super::palm::ACTION_NAMES.contains(&k.as_str()) {
+                        return Err(format!(
+                            "{}: unknown palm action `{k}` (one of {})",
+                            path.display(),
+                            super::palm::ACTION_NAMES.join(", ")
+                        ));
+                    }
+                }
+            }
+            return Ok(g);
         }
         if g.goal != "finale" && g.goal != "coverage" {
             return Err(format!(
@@ -472,6 +492,8 @@ pub struct Hints {
     /// Extra actions: (weight, key text).
     pub macros: Vec<(f64, String)>,
     pub notes: Vec<String>,
+    /// Mode `palm`: tiles to walk to, (weight, map, x, y).
+    pub targets: Vec<(f64, [i64; 3])>,
     /// Lines that could not be read (reported, never fatal).
     pub bad: Vec<String>,
 }
@@ -483,8 +505,12 @@ pub struct Hints {
 /// avoid: EXPR            / избегать: …       never choose cells where EXPR ≠ 0
 /// macro W: KEYS          / приём W: …        an extra action (key text), weight W
 /// note: TEXT             / заметка: …        goes into the report
+/// target W: MAP X Y        / идти W: …         (palm) walk to tile X Y when on map MAP
 /// # …                                        a comment
 /// ```
+///
+/// A macro is a J2ME key text, or (mode `palm`) steps of the Palm player
+/// separated by `;` (`tap X Y`, `wait N`, `answer N`, `done`, `walk X Y`, …).
 pub fn parse_hints(text: &str) -> Hints {
     let mut h = Hints::default();
     for raw in text.lines() {
@@ -515,7 +541,19 @@ pub fn parse_hints(text: &str) -> Hints {
                 let w = arg.and_then(|a| a.parse::<f64>().ok()).unwrap_or(1.0);
                 match parse_keys(&body, 0) {
                     Ok(_) => h.macros.push((w, body)),
+                    Err(_) if super::palm::parse_macro(&body).is_ok() => h.macros.push((w, body)),
                     Err(_) => h.bad.push(raw.to_string()),
+                }
+            }
+            "target" | "идти" => {
+                let w = arg.and_then(|a| a.parse::<f64>().ok()).unwrap_or(1.0);
+                let n: Vec<i64> = body
+                    .split_whitespace()
+                    .filter_map(|x| x.parse().ok())
+                    .collect();
+                match n.as_slice() {
+                    [m, x, y] => h.targets.push((w, [*m, *x, *y])),
+                    _ => h.bad.push(raw.to_string()),
                 }
             }
             "note" | "заметка" => h.notes.push(body),

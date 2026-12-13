@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `autoplay`: mode `palm` — the automatic player on the original of a Palm
+  OS game (EDGE) in the deterministic emulator (`cp-uarm --deterministic`).
+  A cell keeps a session file (`save-session`; a run from it keeps the
+  game's memory frame for frame), a round starts two emulators from the
+  chosen cell and plays meaningful actions (walk to a tile under the
+  camera, talk to or hit a creature, answer, pick up, rest, cast), reading
+  the game's memory between them (map, tile, hit points, level, experience,
+  gold, things, every quest's stage, variables; kills and maps seen are
+  counted along the path). Hints may name tiles to walk to (`target: MAP X
+  Y`) and Palm macros (`tap X Y; wait N; answer N`). `autoplay export --cell
+  milestones` writes etalons in edge-port's format (boot script + path,
+  recorded by `playthrough.py record` from a cold start), keeps them only if
+  their end is the cell and two replays agree; `autoplay edge-check` runs
+  `edge-check` of the port on them. See docs/autoplay.md, "Palm".
 - `edge-check`: three more actions of the original — `key K` (an arrow key's
   "DoButton!"), `field_tap X Y` (a tap on the world view that turned or moved
   the hero, without a path) and `reload_world` (the world's pictures loaded

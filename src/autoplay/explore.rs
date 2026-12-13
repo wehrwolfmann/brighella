@@ -871,6 +871,7 @@ mod tests {
                 weight: 1.0,
             }],
             boot: None,
+            palm: None,
         }
     }
 

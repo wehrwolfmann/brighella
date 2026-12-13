@@ -11,14 +11,16 @@ It is built for the ports of [Arlecchino](https://github.com/wehrwolfmann/arlecc
 a port is deterministic and runs on one OS thread, so the player can fork it
 at a tick and try many branches of keys from the same point, at about
 1 000–2 000 ticks a second. A game without a port can be played in the original
-(midp-rt, much slower).
+(midp-rt, much slower), and a Palm OS game (EDGE) in its deterministic
+emulator (`mode = "palm"`, below).
 
 ## Commands
 
 ```sh
 brighella autoplay build   GAME.toml                    # the explore build of the port
 brighella autoplay run     GAME.toml [--minutes N] [--rounds N]
-brighella autoplay export  GAME.toml [--cell best|finale|KEY] [--no-check]
+brighella autoplay export  GAME.toml [--cell best|finale|KEY|milestones] [--max N] [--no-check]
+brighella autoplay edge-check GAME.toml [-o OUT]        # palm: the port on the etalons found
 brighella autoplay witness GAME.toml --site ID          # a recording that reaches a code site
 brighella autoplay status  [GAME.toml]
 brighella autoplay service [--once]                     # the queue, game after game
@@ -74,6 +76,90 @@ Every command takes `--queue FILE` (default
   primitive fields; without `cells.fields` the player picks them itself (fields
   that change, but seldom, in a baseline run). The finale may name any observed
   field (`n.g:B == 1`).
+
+## Palm: EDGE on the original (`mode = "palm"`)
+
+A Palm OS game has no port that can fork, but its emulator is deterministic
+(`cp-uarm --deterministic`, see edge-port's `docs/playthrough.md`) and can
+save the whole machine (`save-session FILE`) and start again from that file.
+A run started from a session keeps the game's memory frame for frame as the
+run that saved it (checked on `start_tavern`: all of the globals, the hero,
+the map and the talk are the same on every one of the 696 frames after the
+session; only the moment the LCD is captured differs, in about 13 % of the
+frame hashes). So:
+
+* the **root** is the end of a boot script run from a cold start (an etalon
+  script of edge-port, e.g. `quest_lorne.script`): `work/sessions/root.session`;
+* a **cell** keeps the session saved where it was first reached
+  (`work/sessions/nNODE-tTICK.session`, ~27 MB; only the `sessions_keep` best
+  are kept — the others are reached by replaying their path from the root
+  with a script);
+* a **round** starts `parallel` (≤ 2) emulators from the chosen cell. Each
+  plays `actions` meaningful actions, reading the game's memory between them
+  through the emulator's command line (`read-mem` of A5-0x7300…A5 in one
+  piece, then the creature list): walk to a tile (the tap point comes from
+  the camera, `etalon_macro.py`'s projection), go far in a direction, talk to
+  or hit a creature near the hero, answer a line (in a talk mostly that),
+  pick up, rest, cast, wait; after a map change it waits for the loading
+  screen and taps DONE. A new or better cell saves a session at an exact
+  frame (`until-frame N` holds the command line). The path is the emulator's
+  own `--record` (every pen and key command with its frame), counted from the
+  root.
+
+The values (`[cells]` expressions use them): `map x y hp mana max_hp max_mana
+gold level xp class talk gear weapon armor weight npcs kills maps_seen
+seen_lo seen_hi vars keys dead` and `Q[0]`…`Q[95]` (the stage of every quest;
+0xFF done). `kills` (creatures whose hit points went to 0) and `maps_seen`
+(`seen_lo/hi`: a bit per map) are counted along the path. Cells where `dead`
+holds are never chosen.
+
+```toml
+mode = "palm"
+jar = "~/Projects/edge-port-autoplay/original/Edge.prc"   # for the report
+[palm]
+cp_uarm = "~/Projects/cloudpilot-emu/src/uarm/cp-uarm"
+nor = "~/Projects/edge-port/rom/TungstenE2.NOR.bin"
+nand = "~/Projects/edge-port/rom/TungstenE2.NAND.bin"
+project = "~/Projects/edge-port-autoplay"       # PRC paths, emulator/playthrough.py
+boot = "emulator/playthrough/quest_lorne.script"
+actions = [4, 10]          # per branch
+parallel = 2               # emulators at a time
+sessions_keep = 150
+etalons = "~/build/autoplay-edge/etalons"
+port_bin = "~/build/autoplay-edge/target/release/edge-replay"
+[cells]
+fields = ["map", "x / 4", "y / 4", "level", "nz: Q[0..96]", "sum: Q[0..96] == 255"]
+finale = "Q[11] == 255"    # quest 11 "The City of Xersia": "THE CITY, AND THE LAND, IS SAVED."
+[[action]]                 # keys: walk far npc answer done wait key get rest spell
+keys = ["walk"]            # hold: the argument (radius, frames, answer)
+hold = [1, 4]
+weight = 6
+```
+
+Hints of a Palm game add two lines:
+
+```
+target 3: 3 1 14            # (идти) on map 3 walk toward tile (1, 14), weight 3
+macro 2: tap 287 282; wait 90; answer 1; walk 18 7; tile 1 0; key up; done
+```
+
+**Etalons.** `brighella autoplay export edge.toml --cell milestones [--max N]`
+takes the shortest cell of each milestone (a new map, a quest taken or a new
+stage, a quest done, a new level, the first victory), writes the boot script
+followed by its path as a cp-uarm script (`NAME.script`), records it from a
+cold start with edge-port's `playthrough.py record` (`NAME.json`,
+`.state.jsonl`, `.traps.tsv`, `.timeline.jsonl`), checks that the end of the
+cold run is the cell (map, tile ±1, every quest) and replays it twice
+(`playthrough.py replay --times 2`: the frames, the trap journal and the
+memory samples the same). `--cell best|finale|KEY` writes one. Each result is
+a line in `work/etalons.log` and in the report. `brighella autoplay
+edge-check edge.toml` runs `brighella edge-check` of the port on the etalons
+folder (beyond the first location the port is expected to diverge: the
+report says where).
+
+Reports: `ХОД.md` as for every game, `вехи.md` (every milestone with its
+round, frame and cell, the maps visited, the etalons), and `work/rounds.log`
+(every action of every branch).
 
 ## Files
 

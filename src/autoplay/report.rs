@@ -69,10 +69,10 @@ pub fn write_progress(
         "Обновлено: {} (UNIX {}). Режим: {} ({}), цель: {}.\n",
         chrono_like(super::explore::now_unix()),
         super::explore::now_unix(),
-        if game.mode == "port" {
-            "порт на Rust"
-        } else {
-            "оригинал в midp-rt"
+        match game.mode.as_str() {
+            "port" => "порт на Rust",
+            "palm" => "оригинал Palm OS в cp-uarm --deterministic",
+            _ => "оригинал в midp-rt",
         },
         game.mode,
         if game.goal == "finale" {

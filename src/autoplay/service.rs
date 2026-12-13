@@ -39,7 +39,8 @@ pub fn stopping() -> bool {
 
 const USAGE: &str = "usage: brighella autoplay build GAME.toml
        brighella autoplay run GAME.toml [--minutes N] [--rounds N]
-       brighella autoplay export GAME.toml [--cell best|finale|KEY] [--no-check]
+       brighella autoplay export GAME.toml [--cell best|finale|KEY|milestones] [--max N] [--no-check]
+       brighella autoplay edge-check GAME.toml [-o OUT]   (palm: the port against the etalons found)
        brighella autoplay witness GAME.toml --site ID
        brighella autoplay status [GAME.toml]
        brighella autoplay service [--once]
@@ -94,6 +95,10 @@ pub fn cli(args: &[String]) -> i32 {
         }
         ("export", Some(g)) => Game::load(&g).and_then(|game| {
             let which = opt(args, "--cell").unwrap_or("best").to_string();
+            if game.mode == "palm" {
+                let max = opt(args, "--max").and_then(|m| m.parse().ok()).unwrap_or(8);
+                return super::palm::export_cli(&game, &queue, &which, max);
+            }
             let mut p = prepare(&game, &queue.tools)?;
             let (line, verdict) = export(
                 &mut p,
@@ -108,6 +113,8 @@ pub fn cli(args: &[String]) -> i32 {
                 3
             })
         }),
+        ("edge-check", Some(g)) => Game::load(&g)
+            .and_then(|game| super::palm::edge_check_cli(&game, &queue, opt(args, "-o"))),
         ("witness", Some(g)) => Game::load(&g).and_then(|game| {
             let id: u32 = opt(args, "--site")
                 .and_then(|s| s.parse().ok())
@@ -552,6 +559,9 @@ pub fn reports_dir(queue: &Queue, game: &Game) -> PathBuf {
 
 /// Plays `game` for `budget` (or `max_rounds`), saving after every round.
 pub fn turn(game: &Game, queue: &Queue, budget: Duration, max_rounds: u64) -> Result<Turn, String> {
+    if game.mode == "palm" {
+        return super::palm::turn(game, queue, budget, max_rounds);
+    }
     let mut p = prepare(game, &queue.tools)?;
     let t0 = Instant::now();
     let rep = reports_dir(queue, game);
