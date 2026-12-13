@@ -35,3 +35,5 @@ x11-dl = "2.21"
 # (`own_pictures` reads their files) are also JPEG, GIF and WebP.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 libc = "0.2"
+# J2ME jars: the manifest and the class files of a game (`j2me-check --scout`).
+zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -9,6 +9,46 @@
   screen in a run of its own, from the etalon's playthrough (`--original
   NAME.json`), and a port's hashes may start at a later tick
   (`"first_tick"`): the ticks before it are left out.
+- `autoplay`: an automatic player for J2ME games that plays for hours without
+  a person (Go-Explore). On an Arlecchino port it forks the deterministic run
+  at a tick into many branches of keys, reads the port's statics through a
+  probe generated from its sources, and keeps an archive of cells (tuples of
+  expressions from the game file: map, tile, quests…) with the shortest key
+  path to each. The end of the game is an expression; paths are exported as
+  the next chapter `pN.json` and kept only if `arlecchino check-chapters`
+  replays them in the original. Two more goals: `goal = "coverage"` (new code
+  of the port: coverage sites in every method and branch, a report of methods
+  never run and stubs reached, `witness --site` for a recording that reaches
+  a site) and `mode = "original"` (no port: midp-rt runs with the state
+  observer). Hints in a file (`prefer`, `avoid`, `macro`), reports in
+  `ХОД.md` / `ход.json`, and a systemd --user service that plays a queue of
+  games (installed, not enabled, by `autoplay install-service`). See
+  docs/autoplay.md.
+- `j2me-check`: J2ME games and their ports in one command. For a corpus
+  (`~/.config/brighella/j2me-corpus.toml`, outside git): Arlecchino's
+  `decompile` (once), `port-rust` with readable names and without, both
+  built, `port-check` of both against every recording, names-check (the
+  names must not change a verdict) and `determinism-gate.sh` on the jars; a
+  table in `report.md` / `report.json` (game, recording, version, ticks,
+  events, `todo_ai`, verdicts, the first divergence with its key and
+  pictures), exit code as `port-check`'s. `--scout JAR…` for a game without
+  recordings: manifest, classes, the platform API it calls against the
+  `port-rust` API table, 3D / network / vendor APIs, a run of the original in
+  midp-rt under det-v1 with robot keys (a playthrough, replayed with
+  snapshots), a trial `port-rust` and build, its missing API, and the trial
+  port against the robot's run; `--scout-catalog` and `--scout-summary` for
+  many jars (which API is wanted by how many games). Every run silent and
+  offline, every step under a time limit. `--texts`: signs of a story with
+  choices in a jar's texts (hero or class choice, several heroes, campaigns
+  for sides, class change, choices, endings, unlocks), decoded from UTF-8,
+  UTF-16 or Windows-1251, with quotes, in the summary.
+- `playthrough`: reads versions 4 (the glyph set in `env` "text"), 5 (pointer
+  events with their point) and 6 (`rms`: the file record store and the
+  stores a run started with); the report shows them, and the last event
+  before a divergence names a pointer event's point.
+- `playthrough record`: pointer events in a robot script (`key =
+  "POINTER"`, `x`, `y`, a drag with `to`), placed in the window by the facts'
+  `screen_origin`.
 - `edge-check`: a port of a Palm OS game against every recording of the
   original in a folder (`--etalons`). Reads the `palm-playthrough` format
   (version 1, and the `palm-playthrough-hashes` files of its replays) and

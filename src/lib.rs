@@ -24,11 +24,14 @@
 //! Besides the accessibility tree, the robot records and replays
 //! playthroughs of games (`<robot> playthrough …`, [`playthrough`]) and checks
 //! a port of a Palm OS game against the original's recordings (`<robot>
-//! edge-check …`, [`palm`]).
+//! edge-check …`, [`palm`]), and checks the ports of J2ME games against
+//! their recordings and scouts new games (`<robot> j2me-check …`, [`j2me`]).
 
 pub mod app;
+pub mod autoplay;
 pub mod desktop_entry;
 pub mod desktop_stand;
+pub mod j2me;
 pub mod palm;
 pub mod pkg_cache;
 pub mod playthrough;

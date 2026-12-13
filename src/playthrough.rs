@@ -4,7 +4,7 @@
 //! A playthrough is a file the game's runtime writes: the keys of the run,
 //! each with the number of the LOGICAL tick (frame) it reached the game on,
 //! and the hash of every frame the run showed (the `midp-playthrough` format,
-//! version 3 — see `docs/robot.md`, "Playthroughs"). The robot does not know
+//! versions 1 … 6 — see `docs/robot.md`, "Playthroughs"). The robot does not know
 //! how a runtime records or replays; the application tells it through
 //! [`Runtime`] (its [`crate::App::playthrough_runtime`] hook, or a facts file
 //! given with `--runtime`). What the robot does itself:
@@ -38,9 +38,14 @@ use serde_json::Value;
 /// The `format` of a playthrough (and of a hashes file).
 pub const FORMAT: &str = "midp-playthrough";
 
-/// The newest version of the format the robot reads (3 adds `env`: what the
-/// game saw of the machine, `microedition.locale`).
-pub const VERSION: i64 = 3;
+/// The newest version of the format the robot reads: 3 adds `env` (what the
+/// game saw of the machine, `microedition.locale`), 4 `env` "text" (the glyph
+/// set text was drawn from), 5 pointer events (`"key": "POINTER"` with `x`,
+/// `y`), 6 `rms` (the file record store and the stores the run started with).
+pub const VERSION: i64 = 6;
+
+/// The key name of a pointer event (version 5).
+pub const POINTER: &str = "POINTER";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Facts: how the application records and replays
@@ -66,6 +71,9 @@ pub struct Runtime {
     /// The robot script's key names → X keysyms the window takes for them.
     #[serde(default)]
     pub keys: BTreeMap<String, String>,
+    /// Where the game's screen (0,0 of a pointer event) is in the window.
+    #[serde(default)]
+    pub screen_origin: [i64; 2],
     /// The folder of the facts file (set when read from one).
     #[serde(skip)]
     pub facts_dir: PathBuf,
@@ -149,6 +157,16 @@ pub struct Press {
     pub times: u32,
     #[serde(default)]
     pub every_ms: u64,
+    /// `key = "POINTER"`: a touch of the game's screen at this point
+    /// (display pixels of the game, 0,0 at its top left; the facts'
+    /// `screen_origin` places it in the window).
+    #[serde(default)]
+    pub x: Option<i64>,
+    #[serde(default)]
+    pub y: Option<i64>,
+    /// A drag: the pointer moves from `x`,`y` to here while held.
+    #[serde(default)]
+    pub to: Option<[i64; 2]>,
 }
 
 fn default_hold() -> u64 {
@@ -164,12 +182,26 @@ pub struct KeyMove {
     pub at_ms: u64,
     pub key: String,
     pub down: bool,
+    /// A pointer move: where the pointer is (with `down` — pressed there,
+    /// `drag` — moved there while held, else released there).
+    pub point: Option<(i64, i64)>,
+    pub drag: bool,
 }
+
+/// Steps of a drag between its press and its release.
+const DRAG_STEPS: u64 = 4;
 
 impl Script {
     pub fn parse(text: &str) -> Result<Script, String> {
         let s: Script = toml::from_str(text).map_err(|e| e.to_string())?;
         for p in &s.press {
+            let pointer = p.key == POINTER;
+            if pointer != (p.x.is_some() && p.y.is_some()) || (!pointer && p.to.is_some()) {
+                return Err(format!(
+                    "press {} at {} ms: x and y (and `to`) belong to key = \"POINTER\", which needs both",
+                    p.key, p.at_ms
+                ));
+            }
             if p.times > 1 && p.every_ms <= p.hold_ms {
                 return Err(format!(
                     "press {} at {} ms: every_ms must be longer than hold_ms",
@@ -194,15 +226,36 @@ impl Script {
         for p in &self.press {
             for i in 0..p.times.max(1) as u64 {
                 let at = p.at_ms + i * p.every_ms;
+                let start = p.x.zip(p.y);
+                let end = p.to.map(|[x, y]| (x, y)).or(start);
                 v.push(KeyMove {
                     at_ms: at,
                     key: p.key.clone(),
                     down: true,
+                    point: start,
+                    drag: false,
                 });
+                if let (Some((x0, y0)), Some(_)) = (start, p.to) {
+                    let (x1, y1) = end.unwrap_or((x0, y0));
+                    for k in 1..DRAG_STEPS {
+                        v.push(KeyMove {
+                            at_ms: at + p.hold_ms * k / DRAG_STEPS,
+                            key: p.key.clone(),
+                            down: true,
+                            point: Some((
+                                x0 + (x1 - x0) * k as i64 / DRAG_STEPS as i64,
+                                y0 + (y1 - y0) * k as i64 / DRAG_STEPS as i64,
+                            )),
+                            drag: true,
+                        });
+                    }
+                }
                 v.push(KeyMove {
                     at_ms: at + p.hold_ms,
                     key: p.key.clone(),
                     down: false,
+                    point: end,
+                    drag: false,
                 });
             }
         }
@@ -218,6 +271,10 @@ impl Script {
 /// What the robot reads of a playthrough or a hashes file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Recording {
+    /// The version of the file (1 … [`VERSION`]).
+    pub version: i64,
+    /// What wrote it (`recorded_by`: "midp-rt window", "jrt port replay", …).
+    pub recorded_by: String,
     pub jar: String,
     /// The runtime's scheduler rules (`det-v1`, `none`; empty in a version 1
     /// file, which predates the field).
@@ -225,10 +282,18 @@ pub struct Recording {
     /// `env` "microedition.locale" of a version 3 file (empty before: the
     /// runtime's default then).
     pub locale: String,
+    /// `env` "text" of a version 4+ file: the glyph set text was drawn from
+    /// (`midp-glyphs-1/<16 hex digits>`; empty before — the host's fonts).
+    pub text: String,
+    /// `rms` of a version 6 file: the run used the file record store and
+    /// started with these stores (`None`: the memory store, as before).
+    pub rms: Option<Rms>,
     pub ticks: usize,
     pub events: usize,
     pub nudges: usize,
-    /// The key events (nudges left out), in file order.
+    /// Of `events`: the pointer events (version 5).
+    pub pointer_events: usize,
+    /// The key and pointer events (nudges left out), in file order.
     pub keys: Vec<KeyEvent>,
     pub meta: BTreeMap<String, String>,
     /// The hash of every frame 0 … ticks-1 (empty: the file has none).
@@ -236,12 +301,34 @@ pub struct Recording {
 }
 
 /// A recorded key: the tick it reached the game on, the key's name (or code)
-/// and `press` / `release` / `tap`.
+/// and `press` / `release` / `tap`. A pointer event (version 5) has the key
+/// [`POINTER`], the action `press` / `drag` / `release` and its point.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyEvent {
     pub tick: usize,
     pub key: String,
     pub action: String,
+    /// The point of a pointer event (display pixels, 0,0 at the top left).
+    pub point: Option<(i64, i64)>,
+}
+
+impl KeyEvent {
+    /// "FIRE press", "POINTER drag at 120,48".
+    pub fn describe(&self) -> String {
+        match self.point {
+            Some((x, y)) => format!("{} {} at {x},{y}", self.key, self.action),
+            None => format!("{} {}", self.key, self.action),
+        }
+    }
+}
+
+/// The record stores of a version 6 file (`rms`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rms {
+    /// midp-rt's record store manager (`file`).
+    pub manager: String,
+    /// The stores the run started with: name and number of records.
+    pub stores: Vec<(String, usize)>,
 }
 
 /// The last key on or before tick `k`.
@@ -262,6 +349,28 @@ impl Recording {
             s
         } else {
             format!("{s}, locale {}", self.locale)
+        };
+        let s = if self.text.is_empty() {
+            s
+        } else {
+            format!("{s}, text {}", self.text)
+        };
+        let s = match &self.rms {
+            Some(r) => format!(
+                "{s}, rms {} ({} stores at the start)",
+                if r.manager.is_empty() {
+                    "-"
+                } else {
+                    &r.manager
+                },
+                r.stores.len()
+            ),
+            None => s,
+        };
+        let s = if self.pointer_events > 0 {
+            format!("{s}, {} pointer events", self.pointer_events)
+        } else {
+            s
         };
         if self.nudges > 0 {
             format!("{s}, {} nudges", self.nudges)
@@ -318,6 +427,9 @@ pub fn parse_recording(text: &str) -> Result<Recording, String> {
             "version {version} is newer than the robot reads ({VERSION})"
         ));
     }
+    if version < 1 {
+        return Err(format!("version {version}: no such version"));
+    }
     let ticks = v.get("ticks").and_then(Value::as_u64).unwrap_or(0) as usize;
     let events = v
         .get("events")
@@ -358,9 +470,72 @@ pub fn parse_recording(text: &str) -> Result<Recording, String> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let text = v
+        .get("env")
+        .filter(|_| version >= 4)
+        .and_then(|e| e.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let rms = match v.get("rms").filter(|_| version >= 6) {
+        None | Some(Value::Null) => None,
+        Some(r) => Some(parse_rms(r)?),
+    };
+    let mut keys = Vec::new();
+    for (i, e) in events.iter().enumerate() {
+        let action = e
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("press")
+            .to_string();
+        if action == "nudge" {
+            continue;
+        }
+        let key = match e.get("key") {
+            Some(Value::String(k)) => k.clone(),
+            Some(k) => k.to_string(),
+            None => String::new(),
+        };
+        let point = if key == POINTER {
+            if version < 5 {
+                return Err(format!(
+                    "event {i}: a pointer event in a version {version} file (they came with version 5)"
+                ));
+            }
+            match (
+                e.get("x").and_then(Value::as_i64),
+                e.get("y").and_then(Value::as_i64),
+            ) {
+                (Some(x), Some(y)) => Some((x, y)),
+                _ => {
+                    return Err(format!(
+                        "event {i}: a pointer event without integer x and y"
+                    ))
+                }
+            }
+        } else {
+            None
+        };
+        keys.push(KeyEvent {
+            tick: e.get("tick").and_then(Value::as_u64).unwrap_or(0) as usize,
+            key,
+            action,
+            point,
+        });
+    }
+    let pointer_events = keys.iter().filter(|k| k.point.is_some()).count();
     Ok(Recording {
+        version,
+        recorded_by: v
+            .get("recorded_by")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         scheduler,
         locale,
+        text,
+        rms,
+        pointer_events,
         jar: v
             .get("jar")
             .and_then(Value::as_str)
@@ -368,26 +543,44 @@ pub fn parse_recording(text: &str) -> Result<Recording, String> {
             .into(),
         ticks,
         events: events.len() - nudges,
-        keys: events
-            .iter()
-            .filter(|e| e.get("action").and_then(Value::as_str) != Some("nudge"))
-            .map(|e| KeyEvent {
-                tick: e.get("tick").and_then(Value::as_u64).unwrap_or(0) as usize,
-                key: match e.get("key") {
-                    Some(Value::String(k)) => k.clone(),
-                    Some(k) => k.to_string(),
-                    None => String::new(),
-                },
-                action: e
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("press")
-                    .to_string(),
-            })
-            .collect(),
+        keys,
         nudges,
         meta,
         frames,
+    })
+}
+
+/// `rms` of a version 6 file: `{"manager": "file", "stores": [{"name": …,
+/// "records": [{"id": 1, "data": "<base64>"}]}]}`.
+fn parse_rms(r: &Value) -> Result<Rms, String> {
+    let o = r.as_object().ok_or("\"rms\" is not an object")?;
+    let mut stores = Vec::new();
+    for (i, st) in o
+        .get("stores")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        let name = st
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or(format!("rms store {i}: no name"))?;
+        let records = st
+            .get("records")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        stores.push((name.to_string(), records));
+    }
+    Ok(Rms {
+        manager: o
+            .get("manager")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        stores,
     })
 }
 
@@ -655,10 +848,9 @@ fn run_cli(args: &[String]) -> Result<i32, String> {
             }
             match last_key_before(&rec.keys, *tick) {
                 Some(k) => println!(
-                    "  last key before it: tick {} {} {} ({} ticks earlier)",
+                    "  last key before it: tick {} {} ({} ticks earlier)",
                     k.tick,
-                    k.key,
-                    k.action,
+                    k.describe(),
                     tick - k.tick
                 ),
                 None => println!("  no key was pressed before it"),
@@ -1049,6 +1241,29 @@ fn drive(
         if let Ok(Some(s)) = child.try_wait() {
             return Err(format!("the runtime exited during the script ({s})"));
         }
+        if let Some((x, y)) = m.point {
+            let (wx, wy) = (x + rt.screen_origin[0], y + rt.screen_origin[1]);
+            let (xs, ys) = (wx.to_string(), wy.to_string());
+            let mut args = vec!["mousemove", "--window", window.as_str(), &xs, &ys];
+            if !m.drag {
+                args.push(if m.down { "mousedown" } else { "mouseup" });
+                args.push("1");
+            }
+            display.xdotool(&args)?;
+            let _ = writeln!(
+                journal,
+                "{:>7} ms  {} POINTER at {x},{y} (window {wx},{wy})",
+                start.elapsed().as_millis(),
+                if m.drag {
+                    "drag"
+                } else if m.down {
+                    "down"
+                } else {
+                    "up  "
+                },
+            );
+            continue;
+        }
         let sym = rt.keysym(&m.key);
         display.xdotool(&[if m.down { "keydown" } else { "keyup" }, sym])?;
         let _ = writeln!(
@@ -1111,6 +1326,102 @@ mod tests {
         assert_eq!(r3.schedule(), "scheduler det-v1, locale ru-RU, 1 nudges");
     }
 
+    /// A version 4 file of midp-rt (no pointer events, no `rms`).
+    const V4: &str = r#"{
+      "format": "midp-playthrough", "version": 4, "recorded_by": "midp-rt window",
+      "jar": "Game.jar", "scheduler": "det-v1",
+      "time": {"epoch_ms": 1199145600000, "clock_read_us": 1, "yield_us": 1000, "idle_tick_ms": 100},
+      "env": {"microedition.locale": "en-US", "text": "midp-glyphs-1/0123456789abcdef"},
+      "ticks": 4, "some_key_of_a_newer_runtime": true,
+      "events": [{"tick": 1, "key": "FIRE", "action": "press"}, {"tick": 2, "key": -6, "action": "release"}],
+      "frames": [{"tick": 0, "sha256": "a"}, {"tick": 3, "sha256": "b"}]
+    }"#;
+
+    #[test]
+    fn version_4_keeps_the_glyph_set_and_ignores_unknown_keys() {
+        let r = parse_recording(V4).unwrap();
+        assert_eq!(r.version, 4);
+        assert_eq!(r.recorded_by, "midp-rt window");
+        assert_eq!(r.text, "midp-glyphs-1/0123456789abcdef");
+        assert_eq!(r.rms, None);
+        assert_eq!(r.pointer_events, 0);
+        assert_eq!(r.keys[1].key, "-6"); // a raw key code
+        assert_eq!(
+            r.schedule(),
+            "scheduler det-v1, locale en-US, text midp-glyphs-1/0123456789abcdef"
+        );
+        assert_eq!(r.frames, v(&["a", "a", "a", "b"]));
+        // a version 3 file has no glyph set even if it says one
+        let r3 = parse_recording(&V4.replace("\"version\": 4", "\"version\": 3")).unwrap();
+        assert_eq!(r3.text, "");
+    }
+
+    #[test]
+    fn version_5_reads_pointer_events_with_their_point() {
+        let v5 = V4.replace("\"version\": 4", "\"version\": 5").replace(
+            r#"{"tick": 2, "key": -6, "action": "release"}"#,
+            r#"{"tick": 2, "key": "POINTER", "action": "press", "x": 120, "y": 48},
+               {"tick": 3, "key": "POINTER", "action": "drag", "x": 121, "y": 60},
+               {"tick": 3, "key": "POINTER", "action": "release", "x": 121, "y": 60}"#,
+        );
+        let r = parse_recording(&v5).unwrap();
+        assert_eq!((r.events, r.pointer_events), (4, 3));
+        assert_eq!(r.keys[2].point, Some((121, 60)));
+        assert_eq!(r.keys[2].describe(), "POINTER drag at 121,60");
+        assert_eq!(r.keys[0].describe(), "FIRE press");
+        assert!(
+            r.schedule().ends_with(", 3 pointer events"),
+            "{}",
+            r.schedule()
+        );
+        assert_eq!(
+            // the last of the tick's events, in file order
+            last_key_before(&r.keys, 3).map(KeyEvent::describe),
+            Some("POINTER release at 121,60".into())
+        );
+        // the point is required, and pointer events came with version 5
+        let no_point = v5.replace(r#", "x": 120, "y": 48"#, "");
+        assert!(parse_recording(&no_point)
+            .unwrap_err()
+            .contains("without integer x and y"));
+        let in_v4 = v5.replace("\"version\": 5", "\"version\": 4");
+        assert!(parse_recording(&in_v4).unwrap_err().contains("version 5"));
+    }
+
+    #[test]
+    fn version_6_names_the_record_stores_the_run_started_with() {
+        let v6 = V4.replace("\"version\": 4", "\"version\": 6").replace(
+            "\"ticks\": 4,",
+            r#""ticks": 4, "rms": {"manager": "file", "stores": [
+                {"name": "SAVE", "version": 3, "last_modified": 1199145600000,
+                 "records": [{"id": 1, "data": "AAE="}, {"id": 2, "data": ""}]},
+                {"name": "OPTIONS", "records": []}]},"#,
+        );
+        let r = parse_recording(&v6).unwrap();
+        assert_eq!(
+            r.rms,
+            Some(Rms {
+                manager: "file".into(),
+                stores: vec![("SAVE".into(), 2), ("OPTIONS".into(), 0)]
+            })
+        );
+        assert!(
+            r.schedule().ends_with(", rms file (2 stores at the start)"),
+            "{}",
+            r.schedule()
+        );
+        // a store without a name is a broken file
+        assert!(parse_recording(&v6.replace(r#""name": "OPTIONS", "#, "")).is_err());
+        // `rms` null (or absent) — the memory store
+        let null = V4
+            .replace("\"version\": 4", "\"version\": 6")
+            .replace("\"ticks\": 4,", "\"ticks\": 4, \"rms\": null,");
+        assert_eq!(parse_recording(&null).unwrap().rms, None);
+        // version 7 is not read yet
+        assert!(parse_recording(&V4.replace("\"version\": 4", "\"version\": 7")).is_err());
+        assert!(parse_recording(&V4.replace("\"version\": 4", "\"version\": 0")).is_err());
+    }
+
     #[test]
     fn the_keys_are_read_and_the_last_one_before_a_tick_is_found() {
         let r = parse_recording(DOC).unwrap();
@@ -1119,7 +1430,8 @@ mod tests {
             vec![KeyEvent {
                 tick: 1,
                 key: "FIRE".into(),
-                action: "press".into()
+                action: "press".into(),
+                point: None,
             }]
         );
         assert_eq!(last_key_before(&r.keys, 0), None);
@@ -1238,6 +1550,55 @@ mod tests {
     }
 
     #[test]
+    fn a_pointer_press_and_a_drag_become_pointer_moves() {
+        let s = Script::parse(
+            r#"
+            end_ms = 5000
+            [[press]]
+            at_ms = 1000
+            key = "POINTER"
+            x = 10
+            y = 20
+            [[press]]
+            at_ms = 2000
+            key = "POINTER"
+            x = 0
+            y = 0
+            to = [40, 80]
+            hold_ms = 400
+            "#,
+        )
+        .unwrap();
+        type Move = (u64, Option<(i64, i64)>, bool, bool);
+        let m: Vec<Move> = s
+            .moves()
+            .iter()
+            .map(|m| (m.at_ms, m.point, m.down, m.drag))
+            .collect();
+        assert_eq!(
+            m,
+            vec![
+                (1000, Some((10, 20)), true, false),
+                (1120, Some((10, 20)), false, false),
+                (2000, Some((0, 0)), true, false),
+                (2100, Some((10, 20)), true, true),
+                (2200, Some((20, 40)), true, true),
+                (2300, Some((30, 60)), true, true),
+                (2400, Some((40, 80)), false, false),
+            ]
+        );
+        // a point without POINTER, or POINTER without a point, is refused
+        assert!(Script::parse(
+            "end_ms = 900\n[[press]]\nat_ms = 1\nkey = \"FIRE\"\nx = 1\ny = 1\n"
+        )
+        .is_err());
+        assert!(
+            Script::parse("end_ms = 900\n[[press]]\nat_ms = 1\nkey = \"POINTER\"\nx = 1\n")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn a_script_that_ends_too_early_or_overlaps_its_repeats_is_refused() {
         assert!(Script::parse("end_ms = 100\n[[press]]\nat_ms = 50\nkey = \"UP\"\n").is_err());
         assert!(Script::parse(
@@ -1307,6 +1668,7 @@ mod tests {
             ],
             window_name: "x".into(),
             keys: BTreeMap::new(),
+            screen_origin: [0, 0],
             facts_dir: dir.clone(),
         };
         assert_eq!(replay(&rt(&file), &file, 2, &dir.join("same")), Ok(0));
