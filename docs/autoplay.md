@@ -94,9 +94,9 @@ stuck_budget_factor = 2  # the next turn of a stuck game is that much longer
 mains_only = true        # only on mains power
 reports = "~/Загрузки/Автоигрок"
 
-[[games]]
+[[game]]
 config = "~/.config/brighella/autoplay/gothic-3.toml"
-[[games]]
+[[game]]
 name = "Age of Heroes 2"
 skip = "the original stays on the splash screen in midp-rt"
 ```
