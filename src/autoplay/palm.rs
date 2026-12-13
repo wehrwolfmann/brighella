@@ -835,10 +835,32 @@ fn play_step(m: &mut Machine, l: &Look, s: &Step) -> Result<String, String> {
 }
 
 /// Chooses and plays one action from look `l`.
-fn play_action(m: &mut Machine, l: &Look, mv: &Moves, rng: &mut Rng) -> Result<String, String> {
+fn play_action(
+    m: &mut Machine,
+    l: &Look,
+    mv: &Moves,
+    rng: &mut Rng,
+    hurt: bool,
+) -> Result<String, String> {
     // in a talk only the answers mean something (mostly)
     if l.talk != 0 && rng.f() < 0.85 {
         return play_step(m, l, &Step::Answer(rng.range(1, 3) as i64));
+    }
+    // hit back: the hero lost hit points and a creature stands next to him
+    if hurt && rng.f() < 0.75 {
+        let foe = l
+            .npcs
+            .iter()
+            .filter(|n| n.3 > 0)
+            .min_by_key(|n| (n.1 - l.x).abs().max((n.2 - l.y).abs()))
+            .filter(|n| (n.1 - l.x).abs().max((n.2 - l.y).abs()) <= 2);
+        if let Some(n) = foe {
+            let p = l.tile_point(n.1, n.2);
+            if Look::on_screen(p) {
+                m.tap(p, 45)?;
+                return Ok(format!("hit back at {} {}", n.1, n.2));
+            }
+        }
     }
     let mut w: Vec<f64> = mv.actions.iter().map(|a| a.2).collect();
     w.extend(mv.macros.iter().map(|m| m.0));
@@ -1208,14 +1230,17 @@ fn branch_inner(ctx: &Ctx, job: &BranchJob, out: &mut BranchOut) -> Result<(), S
         ));
     }
     let mut prev_vals = values(&look, &carry);
+    let mut last_hp = look.hp;
     let mut mine: HashMap<String, f64> = HashMap::new();
     for k in 0..job.actions {
         if t0.elapsed() > wall || super::service::stopping() {
             out.log.push("ветка: предел времени".into());
             break;
         }
+        let hurt = k > 0 && look.hp < last_hp;
+        last_hp = look.hp;
         let before = look.clone();
-        let what = play_action(&mut m, &look, ctx.moves, &mut rng)?;
+        let what = play_action(&mut m, &look, ctx.moves, &mut rng, hurt)?;
         look = m.look()?;
         if look.map != before.map && look.in_game() {
             // a new map: its loading screen waits for DONE
