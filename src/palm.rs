@@ -276,6 +276,9 @@ fn talk_to(text: &str) -> Option<&str> {
 /// * `new_game` — the first frame the hero stands on a map: name, class
 ///   (`combat_class`), raw stats (shown minus [`STAT_DISPLAY_BIAS`]);
 /// * `go_toward X Y`, `talk NAME` — lines of the journal;
+/// * `game_tick N` — a world tick of the original (`game_tick` events of its
+///   timeline, from `cp-uarm --trace-pc`), in order with the other actions of
+///   the frame;
 /// * `choose INDEX` — a tap on a row of answers while a talk is open (opened
 ///   by the tap whose `window` frames hold a `talk`, kept open while an
 ///   answer is followed by "...Load Speech" within `window` frames);
@@ -310,6 +313,14 @@ pub fn extract_semantics(
             continue;
         }
         for ev in events_of(row) {
+            if ev.get("kind").and_then(Value::as_str) == Some("game_tick") {
+                // The game's own clock: one world tick of the original. It
+                // runs at the speed of the emulated CPU, so the port cannot
+                // derive it and takes it as input, in order with the rest.
+                let n = ev.get("n").cloned().unwrap_or(Value::Null);
+                actions.push(json!({"tick": tick, "act": "game_tick", "n": n}));
+                continue;
+            }
             let Some(text) = trace_text(ev) else { continue };
             if let Some((x, y)) = go_toward(text) {
                 actions.push(json!({"tick": tick, "act": "go_toward", "x": x, "y": y}));
@@ -361,9 +372,10 @@ pub fn extract_semantics(
             }
             in_talk = false;
             let meant = actions.iter().any(|a| {
-                a["tick"]
-                    .as_u64()
-                    .is_some_and(|t| tick <= t && t <= tick + window)
+                a["act"] != "game_tick"
+                    && a["tick"]
+                        .as_u64()
+                        .is_some_and(|t| tick <= t && t <= tick + window)
             });
             if !meant {
                 actions.push(json!({"tick": tick, "act": "unmapped_tap", "x": x, "y": y}));
@@ -1562,6 +1574,35 @@ mod tests {
         assert_eq!(a[3]["name"], "Jyn, barkeep");
         assert_eq!(a[4]["index"], 1);
         assert_eq!(a[5]["index"], 0);
+    }
+
+    #[test]
+    fn game_ticks_are_actions_in_order_and_do_not_mean_a_tap() {
+        let rows = rows(&format!(
+            "{}\n{}\n{}\n",
+            r#"{"tick": 100, "map_id": 1, "hero": {"name": "Z", "combat_class": 2}}"#,
+            r#"{"tick": 130, "map_id": 1, "events": [{"kind": "game_tick", "n": 1}]}"#,
+            r#"{"tick": 200, "map_id": 1, "events": [{"kind": "game_tick", "n": 2}, {"kind": "trace", "text": "Go Toward Target. 10 9"}, {"kind": "game_tick", "n": 3}]}"#,
+        ));
+        let mut p = play();
+        p.events.retain(|e| e.tick == 120);
+        let a = extract_semantics(&rows, Some(&p), 60);
+        let acts: Vec<(u64, &str)> = a
+            .iter()
+            .map(|x| (x["tick"].as_u64().unwrap(), x["act"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            acts,
+            vec![
+                (100, "new_game"),
+                (120, "unmapped_tap"),
+                (130, "game_tick"),
+                (200, "game_tick"),
+                (200, "go_toward"),
+                (200, "game_tick"),
+            ]
+        );
+        assert_eq!(a[5]["n"], 3);
     }
 
     #[test]
