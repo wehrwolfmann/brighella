@@ -236,6 +236,10 @@ pub fn pick(row: &Value, key: &str) -> Value {
     v.clone()
 }
 
+/// Frames after the map's first row in which the hero takes the HP and mana
+/// of the character sheet.
+const NEW_GAME_SETTLE: u64 = 3;
+
 fn map_started(row: &Value) -> bool {
     row.get("map_id")
         .and_then(Value::as_i64)
@@ -320,11 +324,23 @@ pub fn extract_semantics(
                     json!(hero.get(*k).and_then(Value::as_i64).unwrap_or(0) - STAT_DISPLAY_BIAS)
                 })
                 .collect();
+            // HP and mana as spent on the character sheet (its ± buttons
+            // move +8/+0x3c, code2+0x1a60) reach the hero with the map load,
+            // a frame after the map's first row: take them a few frames on.
+            let settled = rows
+                .iter()
+                .filter(|r| (tick..=tick + NEW_GAME_SETTLE).contains(&tick_of(r)))
+                .filter_map(|r| r.get("hero"))
+                .last()
+                .cloned()
+                .unwrap_or_else(|| hero.clone());
             actions.push(json!({
                 "tick": tick, "act": "new_game",
                 "name": hero.get("name").cloned().unwrap_or(json!("")),
                 "class_id": hero.get("combat_class").cloned().unwrap_or(Value::Null),
                 "stats": stats,
+                "hp": settled.get("max_hp").cloned().unwrap_or(Value::Null),
+                "mana": settled.get("max_mana").cloned().unwrap_or(Value::Null),
             }));
         }
         if !started {
