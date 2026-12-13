@@ -71,6 +71,9 @@ pub struct Runtime {
     /// The robot script's key names → X keysyms the window takes for them.
     #[serde(default)]
     pub keys: BTreeMap<String, String>,
+    /// Where the game's screen (0,0 of a pointer event) is in the window.
+    #[serde(default)]
+    pub screen_origin: [i64; 2],
     /// The folder of the facts file (set when read from one).
     #[serde(skip)]
     pub facts_dir: PathBuf,
@@ -154,6 +157,16 @@ pub struct Press {
     pub times: u32,
     #[serde(default)]
     pub every_ms: u64,
+    /// `key = "POINTER"`: a touch of the game's screen at this point
+    /// (display pixels of the game, 0,0 at its top left; the facts'
+    /// `screen_origin` places it in the window).
+    #[serde(default)]
+    pub x: Option<i64>,
+    #[serde(default)]
+    pub y: Option<i64>,
+    /// A drag: the pointer moves from `x`,`y` to here while held.
+    #[serde(default)]
+    pub to: Option<[i64; 2]>,
 }
 
 fn default_hold() -> u64 {
@@ -169,12 +182,26 @@ pub struct KeyMove {
     pub at_ms: u64,
     pub key: String,
     pub down: bool,
+    /// A pointer move: where the pointer is (with `down` — pressed there,
+    /// `drag` — moved there while held, else released there).
+    pub point: Option<(i64, i64)>,
+    pub drag: bool,
 }
+
+/// Steps of a drag between its press and its release.
+const DRAG_STEPS: u64 = 4;
 
 impl Script {
     pub fn parse(text: &str) -> Result<Script, String> {
         let s: Script = toml::from_str(text).map_err(|e| e.to_string())?;
         for p in &s.press {
+            let pointer = p.key == POINTER;
+            if pointer != (p.x.is_some() && p.y.is_some()) || (!pointer && p.to.is_some()) {
+                return Err(format!(
+                    "press {} at {} ms: x and y (and `to`) belong to key = \"POINTER\", which needs both",
+                    p.key, p.at_ms
+                ));
+            }
             if p.times > 1 && p.every_ms <= p.hold_ms {
                 return Err(format!(
                     "press {} at {} ms: every_ms must be longer than hold_ms",
@@ -199,15 +226,36 @@ impl Script {
         for p in &self.press {
             for i in 0..p.times.max(1) as u64 {
                 let at = p.at_ms + i * p.every_ms;
+                let start = p.x.zip(p.y);
+                let end = p.to.map(|[x, y]| (x, y)).or(start);
                 v.push(KeyMove {
                     at_ms: at,
                     key: p.key.clone(),
                     down: true,
+                    point: start,
+                    drag: false,
                 });
+                if let (Some((x0, y0)), Some(_)) = (start, p.to) {
+                    let (x1, y1) = end.unwrap_or((x0, y0));
+                    for k in 1..DRAG_STEPS {
+                        v.push(KeyMove {
+                            at_ms: at + p.hold_ms * k / DRAG_STEPS,
+                            key: p.key.clone(),
+                            down: true,
+                            point: Some((
+                                x0 + (x1 - x0) * k as i64 / DRAG_STEPS as i64,
+                                y0 + (y1 - y0) * k as i64 / DRAG_STEPS as i64,
+                            )),
+                            drag: true,
+                        });
+                    }
+                }
                 v.push(KeyMove {
                     at_ms: at + p.hold_ms,
                     key: p.key.clone(),
                     down: false,
+                    point: end,
+                    drag: false,
                 });
             }
         }
@@ -1193,6 +1241,29 @@ fn drive(
         if let Ok(Some(s)) = child.try_wait() {
             return Err(format!("the runtime exited during the script ({s})"));
         }
+        if let Some((x, y)) = m.point {
+            let (wx, wy) = (x + rt.screen_origin[0], y + rt.screen_origin[1]);
+            let (xs, ys) = (wx.to_string(), wy.to_string());
+            let mut args = vec!["mousemove", "--window", window.as_str(), &xs, &ys];
+            if !m.drag {
+                args.push(if m.down { "mousedown" } else { "mouseup" });
+                args.push("1");
+            }
+            display.xdotool(&args)?;
+            let _ = writeln!(
+                journal,
+                "{:>7} ms  {} POINTER at {x},{y} (window {wx},{wy})",
+                start.elapsed().as_millis(),
+                if m.drag {
+                    "drag"
+                } else if m.down {
+                    "down"
+                } else {
+                    "up  "
+                },
+            );
+            continue;
+        }
         let sym = rt.keysym(&m.key);
         display.xdotool(&[if m.down { "keydown" } else { "keyup" }, sym])?;
         let _ = writeln!(
@@ -1479,6 +1550,55 @@ mod tests {
     }
 
     #[test]
+    fn a_pointer_press_and_a_drag_become_pointer_moves() {
+        let s = Script::parse(
+            r#"
+            end_ms = 5000
+            [[press]]
+            at_ms = 1000
+            key = "POINTER"
+            x = 10
+            y = 20
+            [[press]]
+            at_ms = 2000
+            key = "POINTER"
+            x = 0
+            y = 0
+            to = [40, 80]
+            hold_ms = 400
+            "#,
+        )
+        .unwrap();
+        type Move = (u64, Option<(i64, i64)>, bool, bool);
+        let m: Vec<Move> = s
+            .moves()
+            .iter()
+            .map(|m| (m.at_ms, m.point, m.down, m.drag))
+            .collect();
+        assert_eq!(
+            m,
+            vec![
+                (1000, Some((10, 20)), true, false),
+                (1120, Some((10, 20)), false, false),
+                (2000, Some((0, 0)), true, false),
+                (2100, Some((10, 20)), true, true),
+                (2200, Some((20, 40)), true, true),
+                (2300, Some((30, 60)), true, true),
+                (2400, Some((40, 80)), false, false),
+            ]
+        );
+        // a point without POINTER, or POINTER without a point, is refused
+        assert!(Script::parse(
+            "end_ms = 900\n[[press]]\nat_ms = 1\nkey = \"FIRE\"\nx = 1\ny = 1\n"
+        )
+        .is_err());
+        assert!(
+            Script::parse("end_ms = 900\n[[press]]\nat_ms = 1\nkey = \"POINTER\"\nx = 1\n")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn a_script_that_ends_too_early_or_overlaps_its_repeats_is_refused() {
         assert!(Script::parse("end_ms = 100\n[[press]]\nat_ms = 50\nkey = \"UP\"\n").is_err());
         assert!(Script::parse(
@@ -1548,6 +1668,7 @@ mod tests {
             ],
             window_name: "x".into(),
             keys: BTreeMap::new(),
+            screen_origin: [0, 0],
             facts_dir: dir.clone(),
         };
         assert_eq!(replay(&rt(&file), &file, 2, &dir.join("same")), Ok(0));

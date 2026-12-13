@@ -1991,7 +1991,7 @@ Exit codes: 0 — recorded / every run matched; 1 — the display, the window or
 the runtime failed (no playthrough, no hashes); 2 — bad arguments, a bad
 script or facts file; 3 — a run diverged.
 
-The file (`"format": "midp-playthrough"`, `"version": 3`) is JSON with one
+The file (`"format": "midp-playthrough"`, versions 1 … 6) is JSON with one
 event or frame per line; the robot reads `ticks`, `events` (a `"nudge"`
 event is a tick the runtime asked for itself, see the runtime's own
 documentation), `scheduler` (the runtime's scheduling rules — for midp-rt
@@ -1999,8 +1999,16 @@ documentation), `scheduler` (the runtime's scheduling rules — for midp-rt
 `env` (version 3: what the game saw of the machine — `microedition.locale`,
 fixed by the runtime instead of the host's language; the report shows it),
 `meta` and `frames` — the ticks on which the frame hash changes
-(`{"tick": 0, "sha256": …}` first), so a still screen costs one line. A
-reader refuses a newer version. Whether a replay can honour a recording made
+(`{"tick": 0, "sha256": …}` first), so a still screen costs one line. The
+later versions add, and the robot reads and shows:
+
+| version | adds | the robot |
+|---|---|---|
+| 4 | `env` `"text"`: the glyph set text was drawn from (`midp-glyphs-1/<16 hex digits>`) | shown in the schedule line (`text …`) |
+| 5 | pointer events: `{"tick": T, "key": "POINTER", "action": "press" \| "drag" \| "release", "x": X, "y": Y}` (display pixels; `x`, `y` required) | counted (`N pointer events`); `last key before it` names the point (`POINTER drag at 121,60`); a pointer event in an older version, or one without its point, is a broken file |
+| 6 | `rms`: `{"manager": "file", "stores": [{"name": …, "records": [{"id": 1, "data": "<base64>"}]}]}` — the run used the file record store and started with these stores (`null` or absent: the memory store) | shown (`rms file (N stores at the start)`); a store without a name is a broken file |
+
+Keys a reader does not know are ignored; a newer version is refused. Whether a replay can honour a recording made
 under other rules (an older version, another scheduler) is the runtime's
 call: midp-rt refuses a version 1 file — recorded without its scheduler —
 and asks for it to be recorded again, and replays a version 2 file (no
@@ -2099,3 +2107,156 @@ tavern_buy: diverged — state step 2 (original frame 3928): the port has no suc
 Exit codes: 0 — every etalon matched; 3 — an etalon diverged (in meaning,
 or in frames with `--frames`); 1 — none diverged but one had no verdict (the
 port failed, no port hashes with `--frames`, no etalons); 2 — bad arguments.
+
+## J2ME games and their ports: `j2me-check`
+
+For J2ME games the translation is Arlecchino's (`decompile`, `port-rust`,
+`port-check`, `run --record`, `replay`, and its runtime midp-rt with the
+deterministic scheduler `det-v1`). The robot runs the chain around them the
+same way every time and gives one verdict — for a corpus of games with
+recordings, and for a new game without any.
+
+```text
+<robot> j2me-check [--config FILE] [--game NAME]… [--no-gate] [--no-names]
+<robot> j2me-check [--config FILE] --scout JAR… [--out DIR] [--full-3d]
+<robot> j2me-check [--config FILE] --scout-catalog CATALOG.tsv --jar-dir DIR [--out DIR]
+<robot> j2me-check --scout-summary DIR
+```
+
+### The corpus file
+
+Games and their recordings are not in git: they are listed in
+`~/.config/brighella/j2me-corpus.toml` (`--config` for another one).
+
+```toml
+[tools]
+arlecchino = "~/arlecchino/target/release/arlecchino"   # default: from PATH
+midp_rt = "~/arlecchino/midp-rt/build/midp-rt.jar"      # lib/asm-*.jar next to it
+jrt = "~/arlecchino/jrt"                                 # port-rust --jrt
+source = "~/arlecchino"        # scripts/determinism-gate.sh, assets/port-rust-api.tsv
+cargo_target = "~/build/j2me-target"   # shared CARGO_TARGET_DIR of the ports
+
+[check]
+work = "~/build/j2me-check"    # crates, logs, report.md / report.json
+timeout_s = 1500               # the limit of one step (decompile, build, port-check)
+gate_runs = 3                  # determinism-gate.sh runs per jar (0 — no gate)
+gate_ticks = 400
+gate_par = 1
+
+[scout]
+work = "~/build/j2me-scout"
+ticks = 300                    # the robot's run of the original
+timeout_s = 900
+snapshot_every = 50
+
+[[game]]
+name = "Lighthouse"                         # an invented game
+jar = "~/J2ME/Lighthouse_240x320.jar"
+decompiled = "~/build/lighthouse/dec"       # optional: else decompiled once into work
+names_map = "~/build/lighthouse/names.map"  # optional: a person's names (copied, never changed)
+observed = "~/build/lighthouse/observed.json"   # optional: names-observe candidates
+playthroughs = ["~/play/lighthouse-menus.json", "~/play/lighthouse-level1.json"]
+```
+
+### The check of a corpus
+
+For every game (or the `--game` ones):
+
+1. `arlecchino decompile` unless `decompiled` is given (cached: a folder with
+   `merged/` is not decompiled again);
+2. `port-rust --names auto` (with `observed` and a copy of `names_map`) and
+   `port-rust --names off`, each built with `cargo build --release`;
+3. `port-check` of both ports against every recording; the robot reads each
+   recording itself first (versions 1 … 6, see "Playthroughs") — a file it
+   cannot read is no verdict;
+4. **names-check**: the verdict with readable names must be the verdict
+   without them (MATCH stays MATCH, a divergence stays at its tick) —
+   otherwise `CHANGED`, and the recording counts as diverged (`--no-names`
+   skips the second port);
+5. **determinism-gate**: Arlecchino's `scripts/determinism-gate.sh` on the
+   corpus's jars (`gate_runs` runs of `gate_ticks` ticks each, the JVM varied
+   per run); a jar that does not draw the same frames every time makes its
+   recordings "no verdict" (`--no-gate` skips it).
+
+`work/report.md` has one row per recording — game, recording, version,
+ticks, events (pointer events counted), `todo_ai` of the port, the verdict of
+the port with names and without, names-check, determinism-gate, the verdict
+and the first divergence (tick, expected/got hashes, the last key or pointer
+event before it, and the line about the pictures: `work/GAME/auto/check-REC/
+diverged/tick_K_{reference,port,diff}.png`). `work/report.json`
+(`"format": "brighella-j2me-check"`) is the same for a CI-like run. Exit
+codes as `port-check`'s: 0 — every recording matched; 3 — one diverged; 1 —
+none diverged but one had no verdict; 2 — bad arguments.
+
+### Scouting a new game: `--scout`
+
+A jar without recordings. The robot, in `OUT/STEM/`:
+
+* reads the jar: the manifest (name, vendor, version, profile), the classes,
+  and every platform member the classes call — as `port-rust`'s API table
+  writes them (`javax.microedition.lcdui.Graphics.drawString(java.lang.String,int,int,int)void`;
+  a call inherited through the game's own classes is named by the platform
+  class it comes from). `api.txt` lists them with their call sites, marking
+  those the table (`source/assets/port-rust-api.tsv`) has no line for. It
+  also notes 3D (M3G, MascotCapsule, JSR-239), network (HTTP, sockets, SMS,
+  Bluetooth, push), vendor APIs and optional packages;
+* a game that needs 3D is only read (`--full-3d` runs it anyway): the port
+  has no 3D stage;
+* runs the original in midp-rt under det-v1 for `ticks` ticks with robot
+  keys (`arlecchino run --headless --inputs keys.json --record run.json
+  --record-ticks N`): first the keys that get through title screens and
+  menus, then keys from a generator seeded by the jar's name, so a game
+  always gets the same keys. The recording is a playthrough like any other;
+* replays it with frames (it must match itself) and keeps snapshots every
+  `snapshot_every` ticks (`snapshots/frame_NNNN.png`);
+* decompiles, translates (`port-rust`) and builds the port; the `todo_ai`
+  left are split into missing platform API (reasons `api <member>`) and the
+  rest;
+* checks the port against the robot's run (`port-check`).
+
+`scout.json` keeps it all, with a category: `translates` (the port builds
+and draws the robot's run frame for frame), `builds-diverges`, `needs-work`
+(the port does not build yet), `no-start` (the original does not start in
+midp-rt), `3d`, `unreadable`. `--scout-catalog CATALOG.tsv --jar-dir DIR`
+scouts every jar a catalog lists (the first column; `.sis`, `.sisx`, `.zip`
+are left out). For many games run one jar per command, so a queue (and a
+time limit per game) can hold each — and `--scout-summary DIR` makes
+`DIR/summary.md` of every `scout.json` there: the categories, the API the
+translations lack by the number of games that want it (and by class), the
+platform members missing from the table, and one row per jar.
+
+### Quiet and offline
+
+Every tool the robot starts runs without sound — ALSA sees a null device
+only (`ALSA_CONFIG_PATH` → `alsa-null.conf` in the work folder), Pulse and
+PipeWire clients cannot connect — and without network: midp-rt refuses every
+connection under det-v1, and a dead HTTP proxy is set for any other Java
+run. Each step runs in a process group of its own and is killed whole at
+`timeout_s`.
+
+### Recording with the robot: pointer events
+
+`playthrough record` (above) plays keys; for a game that is played with the
+screen (playthrough version 5), a `[[press]]` with `key = "POINTER"` and a
+point touches the screen — `x`, `y` in the game's display pixels, a drag with
+`to = [x, y]` (the pointer moves there in steps while held):
+
+```toml
+[[press]]
+at_ms = 6000
+key = "POINTER"
+x = 120
+y = 160
+
+[[press]]
+at_ms = 8000
+key = "POINTER"
+x = 30
+y = 40
+to = [200, 280]
+hold_ms = 600
+```
+
+The facts say where the game's screen is in the window: `screen_origin =
+[0, 23]` for midp-rt's window (its menu bar is 23 pixels high). A recording
+with such touches is version 5; one with keys only stays version 4.

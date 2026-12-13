@@ -14,6 +14,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("edge-check") {
         std::process::exit(brighella::palm::main(&args[1..]));
     }
+    // J2ME ports against their recordings, and scouting new games.
+    if args.first().map(String::as_str) == Some("j2me-check") {
+        std::process::exit(brighella::j2me::main(&args[1..]));
+    }
     let window = args
         .iter()
         .enumerate()
@@ -34,6 +38,7 @@ fn main() {
         eprintln!(
             "       brighella edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]"
         );
+        eprintln!("       brighella j2me-check [--config FILE] [--scout JAR…] (see docs/robot.md)");
         std::process::exit(2);
     };
     let exe = Path::new(&window)
