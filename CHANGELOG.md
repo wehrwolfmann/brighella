@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `edge-check`: three more actions of the original — `key K` (an arrow key's
+  "DoButton!"), `field_tap X Y` (a tap on the world view that turned or moved
+  the hero, without a path) and `reload_world` (the world's pictures loaded
+  again without a teleport). With `--frames` the port draws the original's
+  screen in a run of its own, from the etalon's playthrough (`--original
+  NAME.json`), and a port's hashes may start at a later tick
+  (`"first_tick"`): the ticks before it are left out.
 - `edge-check`: a port of a Palm OS game against every recording of the
   original in a folder (`--etalons`). Reads the `palm-playthrough` format
   (version 1, and the `palm-playthrough-hashes` files of its replays) and

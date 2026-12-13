@@ -143,6 +143,22 @@ pub fn parse_playthrough(text: &str) -> Result<PalmPlaythrough, String> {
         events.push(PalmEvent { tick, cmd });
     }
     let frames = match v.get("frames").and_then(Value::as_array) {
+        // `first_tick`: a port that draws from the launch of the game on
+        // (EDGE `edge-replay --original`: 890) — the ticks before it are
+        // not drawn (an empty hash), and the comparison starts there.
+        Some(a)
+            if v.get("first_tick")
+                .and_then(Value::as_u64)
+                .is_some_and(|t| t > 0) =>
+        {
+            let mut items = vec![json!({"tick": 0, "sha256": ""})];
+            items.extend(
+                a.iter()
+                    .filter(|f| f.get("tick").and_then(Value::as_u64) != Some(0))
+                    .cloned(),
+            );
+            expand_frames(&items, ticks)?
+        }
         Some(a) => expand_frames(a, ticks)?,
         None => Vec::new(),
     };
@@ -240,6 +256,41 @@ pub fn pick(row: &Value, key: &str) -> Value {
 /// of the character sheet.
 const NEW_GAME_SETTLE: u64 = 3;
 
+/// Height of the world view: a tap below it is on the HUD.
+const FIELD_H: i64 = 240;
+
+/// "Loading World Bitmaps" this many frames after "Teleport Hero!" belongs
+/// to the teleport; later it is a reload of the world's pictures.
+const RELOAD_AFTER_TELEPORT: u64 = 200;
+
+/// The hero turned or began a step within `window` frames after `tick`
+/// (facing, state or tile changed).
+fn hero_reacted(rows: &[Value], tick: u64, window: u64) -> bool {
+    let key = |r: &Value| {
+        let h = r.get("hero")?;
+        Some((
+            h.get("facing").cloned(),
+            h.get("state").cloned(),
+            h.get("tile_x").cloned(),
+            h.get("tile_y").cloned(),
+        ))
+    };
+    let mut before = None;
+    for r in rows {
+        let t = tick_of(r);
+        if t > tick + window {
+            break;
+        }
+        let Some(k) = key(r) else { continue };
+        if t <= tick {
+            before = Some(k);
+        } else if before.as_ref().is_some_and(|b| *b != k) {
+            return true;
+        }
+    }
+    false
+}
+
 fn map_started(row: &Value) -> bool {
     row.get("map_id")
         .and_then(Value::as_i64)
@@ -288,6 +339,17 @@ fn talk_to(text: &str) -> Option<&str> {
 /// * `choose INDEX` — a tap on a row of answers while a talk is open (opened
 ///   by the tap whose `window` frames hold a `talk`, kept open while an
 ///   answer is followed by "...Load Speech" within `window` frames);
+/// * `key K` — "DoButton!" of the journal after an arrow key went down
+///   (the last `key K down` of the playthrough within `window` frames): the
+///   hero's diagonal step (`code3+0x4380` and its neighbours);
+/// * `reload_world` — "Loading World Bitmaps" with no teleport within
+///   [`RELOAD_AFTER_TELEPORT`] frames, after the world ran: the world's
+///   pictures again (DONE of the doll after a change of armour) — the UI
+///   decides that, the port takes it as input;
+/// * `field_tap X Y` — a tap on the world view (y < [`FIELD_H`]) with no
+///   action, after which the hero turned or began a step (`code3+0x3526`:
+///   no path to the tile); its frame is the pen's release, before the world
+///   tick of that frame (the game takes the pen late);
 /// * `unmapped_tap X Y` — a tap with no action within `window` frames: the
 ///   port skips it, the list shows what is not translated.
 pub fn extract_semantics(
@@ -313,6 +375,22 @@ pub fn extract_semantics(
         .collect();
     let mut game_ticks = 0usize;
     let mut prev_marker: Option<&str> = None;
+    // Arrow keys of the playthrough: the frame it went down and the key.
+    let keys: Vec<(u64, String)> = play
+        .map(|p| {
+            p.events
+                .iter()
+                .filter_map(|e| match e.cmd.as_slice() {
+                    [k, key, d, ..] if k == "key" && d == "down" => Some((e.tick, key.clone())),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut last_teleport: Option<u64> = None;
+    let mut ticked = false;
+    // field taps go before the world tick of their frame
+    let mut before_tick: Vec<usize> = Vec::new();
     for row in rows {
         let tick = tick_of(row);
         if !started && map_started(row) {
@@ -367,6 +445,7 @@ pub fn extract_semantics(
                 let world = worlds.get(game_ticks).copied().unwrap_or(false);
                 game_ticks += 1;
                 actions.push(json!({"tick": tick, "act": "game_tick", "n": n, "world": world}));
+                ticked = true;
                 continue;
             }
             let Some(text) = trace_text(ev) else { continue };
@@ -379,8 +458,29 @@ pub fn extract_semantics(
                     json!({"tick": tick, "act": "go_toward", "x": x, "y": y, "in_tick": in_tick}),
                 );
             }
+            if text.starts_with("DoButton!") {
+                // `code1+0xf36`: the arrow's handler runs in this frame,
+                // before the world tick
+                let key = keys
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| *t <= tick && tick <= t + window)
+                    .map(|(_, k)| k.clone());
+                if let Some(key) = key {
+                    actions.push(json!({"tick": tick, "act": "key", "key": key}));
+                }
+            }
             if let Some(name) = talk_to(text) {
                 actions.push(json!({"tick": tick, "act": "talk", "name": name}));
+            }
+            if text.starts_with("Teleport Hero!") {
+                last_teleport = Some(tick);
+            }
+            if text.starts_with("Loading World Bitmaps")
+                && ticked
+                && last_teleport.is_none_or(|t| tick.saturating_sub(t) > RELOAD_AFTER_TELEPORT)
+            {
+                actions.push(json!({"tick": tick, "act": "reload_world"}));
             }
             // `code7+0x2eba`: the key check before a step opens a door.
             if text.starts_with("Unlocked?") {
@@ -437,12 +537,36 @@ pub fn extract_semantics(
                         .is_some_and(|t| tick <= t && t <= tick + window)
             });
             if !meant {
-                actions.push(json!({"tick": tick, "act": "unmapped_tap", "x": x, "y": y}));
+                if y < FIELD_H && hero_reacted(rows, tick, window) {
+                    let up = play
+                        .events
+                        .iter()
+                        .find(|e| {
+                            e.tick >= tick
+                                && matches!(e.cmd.as_slice(), [p, u, ..] if p == "pen" && u == "up")
+                        })
+                        .map_or(tick, |e| e.tick);
+                    before_tick.push(actions.len());
+                    actions.push(json!({"tick": up, "act": "field_tap", "x": x, "y": y}));
+                } else {
+                    actions.push(json!({"tick": tick, "act": "unmapped_tap", "x": x, "y": y}));
+                }
             }
         }
     }
-    actions.sort_by_key(|a| a["tick"].as_u64().unwrap_or(0));
-    actions
+    let mut keyed: Vec<(u64, bool, Value)> = actions
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| {
+            (
+                a["tick"].as_u64().unwrap_or(0),
+                !before_tick.contains(&i),
+                a,
+            )
+        })
+        .collect();
+    keyed.sort_by_key(|(t, after, _)| (*t, *after));
+    keyed.into_iter().map(|(_, _, a)| a).collect()
 }
 
 pub fn parse_actions(text: &str) -> Result<Vec<Value>, String> {
@@ -964,10 +1088,17 @@ pub fn check_frames(orig: &[String], port: &[String]) -> FramesResult {
             ..Default::default()
         };
     }
-    match compare_frames(orig, port) {
+    // ticks the port does not draw (before its `first_tick`) are left out
+    let first = port
+        .iter()
+        .position(|h| !h.is_empty())
+        .unwrap_or(0)
+        .min(orig.len());
+    match compare_frames(&orig[first..], port.get(first..).unwrap_or(&[])) {
         Outcome::Match { frames } => FramesResult {
             verdict: "match".into(),
             frames,
+            note: (first > 0).then(|| format!("from tick {first} (the port draws from there)")),
             ..Default::default()
         },
         Outcome::Diverged {
@@ -977,7 +1108,7 @@ pub fn check_frames(orig: &[String], port: &[String]) -> FramesResult {
         } => FramesResult {
             verdict: "diverged".into(),
             frames: orig.len(),
-            tick: Some(tick),
+            tick: Some(first + tick),
             original: Some(expected),
             port: (!got.is_empty()).then_some(got),
             note: None,
@@ -1410,25 +1541,38 @@ fn check_one(o: &Opts, et: &Etalon, with_original: bool) -> Result<EtalonResult,
         .arg(play.ticks.to_string())
         .arg("-o")
         .arg(&port_tl);
+    let logf = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let run = |cmd: &mut Command, logf: &std::fs::File| -> Result<(), String> {
+        let status = cmd
+            .stdin(Stdio::null())
+            .stdout(logf.try_clone().map_err(|e| e.to_string())?)
+            .stderr(logf.try_clone().map_err(|e| e.to_string())?)
+            .status()
+            .map_err(|e| format!("{}: {e}", o.port_bin))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the port's replay failed ({status}); see {}",
+                log.display()
+            ))
+        }
+    };
+    run(&mut cmd, &logf)?;
     if with_original {
+        // The original's screen is a run of its own: the same pen input by
+        // frame as the emulator's, from the etalon's playthrough
+        // (`PORT --original PLAY.json`), not from the semantic actions.
+        let mut cmd = Command::new(&o.port_bin);
         cmd.arg("--original")
+            .arg(&et.playthrough)
+            .arg("--ticks")
+            .arg(play.ticks.to_string())
             .arg("--hashes-out")
             .arg(&hashes)
             .arg("--frames-dir")
             .arg(&port_frames);
-    }
-    let logf = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
-    let status = cmd
-        .stdin(Stdio::null())
-        .stdout(logf.try_clone().map_err(|e| e.to_string())?)
-        .stderr(logf)
-        .status()
-        .map_err(|e| format!("{}: {e}", o.port_bin))?;
-    if !status.success() {
-        return Err(format!(
-            "the port's replay failed ({status}); see {}",
-            log.display()
-        ));
+        run(&mut cmd, &logf)?;
     }
     let port = read_timeline(&port_tl)?;
 
@@ -1671,6 +1815,58 @@ mod tests {
         assert_eq!(a[4]["in_tick"], true);
     }
 
+    /// The arrow keys, a tap on the field with no path and a reload of the
+    /// world's pictures (EDGE etalons town_walk and shop_sell).
+    #[test]
+    fn arrow_keys_field_taps_and_world_reloads_are_actions() {
+        let rows = rows(&[
+            r#"{"tick": 100, "map_id": 1, "hero": {"name": "Z", "combat_class": 2, "facing": 3, "tile_x": 10, "tile_y": 10}}"#,
+            r#"{"tick": 150, "map_id": 1, "events": [{"kind": "game_tick", "n": 1}, {"kind": "trace", "text": "DoButton!"}]}"#,
+            r#"{"tick": 200, "map_id": 1, "events": [{"kind": "game_tick", "n": 2}]}"#,
+            r#"{"tick": 212, "map_id": 1, "hero": {"name": "Z", "combat_class": 2, "facing": 5, "tile_x": 10, "tile_y": 10}}"#,
+            r#"{"tick": 300, "map_id": 1, "events": [{"kind": "trace", "text": "Teleport Hero!"}]}"#,
+            r#"{"tick": 320, "map_id": 2, "events": [{"kind": "trace", "text": "Loading World Bitmaps..."}]}"#,
+            r#"{"tick": 900, "map_id": 2, "events": [{"kind": "trace", "text": "Loading World Bitmaps..."}]}"#,
+        ]
+        .join("\n"));
+        let ev = |tick: u64, cmd: &[&str]| PalmEvent {
+            tick,
+            cmd: cmd.iter().map(|s| s.to_string()).collect(),
+        };
+        let mut p = play();
+        p.events = vec![
+            ev(147, &["key", "up", "down"]),
+            ev(149, &["key", "up", "up"]),
+            ev(196, &["pen", "297", "228"]),
+            ev(200, &["pen", "up"]),
+            ev(400, &["pen", "35", "300"]),
+            ev(404, &["pen", "up"]),
+        ];
+        let a = extract_semantics(&rows, Some(&p), 60);
+        let acts: Vec<(u64, &str)> = a
+            .iter()
+            .map(|x| (x["tick"].as_u64().unwrap(), x["act"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            acts,
+            vec![
+                (100, "new_game"),
+                (150, "game_tick"),
+                (150, "key"),
+                // the release frame, before that frame's world tick
+                (200, "field_tap"),
+                (200, "game_tick"),
+                (400, "unmapped_tap"),
+                (900, "reload_world"),
+            ]
+        );
+        assert_eq!(a[2]["key"], "up");
+        assert_eq!(
+            (a[3]["x"].clone(), a[3]["y"].clone()),
+            (json!(297), json!(228))
+        );
+    }
+
     #[test]
     fn without_the_playthrough_only_the_journal_speaks() {
         let a = extract_semantics(&original(), None, 60);
@@ -1872,6 +2068,19 @@ mod tests {
         let f = check_frames(&o, &["a"].map(String::from));
         assert_eq!((f.tick, f.port.clone()), (Some(1), None));
         assert_eq!(check_frames(&[], &o).verdict, "no_verdict");
+        // a port that draws from tick 1 on (`first_tick`): tick 0 is left out
+        let late = ["", "b", "c"].map(String::from);
+        let f = check_frames(&["a", "b", "c"].map(String::from), &late);
+        assert_eq!(f.verdict, "match");
+        assert_eq!(f.frames, 2);
+        let f = check_frames(&["a", "b", "d"].map(String::from), &late);
+        assert_eq!(f.tick, Some(2));
+        let h = parse_playthrough(
+            r#"{"format": "palm-playthrough-hashes", "version": 1, "ticks": 4, "first_tick": 2,
+                "frames": [{"tick": 2, "sha256": "c"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(h.frames, vec!["", "", "c", "c"]);
     }
 
     #[test]

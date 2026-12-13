@@ -2050,7 +2050,11 @@ For every etalon of `--etalons` (default `emulator/playthrough`: each
 1. **The semantic actions** — what each tap of the original meant, from its
    journal: `new_game` (the first frame on a map: name, class, raw stats),
    `go_toward X Y`, `talk NAME`, `choose INDEX` (a tap on a row of answers
-   while a talk is open), `unmapped_tap X Y` (a tap with no meaning within
+   while a talk is open), `open_door`, `game_tick N`, `key K` ("DoButton!"
+   after an arrow key went down), `reload_world` ("Loading World Bitmaps"
+   with no teleport before it), `field_tap X Y` (a tap on the world view —
+   y < 240 — after which the hero turned or stepped; at the pen's release,
+   before that frame's world tick), `unmapped_tap X Y` (a tap with no meaning within
    `--window` frames, default 60 — the port skips it). The same rules as
    the EDGE port's `emulator/playthrough.py semantics`. They are kept in
    `OUT/NAME/actions.jsonl` and taken from there while the file is newer
@@ -2072,10 +2076,13 @@ For every etalon of `--etalons` (default `emulator/playthrough`: each
    outcome is `talk NAME — failed: …`), `item +N` / `item -N` (original:
    "Added Item #N"; port: `ItemGained(N)` / `ItemLost(N)`).
 5. **The frames**, with `--frames`, when the port's `--help` names
-   `--original`: the port is run with `--original --hashes-out
-   OUT/NAME/port.hashes.json --frames-dir OUT/NAME/port.frames` (it draws
-   the original's 320×320 screen and writes the emulator's hashes form), and
-   the frames are compared tick by tick with the etalon's. On the first
+   `--original`: a second run of the port, `--original ETALONS/NAME.json
+   --ticks TICKS --hashes-out OUT/NAME/port.hashes.json --frames-dir
+   OUT/NAME/port.frames` — the same pen input by frame as the emulator's,
+   from the etalon's playthrough (it draws the original's 320×320 screen and
+   writes the emulator's hashes form), and the frames are compared tick by
+   tick with the etalon's. A port that draws only from some tick on says so
+   with `"first_tick"` in its hashes; the ticks before it are left out. On the first
    differing frame the robot saves `tick_K_original.png`, `tick_K_port.png`
    and `tick_K_diff.png` into `OUT/NAME/diverged/` — from the original's
    PNGs (`--orig-frames DIR` — `DIR/NAME/` or `DIR` itself — default
