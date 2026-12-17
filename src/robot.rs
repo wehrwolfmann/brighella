@@ -6550,7 +6550,8 @@ impl Run<'_> {
         waiting: &[String],
         flat: f64,
     ) -> Outcome {
-        let cards = sc::judge_pictures(&self.seen(true), target, size, part, waiting);
+        let (seen, clipped) = self.seen_cards_in_view(target, size);
+        let cards = sc::judge_pictures(&seen, target, size, part, waiting);
         if cards.is_empty() {
             return Outcome::Fail(format!("no {} on screen to judge", target.describe()));
         }
@@ -6595,14 +6596,75 @@ impl Run<'_> {
             }
         }
         if bad.is_empty() {
+            let cut = if clipped > 0 {
+                format!(" ({clipped} cut by the view's edge not judged)")
+            } else {
+                String::new()
+            };
             Outcome::Pass(format!(
-                "{} × {}: {drawn} with a picture, {waits} with the stand-in",
+                "{} × {}: {drawn} with a picture, {waits} with the stand-in{cut}",
                 cards.len(),
                 target.describe()
             ))
         } else {
             Outcome::Fail(bad.join("; "))
         }
+    }
+
+    /// The tree of the main window for judging the pictures of cards
+    /// (`target` of `size`): only cards wholly in view are shown — one cut by
+    /// the edge of its scrolled area (the last row above the page buttons)
+    /// is SHOWING too, and its rectangle would cut out whatever covers its
+    /// hidden part. The second number is how many were left out so.
+    fn seen_cards_in_view(&self, target: &Target, size: &sc::SizeReq) -> (Vec<sc::Seen>, usize) {
+        let win = self.s.windows().into_iter().find(|w| w.main);
+        let nodes = self.s.at.walk(&self.s.main(), true);
+        let mut clipped = 0;
+        // The visible span of the grid, found once a look: `placed` walks
+        // the whole window, and doing that for every card made one look of
+        // a store page last tens of seconds. All cards of the size asked
+        // for sit in one scrolled grid; the side panel's rows are smaller.
+        let mut view: Option<Option<(i32, i32)>> = None;
+        let seen: Vec<sc::Seen> = nodes
+            .iter()
+            .map(|n| {
+                let mut shown = n.shown;
+                // Only a card's own rectangle is used: every other node is
+                // left without asking the bus for it.
+                let card = target.matches(&n.role, &n.name, "", "");
+                let rect = if card { self.s.at.extents(n) } else { None };
+                let sized = rect.is_some_and(|(_, _, w, h)| size.check(w, h).is_empty());
+                if shown && sized {
+                    if let (Some(win), Some((_, y, _, h))) = (&win, rect) {
+                        let find = || {
+                            self.s.placed(n, win).and_then(|p| {
+                                p.port.or(Some((p.window.1, p.window.1 + p.window.3)))
+                            })
+                        };
+                        // Without a size every matching row counts, and
+                        // rows of other areas have spans of their own.
+                        let span = if size.is_empty() {
+                            find()
+                        } else {
+                            *view.get_or_insert_with(find)
+                        };
+                        if span.is_some_and(|(top, bottom)| y < top - 2 || y + h > bottom + 2) {
+                            shown = false;
+                            clipped += 1;
+                        }
+                    }
+                }
+                sc::Seen {
+                    depth: n.depth,
+                    role: n.role.clone(),
+                    name: n.name.clone(),
+                    id: n.id.clone(),
+                    rect,
+                    shown,
+                }
+            })
+            .collect();
+        (seen, clipped)
     }
 
     /// `own_pictures`: within the step's timeout every card on screen shows
@@ -6635,56 +6697,8 @@ impl Run<'_> {
         let mut looks = 0;
         loop {
             looks += 1;
-            // Only cards wholly in view: one cut by the edge of its scrolled
-            // area (the last row above the page buttons) is SHOWING too, and
-            // its rectangle would cut out whatever covers its hidden part.
-            let win = self.s.windows().into_iter().find(|w| w.main);
-            let nodes = self.s.at.walk(&self.s.main(), true);
-            let mut clipped = 0;
-            // The visible span of the grid, found once a look: `placed` walks
-            // the whole window, and doing that for every card made one look of
-            // a store page last tens of seconds. All cards of the size asked
-            // for sit in one scrolled grid; the side panel's rows are smaller.
-            let mut view: Option<Option<(i32, i32)>> = None;
-            let seen: Vec<sc::Seen> = nodes
-                .iter()
-                .map(|n| {
-                    let mut shown = n.shown;
-                    // Only a card's own rectangle is used: every other node is
-                    // left without asking the bus for it.
-                    let card = target.matches(&n.role, &n.name, "", "");
-                    let rect = if card { self.s.at.extents(n) } else { None };
-                    let sized = rect.is_some_and(|(_, _, w, h)| size.check(w, h).is_empty());
-                    if shown && sized {
-                        if let (Some(win), Some((_, y, _, h))) = (&win, rect) {
-                            let find = || {
-                                self.s.placed(n, win).and_then(|p| {
-                                    p.port.or(Some((p.window.1, p.window.1 + p.window.3)))
-                                })
-                            };
-                            // Without a size every matching row counts, and
-                            // rows of other areas have spans of their own.
-                            let span = if size.is_empty() {
-                                find()
-                            } else {
-                                *view.get_or_insert_with(find)
-                            };
-                            if span.is_some_and(|(top, bottom)| y < top - 2 || y + h > bottom + 2) {
-                                shown = false;
-                                clipped += 1;
-                            }
-                        }
-                    }
-                    sc::Seen {
-                        depth: n.depth,
-                        role: n.role.clone(),
-                        name: n.name.clone(),
-                        id: n.id.clone(),
-                        rect,
-                        shown,
-                    }
-                })
-                .collect();
+            // Only cards wholly in view (`seen_cards_in_view`).
+            let (seen, clipped) = self.seen_cards_in_view(target, size);
             let t_tree = t0.elapsed();
             let boxes = sc::card_boxes(&seen, target, size, part, waiting);
             if boxes.is_empty() {
