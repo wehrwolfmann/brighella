@@ -223,6 +223,15 @@ pub fn read_timeline(path: &Path) -> Result<Vec<Value>, String> {
     parse_timeline(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// A journal line printed inside a world tick: after the tick marker, before
+/// the NPC half — and the hero's step comes first in the tick body, so in the
+/// marker's frame or the next one. While a talk is open the tick has no NPC
+/// half, and a tap that closes the talk prints «Go Toward» frames after the
+/// last marker (EDGE autoplay etalons, frame 7972: tick 7969, tap 7969..7973).
+fn in_tick_body(prev_marker: Option<&str>, marker_tick: u64, tick: u64) -> bool {
+    prev_marker == Some("game_tick") && tick.saturating_sub(marker_tick) <= 1
+}
+
 fn tick_of(row: &Value) -> u64 {
     row.get("tick").and_then(Value::as_u64).unwrap_or(0)
 }
@@ -375,6 +384,8 @@ pub fn extract_semantics(
         .collect();
     let mut game_ticks = 0usize;
     let mut prev_marker: Option<&str> = None;
+    // the frame of the last tick marker
+    let mut marker_tick: u64 = 0;
     // Arrow keys of the playthrough: the frame it went down and the key.
     let keys: Vec<(u64, String)> = play
         .map(|p| {
@@ -431,6 +442,7 @@ pub fn extract_semantics(
             let kind = ev.get("kind").and_then(Value::as_str);
             if matches!(kind, Some("game_tick") | Some("npc_tick")) {
                 prev_marker = kind;
+                marker_tick = tick;
             }
             if kind == Some("game_tick") {
                 // The game's own clock: one world tick of the original. It
@@ -453,7 +465,7 @@ pub fn extract_semantics(
                 // `in_tick`: printed by the hero's step inside a world tick
                 // (after the tick marker, before the NPC half), not by a tap —
                 // the port walks there by ticks on its own.
-                let in_tick = prev_marker == Some("game_tick");
+                let in_tick = in_tick_body(prev_marker, marker_tick, tick);
                 actions.push(
                     json!({"tick": tick, "act": "go_toward", "x": x, "y": y, "in_tick": in_tick}),
                 );
@@ -484,7 +496,7 @@ pub fn extract_semantics(
             }
             // `code7+0x2eba`: the key check before a step opens a door.
             if text.starts_with("Unlocked?") {
-                let in_tick = prev_marker == Some("game_tick");
+                let in_tick = in_tick_body(prev_marker, marker_tick, tick);
                 actions.push(json!({"tick": tick, "act": "open_door", "in_tick": in_tick}));
             }
         }
@@ -795,13 +807,16 @@ fn port_call(text: &str, name: &str) -> Option<i64> {
 /// * `talk NAME` — a talk opened (original: "Talk to NAME?"; port: "talk
 ///   NAME: Talking…"; a port's talk that did not open is `talk NAME —
 ///   failed: …`, and differs);
-/// * `item +N` / `item -N` — an item came / went (original: "Added Item #N";
-///   port: `ItemGained(N)` / `ItemLost(N)`).
+/// * `item +N` / `item -N` — an item came / went (original: "Added Item #N",
+///   or its inventory `gear` — a script's gift, a purchase, a sale print
+///   nothing; port: `ItemGained(N)` / `ItemLost(N)`).
 pub fn semantic_events(rows: &[Value]) -> Vec<SemEvent> {
     let mut out = Vec::new();
     let mut map: Option<i64> = None;
+    let mut gear = GearWatch::default();
     for row in rows {
         let tick = tick_of(row);
+        gear.row(row, tick);
         if map_started(row) {
             let m = row.get("map_id").and_then(Value::as_i64);
             if m != map {
@@ -841,7 +856,84 @@ pub fn semantic_events(rows: &[Value]) -> Vec<SemEvent> {
             }
         }
     }
+    // the inventory's changes, but not those the journal already named
+    for g in gear.events {
+        let named = out
+            .iter()
+            .any(|e| e.event == g.event && e.tick.abs_diff(g.tick) <= GEAR_SETTLE * 20);
+        if !named {
+            out.push(g);
+        }
+    }
+    out.sort_by_key(|e| e.tick);
     out
+}
+
+/// Frames an inventory has to stay as it is to count: while a map loads the
+/// original's `gear` reads empty for a frame or two (EDGE: 10746..10748).
+const GEAR_SETTLE: u64 = 3;
+
+/// `item ±N` from the inventory (`gear`: `[{id, qty}]`) of the original's
+/// rows: the item ids that came or went, once the new inventory has held for
+/// [`GEAR_SETTLE`] frames.
+#[derive(Default)]
+struct GearWatch {
+    stable: Option<Vec<i64>>,
+    pending: Option<(u64, Vec<i64>)>,
+    events: Vec<SemEvent>,
+}
+
+impl GearWatch {
+    fn row(&mut self, row: &Value, tick: u64) {
+        let Some(list) = row.get("gear").and_then(Value::as_array) else {
+            return;
+        };
+        let mut ids: Vec<i64> = list
+            .iter()
+            .filter_map(|g| g.get("id").and_then(Value::as_i64))
+            .collect();
+        ids.sort_unstable();
+        let Some(stable) = &self.stable else {
+            self.stable = Some(ids);
+            return;
+        };
+        if *stable == ids {
+            self.pending = None;
+            return;
+        }
+        match &self.pending {
+            Some((since, p)) if *p == ids => {
+                if tick - since >= GEAR_SETTLE {
+                    let since = *since;
+                    self.changed(since, ids);
+                }
+            }
+            _ => self.pending = Some((tick, ids)),
+        }
+    }
+
+    fn changed(&mut self, tick: u64, ids: Vec<i64>) {
+        let old = self.stable.take().unwrap_or_default();
+        let mut gone = old.clone();
+        for id in &ids {
+            if let Some(i) = gone.iter().position(|g| g == id) {
+                gone.remove(i);
+            } else {
+                self.events.push(SemEvent {
+                    tick,
+                    event: format!("item +{id}"),
+                });
+            }
+        }
+        for id in gone {
+            self.events.push(SemEvent {
+                tick,
+                event: format!("item -{id}"),
+            });
+        }
+        self.stable = Some(ids);
+        self.pending = None;
+    }
 }
 
 /// How the event sequences compare.
@@ -1815,6 +1907,28 @@ mod tests {
         assert_eq!(a[4]["in_tick"], true);
     }
 
+    /// A talk is open: its ticks have no NPC half, so the last marker is a
+    /// `game_tick` even frames later. The tap that closes the talk and walks
+    /// (EDGE autoplay etalons, 7969..7973) prints «Go Toward» before the next
+    /// tick marker — a tap; the hero's step right after that marker — in the
+    /// tick.
+    #[test]
+    fn a_go_toward_frames_after_a_talk_tick_is_a_tap() {
+        let rows = rows(&format!(
+            "{}\n{}\n{}\n",
+            r#"{"tick": 100, "map_id": 1, "hero": {"name": "Z", "combat_class": 2}}"#,
+            r#"{"tick": 7969, "map_id": 1, "events": [{"kind": "game_tick", "n": 1976}]}"#,
+            r#"{"tick": 7972, "map_id": 1, "events": [{"kind": "trace", "text": "Go Toward Target. 14 10 (whoX/Y 12 12)"}, {"kind": "game_tick", "n": 1977}, {"kind": "trace", "text": "Go Toward Target. 14 10 (whoX/Y 12 12)"}]}"#,
+        ));
+        let a = extract_semantics(&rows, None, 60);
+        let go: Vec<bool> = a
+            .iter()
+            .filter(|x| x["act"] == "go_toward")
+            .map(|x| x["in_tick"].as_bool().unwrap())
+            .collect();
+        assert_eq!(go, vec![false, true]);
+    }
+
     /// The arrow keys, a tap on the field with no path and a reload of the
     /// world's pictures (EDGE etalons town_walk and shop_sell).
     #[test]
@@ -2016,6 +2130,49 @@ mod tests {
         assert_eq!(divergence_text(&r), "—");
         assert!(r.journal_before.is_empty());
         assert_eq!(exit_code(&[r]), 0);
+    }
+
+    /// Lorne's potion comes by her script: the journal says nothing, the
+    /// inventory does (EDGE quest_lorne, frame 6050); a map load empties the
+    /// inventory for a frame or two (10746..10748) — not an event.
+    #[test]
+    fn the_original_inventory_gives_item_events_once_settled() {
+        let mut rows = Vec::new();
+        for t in 6045..6060 {
+            let gear = if t < 6050 {
+                json!([])
+            } else {
+                json!([{"id": 13, "qty": 0}])
+            };
+            rows.push(json!({"tick": t, "map_id": 1, "gear": gear}));
+        }
+        for t in 10744..10760 {
+            let gear = if (10746..10748).contains(&t) {
+                json!([])
+            } else {
+                json!([{"id": 13, "qty": 0}])
+            };
+            rows.push(json!({"tick": t, "map_id": 3, "gear": gear}));
+        }
+        let e: Vec<(u64, String)> = semantic_events(&rows)
+            .into_iter()
+            .map(|e| (e.tick, e.event))
+            .collect();
+        assert_eq!(
+            e,
+            vec![
+                (6045, "map 1".to_string()),
+                (6050, "item +13".to_string()),
+                (10744, "map 3".to_string()),
+            ]
+        );
+        // a sale: the item goes
+        let mut sale = rows[..15].to_vec();
+        for t in 6060..6070 {
+            sale.push(json!({"tick": t, "map_id": 1, "gear": []}));
+        }
+        let e = semantic_events(&sale);
+        assert_eq!(e.last().map(|e| e.event.as_str()), Some("item -13"));
     }
 
     #[test]
