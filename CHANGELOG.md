@@ -7,7 +7,8 @@
   A cell keeps a session file (`save-session`; a run from it keeps the
   game's memory frame for frame), a round starts two emulators from the
   chosen cell and plays meaningful actions (walk to a tile under the
-  camera, talk to or hit a creature, answer, pick up, rest, cast), reading
+  camera, talk to or hit a creature, open a door, answer, pick up, rest, cast;
+  when the hero is hit he stops walking and hits back), reading
   the game's memory between them (map, tile, hit points, level, experience,
   gold, things, every quest's stage, variables; kills and maps seen are
   counted along the path). Hints may name tiles to walk to (`target: MAP X
