@@ -310,19 +310,30 @@ fn map_started(row: &Value) -> bool {
 // Semantic actions (the port's input)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A number's digits without its minus.
+fn unsigned(s: &str) -> &str {
+    s.strip_prefix('-').unwrap_or(s)
+}
+
 /// "Go Toward Target. X Y" at the start of a journal line.
 fn go_toward(text: &str) -> Option<(i64, i64)> {
     let rest = text.strip_prefix("Go Toward Target. ")?;
     let mut it = rest.split(' ');
     let x = it.next()?;
     let y = it.next()?;
+    // A tap past the map's edge aims at a tile beyond it: "-1 11" (EDGE
+    // autoplay etalons, frame 12175 — the step onto the next map).
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     // The original's pattern takes the leading digits of the second word.
-    let y_digits: String = y.chars().take_while(char::is_ascii_digit).collect();
-    if !digits(x) || y_digits.is_empty() {
+    let sign = if y.starts_with('-') { "-" } else { "" };
+    let y_digits: String = unsigned(y)
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if !digits(unsigned(x)) || y_digits.is_empty() {
         return None;
     }
-    Some((x.parse().ok()?, y_digits.parse().ok()?))
+    Some((x.parse().ok()?, format!("{sign}{y_digits}").parse().ok()?))
 }
 
 /// "Talk to NAME?" — the whole journal line.
@@ -1905,6 +1916,17 @@ mod tests {
         assert_eq!(a[5]["world"], false);
         // the trace came inside tick 2 (after its marker), not from a tap
         assert_eq!(a[4]["in_tick"], true);
+    }
+
+    #[test]
+    fn go_toward_reads_a_tile_past_the_edge() {
+        assert_eq!(
+            go_toward("Go Toward Target. -1 11 (whoX/Y 2 14)"),
+            Some((-1, 11))
+        );
+        assert_eq!(go_toward("Go Toward Target. 3 -1"), Some((3, -1)));
+        assert_eq!(go_toward("Go Toward Target. 10 9x"), Some((10, 9)));
+        assert_eq!(go_toward("Go Toward Target. - 9"), None);
     }
 
     /// A talk is open: its ticks have no NPC half, so the last marker is a
