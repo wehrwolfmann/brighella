@@ -526,10 +526,10 @@ model the window's own words would come out "cut" or whole by chance.
 The models are read from the application's own folder only when it holds the
 window's model; otherwise from the system folder that does (one tesseract call
 reads one folder). A name mixing Latin with another script («Шпалери HD»,
-«GTK-теми») is read three ways — the window's model first, English first, the
-window's model alone — and is whole when every word, the last one included,
-came out in one of the reads: each model reads the other script's word in its
-own letters («НО» for «HD»).
+«GTK-теми») is read three ways — with both models, with the window's model
+alone and with English alone — and is whole when every word, the last one
+included, came out in one of the reads: read with both, tesseract puts the
+other script's word in the letters of one («Обои НО» for «Обои HD»).
 
 `do = "scroll"` turns the mouse wheel over the target, `notches` down
 (negative: up) — for a list without a published scroll bar (the waywallen

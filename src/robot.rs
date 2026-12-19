@@ -8958,21 +8958,18 @@ impl Run<'_> {
         } else {
             languages
         };
-        // A name of two scripts is read once more with English first and
-        // once with the window's model alone ([`sc::mixed_script`]); the
-        // reads are judged word by word.
+        // A name of two scripts is read once more by each model alone
+        // ([`sc::mixed_script`]): with both, tesseract reads the other
+        // script's word in the letters of one («Обои НО» for «Обои HD»,
+        // «GTK-Ttemmn» for «GTK-теми») whichever comes first; English alone
+        // reads the Latin word, the window's model alone its own. The reads
+        // are judged word by word.
         let mut orders = vec![languages.clone()];
         if sc::mixed_script(expected) {
             if let Some((own, rest)) = languages.split_once('+') {
                 if own != "eng" && rest.split('+').any(|l| l == "eng") {
-                    let others: Vec<&str> = std::iter::once(own)
-                        .chain(rest.split('+').filter(|l| *l != "eng"))
-                        .collect();
-                    orders.push(format!("eng+{}", others.join("+")));
-                    // The window's model alone: with English beside it a
-                    // hyphenated word comes out all Latin («GTK-Ttemmn»),
-                    // alone it reads its own half («СтК-теми»).
                     orders.push(own.to_string());
+                    orders.push("eng".to_string());
                 }
             }
         }
