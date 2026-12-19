@@ -2125,6 +2125,7 @@ recordings, and for a new game without any.
 
 ```text
 <robot> j2me-check [--config FILE] [--game NAME]… [--no-gate] [--no-names]
+<robot> j2me-check [--config FILE] [--game NAME]… --audits
 <robot> j2me-check [--config FILE] --scout JAR… [--out DIR] [--full-3d]
 <robot> j2me-check [--config FILE] --scout-catalog CATALOG.tsv --jar-dir DIR [--out DIR]
 <robot> j2me-check --scout-summary DIR
@@ -2194,6 +2195,50 @@ diverged/tick_K_{reference,port,diff}.png`). `work/report.json`
 (`"format": "brighella-j2me-check"`) is the same for a CI-like run. Exit
 codes as `port-check`'s: 0 — every recording matched; 3 — one diverged; 1 —
 none diverged but one had no verdict; 2 — bad arguments.
+
+### Bytecode audits and name grades: `--audits`
+
+Arlecchino reads a game's class files and answers three questions without
+running it (its docs/bytecode-audits.md): `float-audit` — integer or floating
+point, and whether a port uses `f32`/`f64` where the original has none;
+`device-audit` — the places that differ from handset to handset and the run
+flags of the reference profile (`--size 240x320 --locale ru-RU --device
+nokia`); `variants` — what several builds of one game share. A game whose
+`[game.audit]` says what they must answer is audited after every check (or
+alone with `--audits`):
+
+```toml
+[[game]]
+name = "KOFighters"
+jar = "~/…/KOFighters_240x320_…_RU.jar"
+[game.audit]
+float = "float"                       # float-audit's verdict
+run_flags = ["--size 240x320", "--locale ru-RU", "--device nokia"]
+variants = ["~/…/other-build.jar"]    # variants against the game's jar
+variants_min_same = 346               # methods the same in every build, at least
+```
+
+Each audit runs with its `--self-test` too (the tool spoils its input and
+must catch every spoil); when the check made a port (`auto/port` in the work
+folder), `float-audit --port` checks it. `[[grade]]` entries measure the name
+guesser: a command that regenerates names and grades them against a truth (a
+twin build's names, an open-source build's real ones), printing
+`{"right": N, "wrong": M}` as its last line:
+
+```toml
+[[grade]]
+name = "names-vv"
+cmd = ["bash", "~/…/brighella-grade.sh", "twin", "vv", "~/…/arlecchino"]
+min_right = 3
+max_wrong = 8
+```
+
+`audits/audits.md` and `audits/audits.json`
+(`"format": "brighella-j2me-audits"`) in the check's work folder list every
+audit: `ok`, `changed` (an answer moved: a game turned float, a recommended
+profile changed, fewer methods shared, fewer names right), `blind` (a
+self-test missed a spoil) or `error` (no answer). Exit 3 on `changed` or
+`blind`, 1 on `error`; after a check the worse of the two codes.
 
 ### Scouting a new game: `--scout`
 

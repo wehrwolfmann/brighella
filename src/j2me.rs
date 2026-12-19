@@ -59,6 +59,9 @@ pub struct Config {
     /// Checks of the runtimes besides the games (`--suite`, [`crate::j2me_suite`]).
     #[serde(default, rename = "suite")]
     pub suites: Vec<crate::j2me_suite::Suite>,
+    /// Measurements of the name guesser (`j2me_audit`).
+    #[serde(default, rename = "grade")]
+    pub grades: Vec<crate::j2me_audit::Grade>,
 }
 
 /// Where Arlecchino's pieces are.
@@ -187,6 +190,9 @@ pub struct Game {
     /// The recordings of the game (midp-playthrough files, det-v1).
     #[serde(default)]
     pub playthroughs: Vec<String>,
+    /// What the bytecode audits must answer (`j2me_audit`).
+    #[serde(default)]
+    pub audit: Option<crate::j2me_audit::GameAudit>,
 }
 
 impl Config {
@@ -1066,7 +1072,7 @@ fn read(p: &Path) -> String {
 }
 
 /// The tools, resolved.
-struct Kit {
+pub(crate) struct Kit {
     arlecchino: String,
     midp_rt: Option<String>,
     jrt: Option<String>,
@@ -1093,7 +1099,7 @@ impl Kit {
         }
     }
 
-    fn arl(&self, args: &[&str]) -> Vec<String> {
+    pub(crate) fn arl(&self, args: &[&str]) -> Vec<String> {
         std::iter::once(self.arlecchino.clone())
             .chain(args.iter().map(|a| a.to_string()))
             .collect()
@@ -2753,6 +2759,7 @@ fn check_corpus(
 
 pub const USAGE: &str = "\
 usage: <robot> j2me-check [--config FILE] [--game NAME]… [--no-gate] [--no-names]
+       <robot> j2me-check [--config FILE] [--game NAME]… --audits
        <robot> j2me-check [--config FILE] --scout JAR… [--out DIR] [--full-3d]
        <robot> j2me-check [--config FILE] --scout-catalog CATALOG.tsv --jar-dir DIR [--out DIR]
        <robot> j2me-check [--config FILE] --texts (--scout JAR… | --scout-catalog … --jar-dir DIR) [--out DIR]
@@ -2773,6 +2780,7 @@ struct Opts {
     texts: bool,
     suite: bool,
     suites: Vec<String>,
+    audits: bool,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -2790,6 +2798,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         texts: false,
         suite: false,
         suites: Vec::new(),
+        audits: false,
     };
     let mut it = args.iter().peekable();
     let mut scouting = false;
@@ -2802,6 +2811,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--no-names" => o.no_names = true,
             "--full-3d" => o.full_3d = true,
             "--texts" => o.texts = true,
+            "--audits" => o.audits = true,
             "--scout" => scouting = true,
             "--suite" => o.suite = true,
             "--scout-catalog" => o.catalog = Some(expand(&value(a)?)),
@@ -2865,6 +2875,234 @@ pub fn catalog_jars(text: &str, dir: &Path) -> Vec<PathBuf> {
         })
         .map(|f| dir.join(f))
         .collect()
+}
+
+/// The audits of the games that say what they must answer, and the name
+/// grades (`j2me_audit`): `audits.md`, `audits.json` in the check's work
+/// folder. With `--game`, the grades run only when one of them is named.
+fn audit_corpus(cfg: &Config, only: &[String]) -> Result<i32, String> {
+    use crate::j2me_audit::*;
+    let games: Vec<&Game> = cfg
+        .games
+        .iter()
+        .filter(|g| g.audit.is_some() && (only.is_empty() || only.contains(&g.name)))
+        .collect();
+    let grades: Vec<&Grade> = cfg
+        .grades
+        .iter()
+        .filter(|g| only.is_empty() || only.contains(&g.name))
+        .collect();
+    if games.is_empty() && grades.is_empty() {
+        return Ok(0);
+    }
+    let work = expand(&cfg.check.work).join("audits");
+    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let kit = Kit::new(&cfg.tools, &work);
+    let r = Runner {
+        env: quiet_env(&work),
+        timeout: Duration::from_secs(cfg.check.timeout_s),
+    };
+    let mut rows = Vec::new();
+    let mut row =
+        |game: &str, audit: &str, verdict: &str, expected: String, got: String, log: &Path| {
+            let a = AuditRow {
+                game: game.into(),
+                audit: audit.into(),
+                verdict: verdict.into(),
+                expected,
+                got,
+                log: s(log),
+            };
+            println!(
+                "{} / {}: {} (expected {}, got {})",
+                a.game, a.audit, a.verdict, a.expected, a.got
+            );
+            rows.push(a);
+        };
+    for g in games {
+        let Some(au) = &g.audit else { continue };
+        let jar = s(&expand(&g.jar));
+        let gdir = work.join(&g.name);
+        let _ = std::fs::create_dir_all(&gdir);
+        if let Some(want) = &au.float {
+            let json = gdir.join("float.json");
+            let log = gdir.join("float.log");
+            let _ = std::fs::remove_file(&json);
+            r.run(
+                &kit.arl(&["float-audit", &jar, "--json", &s(&json)]),
+                None,
+                &[],
+                &log,
+            );
+            let got = float_verdict(&read(&json));
+            let v = compare(want, got.as_deref());
+            row(
+                &g.name,
+                "float",
+                v,
+                want.clone(),
+                got.unwrap_or_default(),
+                &log,
+            );
+            // the port the check made (readable names): no f32/f64 where the
+            // original has none, and the self-test must see every spoil
+            let port = expand(&cfg.check.work).join(&g.name).join("auto/port");
+            if port.join("Cargo.toml").is_file() {
+                let log = gdir.join("float-port.log");
+                let end = r.run(
+                    &kit.arl(&["float-audit", &jar, "--port", &s(&port), "--self-test"]),
+                    None,
+                    &[],
+                    &log,
+                );
+                let line = float_port_line(&read(&log));
+                let v = match (line, end.code) {
+                    (Some((_, _, b)), _) if b > 0 => "blind",
+                    (_, Some(4)) => "blind",
+                    (Some((0, _, 0)), Some(0)) => "ok",
+                    (Some((n, _, _)), _) if n > 0 => "changed",
+                    _ => "error",
+                };
+                let got = line
+                    .map(|(n, c, b)| format!("{n} f32/f64 lines; self-test {c} caught, {b} blind"))
+                    .unwrap_or_default();
+                row(
+                    &g.name,
+                    "float-port",
+                    v,
+                    "0 f32/f64 lines, 0 blind".into(),
+                    got,
+                    &log,
+                );
+            }
+        }
+        if let Some(want) = &au.run_flags {
+            let json = gdir.join("device.json");
+            let log = gdir.join("device.log");
+            let _ = std::fs::remove_file(&json);
+            r.run(
+                &kit.arl(&["device-audit", &jar, "--json", &s(&json)]),
+                None,
+                &[],
+                &log,
+            );
+            let got = device_flags(&read(&json)).map(|f| f.join(" "));
+            let want = want.join(" ");
+            let v = compare(&want, got.as_deref());
+            row(&g.name, "device", v, want, got.unwrap_or_default(), &log);
+        }
+        if !au.variants.is_empty() {
+            let json = gdir.join("variants.json");
+            let log = gdir.join("variants.log");
+            let _ = std::fs::remove_file(&json);
+            let mut argv = kit.arl(&["variants", &jar]);
+            argv.extend(au.variants.iter().map(|v| s(&expand(v))));
+            argv.extend([
+                "--json".to_string(),
+                s(&json),
+                "--tsv".into(),
+                s(&gdir.join("variants.tsv")),
+            ]);
+            let end = r.run(&argv, None, &[], &log);
+            let same = variants_same(&read(&json));
+            let v = match (end.code, same, au.variants_min_same) {
+                (Some(0), Some(n), Some(m)) if n < m => "changed",
+                (Some(0), Some(_), _) => "ok",
+                _ => "error",
+            };
+            row(
+                &g.name,
+                "variants",
+                v,
+                au.variants_min_same
+                    .map(|m| format!(">= {m} the same"))
+                    .unwrap_or_default(),
+                same.map(|n| format!("{n} the same")).unwrap_or_default(),
+                &log,
+            );
+            let slog = gdir.join("variants-self-test.log");
+            let mut st = kit.arl(&["variants", &jar]);
+            st.push("--self-test".into());
+            let end = r.run(&st, None, &[], &slog);
+            row(
+                &g.name,
+                "variants-self-test",
+                self_test_verdict(end.code),
+                "every spoil caught".into(),
+                format!("exit {:?}", end.code),
+                &slog,
+            );
+        }
+        // the self-tests of the two others prove they can still fail
+        if au.float.is_some() || au.run_flags.is_some() {
+            for tool in ["float-audit", "device-audit"] {
+                if tool == "float-audit" && au.float.is_none()
+                    || tool == "device-audit" && au.run_flags.is_none()
+                {
+                    continue;
+                }
+                let log = gdir.join(format!("{tool}-self-test.log"));
+                let end = r.run(&kit.arl(&[tool, &jar, "--self-test"]), None, &[], &log);
+                row(
+                    &g.name,
+                    &format!("{tool}-self-test"),
+                    self_test_verdict(end.code),
+                    "every spoil caught".into(),
+                    format!("exit {:?}", end.code),
+                    &log,
+                );
+            }
+        }
+    }
+    for g in grades {
+        let log = work.join(format!("grade-{}.log", g.name));
+        let argv: Vec<String> = g
+            .cmd
+            .iter()
+            .map(|a| {
+                if a.starts_with('~') {
+                    s(&expand(a))
+                } else {
+                    a.clone()
+                }
+            })
+            .collect();
+        if argv.is_empty() {
+            row(
+                &g.name,
+                "grade",
+                "error",
+                String::new(),
+                "empty cmd".into(),
+                &log,
+            );
+            continue;
+        }
+        r.run(&argv, None, &[], &log);
+        let (v, got) = grade_verdict(g, grade_line(&read(&log)));
+        let want = [
+            g.min_right.map(|m| format!("right >= {m}")),
+            g.max_wrong.map(|m| format!("wrong <= {m}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ");
+        row(&g.name, "grade", &v, want, got, &log);
+    }
+    let code = audit_exit_code(&rows);
+    let md = work.join("audits.md");
+    std::fs::write(&md, audit_markdown(&rows)).map_err(|e| format!("{}: {e}", md.display()))?;
+    let js = work.join("audits.json");
+    let report =
+        json!({"format": "brighella-j2me-audits", "version": 1, "exit_code": code, "rows": rows});
+    std::fs::write(
+        &js,
+        serde_json::to_string_pretty(&report).unwrap_or_default() + "\n",
+    )
+    .map_err(|e| format!("{}: {e}", js.display()))?;
+    println!("audits: {} , {}", md.display(), js.display());
+    Ok(code)
 }
 
 fn run(o: &Opts) -> Result<i32, String> {
@@ -2970,7 +3208,12 @@ fn run(o: &Opts) -> Result<i32, String> {
         return Ok(0);
     }
     let cfg = load_config(o, true)?;
-    check_corpus(&cfg, &o.games, o.no_gate, o.no_names)
+    if o.audits {
+        return audit_corpus(&cfg, &o.games);
+    }
+    let code = check_corpus(&cfg, &o.games, o.no_gate, o.no_names)?;
+    let audits = audit_corpus(&cfg, &o.games)?;
+    Ok(code.max(audits))
 }
 
 #[cfg(test)]
