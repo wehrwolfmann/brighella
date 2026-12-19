@@ -1034,6 +1034,7 @@ impl Display {
                 "-nolisten",
                 "tcp",
             ])
+            .args(crate::robot::xvfb_crtc_args((1024, 768)))
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log)

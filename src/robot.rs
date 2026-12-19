@@ -390,6 +390,43 @@ fn first_scroll_mode() -> u8 {
 }
 
 /// The stand's screen; the window is resized to it (no window manager there).
+/// Does this Xvfb take `-crtcs n[@WxH]`? Asked once of `Xvfb -help`.
+fn xvfb_knows_crtcs() -> bool {
+    static KNOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KNOWS.get_or_init(|| {
+        Command::new("Xvfb")
+            .arg("-help")
+            .stdin(Stdio::null())
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout).contains("-crtcs")
+                    || String::from_utf8_lossy(&o.stderr).contains("-crtcs")
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// The arguments that give Xvfb's one RandR output the whole screen.
+///
+/// Xvfb 26.1 (measured 19.12.2026) made its screen `-screen`'s size but its
+/// output 1280×1024 — despite its help's "default: 1 @ screen's WxH" — and
+/// the server keeps the pointer within the outputs: an XTest click at
+/// 1885,103 of a 1920×1200 stand landed at 1279,103, on another control.
+/// Toolkits also took the output for the monitor. An Xvfb that knows
+/// `-crtcs` is told the size; an older one (21.1) already gave the output
+/// the screen and refuses the option.
+pub(crate) fn xvfb_crtc_args((w, h): (u32, u32)) -> Vec<String> {
+    xvfb_crtc_args_for(xvfb_knows_crtcs(), (w, h))
+}
+
+fn xvfb_crtc_args_for(knows: bool, (w, h): (u32, u32)) -> Vec<String> {
+    if knows {
+        vec!["-crtcs".into(), format!("1@{w}x{h}")]
+    } else {
+        Vec::new()
+    }
+}
+
 const STAND_W: u32 = sc::STAND_SCREEN.0;
 
 /// The window binary the robot looks for ([`crate::app::App::window_exe`]).
@@ -1163,6 +1200,7 @@ impl Stand {
                 "-nolisten".into(),
                 "tcp".into(),
             ])
+            .args(xvfb_crtc_args(config.screen_size()))
             .stdout(Stdio::null())
             .stderr(log_file(out, "xvfb.log")?)
             .process_group(0)
@@ -11682,6 +11720,17 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xvfb_is_told_its_output_is_the_whole_screen() {
+        assert_eq!(
+            xvfb_crtc_args_for(true, (1920, 1200)),
+            vec!["-crtcs".to_string(), "1@1920x1200".to_string()]
+        );
+        // An Xvfb that does not know the option is not given it: it would
+        // refuse to start.
+        assert!(xvfb_crtc_args_for(false, (1920, 1200)).is_empty());
+    }
 
     #[test]
     fn a_scroll_bar_shows_only_what_the_window_shows() {
