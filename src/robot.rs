@@ -8916,9 +8916,19 @@ impl Run<'_> {
     fn tesseract(&self) -> Result<(PathBuf, Option<PathBuf>, String), String> {
         let tesseract = which("tesseract").ok_or("no `tesseract`: OCR steps cannot run")?;
         let home = std::env::var("HOME").unwrap_or_default();
+        // The application's own folder of models (a model the system package
+        // lacks) — unless the window's model is not there and the system has
+        // it: one tesseract call reads from one folder only, and the German
+        // window read its words with English alone while the system had
+        // `deu` and the folder only `eng` and `rus`.
+        let own = sc::ocr_model(&self.language);
+        let system = PathBuf::from("/usr/share/tessdata");
+        let has = |d: &Path, m: &str| d.join(format!("{m}.traineddata")).exists();
         let dir = env_var("TESSDATA_DIR").map(PathBuf::from).or_else(|| {
             let p = Path::new(&home).join(format!(".cache/{}/tessdata", app().id()));
-            p.join("eng.traineddata").exists().then_some(p)
+            let usable = has(&p, "eng");
+            let lacks_own = !own.is_empty() && !has(&p, own) && has(&system, own) && has(&system, "eng");
+            (usable && !lacks_own).then_some(p)
         });
         let installed = tesseract_models(dir.as_deref());
         let languages = sc::ocr_languages(&self.language, &installed);
