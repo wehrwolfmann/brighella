@@ -185,7 +185,7 @@ turn_minutes = 60        # one game's turn
 stuck_minutes = 120      # no new cell for that long: the next game
 stuck_budget_factor = 2  # the next turn of a stuck game is that much longer
 mains_only = true        # only on mains power
-reports = "~/Загрузки/Автоигрок"
+reports = "~/.local/share/brighella/autoplay"
 
 [[game]]
 config = "~/.config/brighella/autoplay/gothic-3.toml"

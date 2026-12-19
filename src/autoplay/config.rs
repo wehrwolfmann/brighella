@@ -119,7 +119,7 @@ fn yes() -> bool {
     true
 }
 fn d_reports() -> String {
-    "~/Загрузки/Автоигрок".into()
+    "~/.local/share/brighella/autoplay".into()
 }
 
 /// A game of the queue: its file, or a name with the reason it is skipped.
