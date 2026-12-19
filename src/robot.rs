@@ -57,6 +57,9 @@
 //! does so unless `--with-vm` is given.
 //! `--update-golden` (or `BRIGHELLA_UPDATE_GOLDEN=1`): `compare` steps write
 //! what they see as the golden picture instead of comparing with it.
+//! `<robot> playthrough record|replay|compare …`: playthroughs of games, see
+//! [`crate::playthrough`]. `<robot> edge-check …`: a port of a Palm OS game
+//! against the original's recordings, see [`crate::palm`].
 //! Exit codes: 0 — the run finished (audit) / every step passed (scenario);
 //! 1 — the stand could not be set up or the window never appeared on the
 //! accessibility bus; 2 — bad arguments; 3 — a scenario step failed; 4 — the
@@ -11359,6 +11362,12 @@ fn run_all(a: &Args, dir: &Path, args: &[String]) -> i32 {
 pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
     crate::app::install(app_facts);
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("playthrough") {
+        std::process::exit(crate::playthrough::main(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("edge-check") {
+        std::process::exit(crate::palm::main(&args[1..]));
+    }
     let a = match parse_args(&args) {
         Ok(a) => a,
         Err(e) => {

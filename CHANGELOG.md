@@ -2,6 +2,104 @@
 
 ## Unreleased
 
+- `j2me-check --suite [NAME…]`: checks of Arlecchino's runtimes besides the
+  games' ports, as `[[suite]]`s of the corpus file — `cargo-test` (a named
+  fixture test of Arlecchino: sound lengths, player events in midp-rt and the
+  port; a skipped fixture fails), `replay-list` (recordings replayed with the
+  midp-rt under test, a failure replayed with a baseline: old or new) and
+  `wine-media` (the Windows build's `media selftest` and `media convert`
+  under Wine give the Linux build's bytes). One table, `summary.md`.
+- `autoplay`: mode `palm` — the automatic player on the original of a Palm
+  OS game (EDGE) in the deterministic emulator (`cp-uarm --deterministic`).
+  A cell keeps a session file (`save-session`; a run from it keeps the
+  game's memory frame for frame), a round starts two emulators from the
+  chosen cell and plays meaningful actions (walk to a tile under the
+  camera, talk to or hit a creature, open a door, answer, pick up, rest, cast;
+  when the hero is hit he stops walking and hits back), reading
+  the game's memory between them (map, tile, hit points, level, experience,
+  gold, things, every quest's stage, variables; kills and maps seen are
+  counted along the path). Hints may name tiles to walk to (`target: MAP X
+  Y`) and Palm macros (`tap X Y; wait N; answer N`). `autoplay export --cell
+  milestones` writes etalons in edge-port's format (boot script + path,
+  recorded by `playthrough.py record` from a cold start), keeps them only if
+  their end is the cell and two replays agree; `autoplay edge-check` runs
+  `edge-check` of the port on them. See docs/autoplay.md, "Palm".
+- `edge-check`: three more actions of the original — `key K` (an arrow key's
+  "DoButton!"), `field_tap X Y` (a tap on the world view that turned or moved
+  the hero, without a path) and `reload_world` (the world's pictures loaded
+  again without a teleport). With `--frames` the port draws the original's
+  screen in a run of its own, from the etalon's playthrough (`--original
+  NAME.json`), and a port's hashes may start at a later tick
+  (`"first_tick"`): the ticks before it are left out.
+- `autoplay`: an automatic player for J2ME games that plays for hours without
+  a person (Go-Explore). On an Arlecchino port it forks the deterministic run
+  at a tick into many branches of keys, reads the port's statics through a
+  probe generated from its sources, and keeps an archive of cells (tuples of
+  expressions from the game file: map, tile, quests…) with the shortest key
+  path to each. The end of the game is an expression; paths are exported as
+  the next chapter `pN.json` and kept only if `arlecchino check-chapters`
+  replays them in the original. Two more goals: `goal = "coverage"` (new code
+  of the port: coverage sites in every method and branch, a report of methods
+  never run and stubs reached, `witness --site` for a recording that reaches
+  a site) and `mode = "original"` (no port: midp-rt runs with the state
+  observer). Hints in a file (`prefer`, `avoid`, `macro`), reports in
+  `ХОД.md` / `ход.json`, and a systemd --user service that plays a queue of
+  games (installed, not enabled, by `autoplay install-service`). See
+  docs/autoplay.md.
+- `j2me-check`: J2ME games and their ports in one command. For a corpus
+  (`~/.config/brighella/j2me-corpus.toml`, outside git): Arlecchino's
+  `decompile` (once), `port-rust` with readable names and without, both
+  built, `port-check` of both against every recording, names-check (the
+  names must not change a verdict) and `determinism-gate.sh` on the jars; a
+  table in `report.md` / `report.json` (game, recording, version, ticks,
+  events, `todo_ai`, verdicts, the first divergence with its key and
+  pictures), exit code as `port-check`'s. `--scout JAR…` for a game without
+  recordings: manifest, classes, the platform API it calls against the
+  `port-rust` API table, 3D / network / vendor APIs, a run of the original in
+  midp-rt under det-v1 with robot keys (a playthrough, replayed with
+  snapshots), a trial `port-rust` and build, its missing API, and the trial
+  port against the robot's run; `--scout-catalog` and `--scout-summary` for
+  many jars (which API is wanted by how many games). Every run silent and
+  offline, every step under a time limit. `--texts`: signs of a story with
+  choices in a jar's texts (hero or class choice, several heroes, campaigns
+  for sides, class change, choices, endings, unlocks), decoded from UTF-8,
+  UTF-16 or Windows-1251, with quotes, in the summary.
+- `playthrough`: reads versions 4 (the glyph set in `env` "text"), 5 (pointer
+  events with their point) and 6 (`rms`: the file record store and the
+  stores a run started with); the report shows them, and the last event
+  before a divergence names a pointer event's point.
+- `playthrough record`: pointer events in a robot script (`key =
+  "POINTER"`, `x`, `y`, a drag with `to`), placed in the window by the facts'
+  `screen_origin`.
+- `edge-check`: a port of a Palm OS game against every recording of the
+  original in a folder (`--etalons`). Reads the `palm-playthrough` format
+  (version 1, and the `palm-playthrough-hashes` files of its replays) and
+  the timelines of the game's state; extracts what each tap of the original
+  meant from its developer journal (walk to a tile, talk, answer) and gives
+  it to the port (`--port-bin`), then compares the state step by step (map,
+  tile, HP, mana, gold, XP, level, class, stats, name — `--keys`) and the
+  events (map, talk, items). With `--frames` and a port that draws the
+  original's screen (`--original`) also frame by frame, with the pictures of
+  the first differing frame. A table in `report.md` and the same in
+  `report.json`; exit code 0 / 3 / 1 — all matched / a divergence / no
+  verdict.
+- `playthrough`: the pictures of a differing frame (`pair_pictures`) are a
+  function of their own, shared with `edge-check`.
+- `playthrough compare` names the last recorded key before the first
+  differing tick and, when the run's hashes file says so, why the run
+  stopped early; with `--frames-recorded DIR --frames-run DIR` it saves the
+  differing frame of both sides and a picture of the differing pixels
+  (`--out`). For comparing a port of a game with the original's recording.
+- `playthrough record|replay|compare`: playthroughs of games. `record` plays
+  a robot script of keys with XTest into the application's recording window
+  on an X display of its own (with a window manager, so the window takes the
+  keys) and stops it; `replay` runs the application's headless replay N
+  times and compares every run with the recording, frame by frame, naming
+  the first tick that differs; `compare` does that for any hashes file. How
+  to record and replay is a fact of the application:
+  `App::playthrough_runtime`, or `--runtime FACTS.toml` for the `brighella`
+  binary. Reads the `midp-playthrough` format version 2 and reports the
+  runtime's `scheduler` with every recording and replay.
 - `scroll` (over an element of the tree) turns the wheel over the middle of
   the part of it in view — cut to the window, to its scrolled area and to
   the ancestor that clips it — not over its whole middle: a row whose lower

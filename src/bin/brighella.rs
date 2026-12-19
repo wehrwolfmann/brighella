@@ -6,6 +6,22 @@ use std::path::Path;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Playthroughs drive a runtime of their own (`--runtime FACTS.toml`), not a window binary.
+    if args.first().map(String::as_str) == Some("playthrough") {
+        std::process::exit(brighella::playthrough::main(&args[1..]));
+    }
+    // A Palm port against the original's recordings: no window either.
+    if args.first().map(String::as_str) == Some("edge-check") {
+        std::process::exit(brighella::palm::main(&args[1..]));
+    }
+    // J2ME ports against their recordings, and scouting new games.
+    if args.first().map(String::as_str) == Some("j2me-check") {
+        std::process::exit(brighella::j2me::main(&args[1..]));
+    }
+    // An automatic player of J2ME games (Go-Explore on a port, or on the original).
+    if args.first().map(String::as_str) == Some("autoplay") {
+        std::process::exit(brighella::autoplay::main(&args[1..]));
+    }
     let window = args
         .iter()
         .enumerate()
@@ -22,6 +38,11 @@ fn main() {
             eprintln!("brighella: --window PATH is required (the application's window binary)");
         }
         eprintln!("usage: brighella --window PATH [--scenario FILE | --all[=DIR]] [OPTIONS]");
+        eprintln!("       brighella playthrough (record|replay|compare) ... --runtime FACTS.toml");
+        eprintln!(
+            "       brighella edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]"
+        );
+        eprintln!("       brighella j2me-check [--config FILE] [--scout JAR…] (see docs/robot.md)");
         std::process::exit(2);
     };
     let exe = Path::new(&window)

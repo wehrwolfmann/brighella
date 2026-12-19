@@ -1872,3 +1872,464 @@ on_screen = true
 `on_screen` judges only on the stand (the free area of a live session is not
 known) and not together with `gone`.
 
+
+## Playthroughs of games: `playthrough`
+
+A game is checked by what it shows, frame by frame, for the same input. A
+**playthrough** is a recorded run: every key, with the LOGICAL tick (frame)
+on which it reached the game — not a moment of wall time — and the hash of
+every frame the run showed. Replaying it gives the game the same keys on the
+same ticks; if the runtime is deterministic, the frames are the same, and the
+first frame that is not names the place where two runs (or the original and
+a port of the game) part.
+
+The robot does not know how a game runtime records or replays. The
+application gives it the facts — `App::playthrough_runtime` in a project's
+own binary, or a facts file with `--runtime`:
+
+```toml
+# tools/brighella/playthrough.toml of Arlecchino (midp-rt, a J2ME runtime)
+name = "Arlecchino midp-rt"
+window_name = "^MicroEmulator$"          # xdotool search --name
+record = ["arlecchino", "run", "{game}", "--record", "{file}",
+          "--size", "240x320"]
+replay = ["arlecchino", "replay", "{file}", "--hashes-out", "{hashes}",
+          "-o", "{dir}"]
+
+[keys]                                    # script key → X keysym of the window
+FIRE = "Return"
+SOFT_LEFT = "F1"
+SOFT_RIGHT = "F2"
+UP = "Up"
+```
+
+Placeholders: `{game}`, `{file}` (the playthrough), `{ticks}` (the script's
+tick limit, 0 — none), `{hashes}` and `{dir}` (a replay's own output),
+`{facts_dir}` (the folder of the facts file — for a runtime that lives next
+to it). The recording window must write `{file}` when it gets SIGTERM.
+
+```text
+<robot> playthrough record --script FILE --out PLAYTHROUGH [--game FILE]
+        [--runtime FACTS] [--log-dir DIR]
+<robot> playthrough replay PLAYTHROUGH [--times N] [--out DIR] [--runtime FACTS]
+<robot> playthrough compare PLAYTHROUGH HASHES
+        [--frames-recorded DIR --frames-run DIR [--out DIR]]
+```
+
+**record** raises an X display of its own (Xvfb, and the first window
+manager it finds — Openbox, Marco, Xfwm4, Metacity — so that the window takes
+the keyboard focus: a Java window under bare Xvfb does not take XTest keys),
+starts the runtime's recording window there, waits for the window, and plays
+the robot script with XTest, as a person would: each key goes down and up at
+its moment of wall time, counted from the window's appearance. At `end_ms` it
+sends SIGTERM to the runtime's process group, and the runtime writes the
+playthrough. Nothing appears on the live desktop. The log folder
+(`<PLAYTHROUGH>.robot/` by default) has `journal.txt` (every key move with
+its time), `runtime.log`, `xvfb.log`, `wm.log`.
+
+```toml
+# a robot script
+game = "~/J2ME/Flitzer.jar"   # --game wins
+end_ms = 20000                 # stop the recording 20 s after the window appeared
+ticks = 0                      # the runtime's tick limit ({ticks}), 0 — none
+
+[[press]]
+at_ms = 2500
+key = "FIRE"                   # a name of [keys], else an X keysym
+hold_ms = 120                  # default 120
+
+[[press]]
+at_ms = 9000
+key = "RIGHT"
+hold_ms = 300
+times = 4                      # four presses …
+every_ms = 600                 # … 600 ms apart (longer than hold_ms)
+```
+
+The wall-clock moments are only how the robot plays; what the file keeps is
+the tick each key landed on, so the same script played twice may make two
+different playthroughs. Each of them must replay to its own frames.
+
+**replay** runs the runtime's replay `--times N` times (separate processes),
+each writing its frame hashes to `<out>/run-N/hashes.json`, and compares each
+run with the playthrough itself, tick by tick: `run N: match — all F frames`,
+or `run N: diverged at tick K — expected … got …` (or "the run ended before
+it"). The summary counts the runs and the distinct frame sequences among
+them; `<out>/report.txt` keeps it. **compare** does the same for a hashes
+file made by anything else — a port of the game writing the same form.
+
+**Comparing a port.** A port of the game (for Arlecchino: a J2ME game
+translated to Rust, replayed by its `trace --playthrough` under the same
+scheduler rules) writes its frame hashes in the playthrough's form, and
+`compare` tells where it parts from the recording. When it does, the report
+also says what a person looks at first:
+
+```text
+run 1: diverged at tick 533 — expected 0210b925fab932db got db1999518d7e702e
+  last key before it: tick 521 RIGHT press (12 ticks earlier)
+  frame 533: 366 of 76800 pixels differ in 139x6 at 45,225; pictures in …/diverged
+```
+
+* `the run stopped: …` — the hashes file says why the run ended early
+  (`meta.stopped`, e.g. a construct the port does not have yet);
+* `last key before it` — the last recorded key on or before that tick (the
+  first frame that differs is often a few ticks after a key);
+* with the frames of both sides (`--frames-recorded`, `--frames-run`: folders
+  of `frame_NNNN.png`, frame *i* being the screen after tick *i* — what
+  midp-rt's and the port's `--frames-dir` write) it saves
+  `tick_K_recorded.png`, `tick_K_run.png` and `tick_K_diff.png` (the recorded
+  frame greyed, the differing pixels red) into `--out` (default
+  `<HASHES>.diverged/`). The comparison is bit for bit: any changed channel
+  counts.
+
+Arlecchino's `arlecchino port-check GAME.jar --playthrough FILE --port-bin
+TRACE` does the whole chain in one command (the reference, the port's
+replay, this comparison and the pictures); `compare` is the piece the robot
+owns, for any runtime that writes the form.
+
+Exit codes: 0 — recorded / every run matched; 1 — the display, the window or
+the runtime failed (no playthrough, no hashes); 2 — bad arguments, a bad
+script or facts file; 3 — a run diverged.
+
+The file (`"format": "midp-playthrough"`, versions 1 … 6) is JSON with one
+event or frame per line; the robot reads `ticks`, `events` (a `"nudge"`
+event is a tick the runtime asked for itself, see the runtime's own
+documentation), `scheduler` (the runtime's scheduling rules — for midp-rt
+`det-v1`, its deterministic scheduler, or `none`; the report shows it),
+`env` (version 3: what the game saw of the machine — `microedition.locale`,
+fixed by the runtime instead of the host's language; the report shows it),
+`meta` and `frames` — the ticks on which the frame hash changes
+(`{"tick": 0, "sha256": …}` first), so a still screen costs one line. The
+later versions add, and the robot reads and shows:
+
+| version | adds | the robot |
+|---|---|---|
+| 4 | `env` `"text"`: the glyph set text was drawn from (`midp-glyphs-1/<16 hex digits>`) | shown in the schedule line (`text …`) |
+| 5 | pointer events: `{"tick": T, "key": "POINTER", "action": "press" \| "drag" \| "release", "x": X, "y": Y}` (display pixels; `x`, `y` required) | counted (`N pointer events`); `last key before it` names the point (`POINTER drag at 121,60`); a pointer event in an older version, or one without its point, is a broken file |
+| 6 | `rms`: `{"manager": "file", "stores": [{"name": …, "records": [{"id": 1, "data": "<base64>"}]}]}` — the run used the file record store and started with these stores (`null` or absent: the memory store) | shown (`rms file (N stores at the start)`); a store without a name is a broken file |
+
+Keys a reader does not know are ignored; a newer version is refused. Whether a replay can honour a recording made
+under other rules (an older version, another scheduler) is the runtime's
+call: midp-rt refuses a version 1 file — recorded without its scheduler —
+and asks for it to be recorded again, and replays a version 2 file (no
+`env`) with its default locale, `en-US`.
+
+## Palm playthroughs and a port: `edge-check`
+
+A Palm OS game is recorded in a deterministic emulator (cp-uarm
+`--deterministic`: a fixed number of CPU cycles per 1/60 s frame, a clock of
+emulated time, every input on a frame boundary). The recording is a
+**`palm-playthrough`** file, version 1:
+
+```json
+{"format": "palm-playthrough", "version": 1, "device": "PalmTungstenE2",
+ "screen": {"width": 320, "height": 320}, "ticks": 3696,
+ "events": [{"tick": 700, "cmd": ["pen", "17", "350"]},
+            {"tick": 800, "cmd": ["install", "original/Edge_Data.prc"], "sha256": "…"}],
+ "frames": [{"tick": 0, "sha256": "…"}, {"tick": 67, "sha256": "…"}]}
+```
+
+`events` are the emulator's input commands in words (`pen X Y`, `pen up`,
+`key …`, `install`, `launch`) with their frame; `frames` — the frames on
+which the screen changed (sha256 of the RGB24 rows). A replay writes the
+frames alone as `"format": "palm-playthrough-hashes"`, the same `frames` and
+`ticks`. The robot reads both and refuses a newer version.
+
+Next to the playthrough the recording leaves a **timeline**
+(`NAME.timeline.jsonl`): one JSON object per line, each with `tick`, written
+when the state changed — `map_id`, `hero{tile_x, tile_y, hp, max_hp, mana,
+max_mana, gold, xp, level, combat_class, str … cha, name}`, … — and `events`:
+lines of the game's own developer journal (`{"kind": "trace", "text": "Go
+Toward Target. 10 9"}`), random draws (`{"kind": "rand_call", …}`), watched
+globals. A port of the game writes a timeline of the same form (its events
+are `{"kind": "port", …}`, and it counts its draws in `rand_draws`).
+
+A port does not show the original's screen (another camera, another
+resolution), so it is checked by MEANING:
+
+```text
+<robot> edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]
+        [--keys K1,K2,…] [--orig-frames DIR] [--fresh] [--window N]
+```
+
+For every etalon of `--etalons` (default `emulator/playthrough`: each
+`NAME.json` of format `palm-playthrough` that has `NAME.timeline.jsonl`):
+
+1. **The semantic actions** — what each tap of the original meant, from its
+   journal: `new_game` (the first frame on a map: name, class, raw stats),
+   `go_toward X Y`, `talk NAME`, `choose INDEX` (a tap on a row of answers
+   while a talk is open), `open_door`, `game_tick N`, `key K` ("DoButton!"
+   after an arrow key went down), `reload_world` ("Loading World Bitmaps"
+   with no teleport before it), `field_tap X Y` (a tap on the world view —
+   y < 240 — after which the hero turned or stepped; at the pen's release,
+   before that frame's world tick), `unmapped_tap X Y` (a tap with no meaning within
+   `--window` frames, default 60 — the port skips it). The same rules as
+   the EDGE port's `emulator/playthrough.py semantics`. They are kept in
+   `OUT/NAME/actions.jsonl` and taken from there while the file is newer
+   than the etalon (`--fresh` extracts them again).
+2. **The port's replay**: `PORT-BIN OUT/NAME/actions.jsonl --ticks TICKS -o
+   OUT/NAME/port.timeline.jsonl` (the output in `OUT/NAME/port.log`).
+   Default port binary: `edge-replay` from PATH.
+3. **The state, step by step**: rows before the game (`map_id` 0) are left
+   out, repeats collapse, and the sequences of states are compared step by
+   step — the frames may differ (the port walks at another pace), the order
+   and the values may not. Keys: `--keys`, default `map_id`, the hero's
+   tile, HP and mana (and their maxima), gold, XP, level, class, stats and
+   name; `inventory`, `quests` and `flags` join as soon as both timelines
+   have them. `rand_draws` is a key too (the original's counted from its
+   `rand_call` events), not a default one: the report always shows the
+   draws of both sides in a column of its own.
+4. **The events**, in order: `map N` (from the state), `talk NAME`
+   (original: "Talk to NAME?"; port: "talk NAME: Talking…", any other
+   outcome is `talk NAME — failed: …`), `item +N` / `item -N` (original:
+   "Added Item #N"; port: `ItemGained(N)` / `ItemLost(N)`).
+5. **The frames**, with `--frames`, when the port's `--help` names
+   `--original`: a second run of the port, `--original ETALONS/NAME.json
+   --ticks TICKS --hashes-out OUT/NAME/port.hashes.json --frames-dir
+   OUT/NAME/port.frames` — the same pen input by frame as the emulator's,
+   from the etalon's playthrough (it draws the original's 320×320 screen and
+   writes the emulator's hashes form), and the frames are compared tick by
+   tick with the etalon's. A port that draws only from some tick on says so
+   with `"first_tick"` in its hashes; the ticks before it are left out. On the first
+   differing frame the robot saves `tick_K_original.png`, `tick_K_port.png`
+   and `tick_K_diff.png` into `OUT/NAME/diverged/` — from the original's
+   PNGs (`--orig-frames DIR` — `DIR/NAME/` or `DIR` itself — default
+   `ETALONS/NAME.frames/`: cp-uarm's `--frames-dir`, `frame_NNNNNNN.png`,
+   only the frames that changed) and the port's. A port without
+   `--original`, or an etalon without the original's PNGs, is said so in the
+   report.
+
+The output: one line per etalon on stdout, and in `OUT` (default
+`edge-check/`) `report.md` — a table "etalon / ticks / steps (original /
+port) / matched until / first divergence (the field, was / became) / the
+original's journal before it (repeats collapsed, storage noise left out) /
+random draws / verdict" and the events of both sides — and `report.json`
+(`"format": "brighella-edge-check"`, the same per etalon, for a CI-like run).
+
+```text
+start_tavern: match — —
+tavern_buy: diverged — state step 2 (original frame 3928): the port has no such step; the original changed hero.gold 50 -> 49
+```
+
+Exit codes: 0 — every etalon matched; 3 — an etalon diverged (in meaning,
+or in frames with `--frames`); 1 — none diverged but one had no verdict (the
+port failed, no port hashes with `--frames`, no etalons); 2 — bad arguments.
+
+## J2ME games and their ports: `j2me-check`
+
+For J2ME games the translation is Arlecchino's (`decompile`, `port-rust`,
+`port-check`, `run --record`, `replay`, and its runtime midp-rt with the
+deterministic scheduler `det-v1`). The robot runs the chain around them the
+same way every time and gives one verdict — for a corpus of games with
+recordings, and for a new game without any.
+
+```text
+<robot> j2me-check [--config FILE] [--game NAME]… [--no-gate] [--no-names]
+<robot> j2me-check [--config FILE] --scout JAR… [--out DIR] [--full-3d]
+<robot> j2me-check [--config FILE] --scout-catalog CATALOG.tsv --jar-dir DIR [--out DIR]
+<robot> j2me-check --scout-summary DIR
+```
+
+### The corpus file
+
+Games and their recordings are not in git: they are listed in
+`~/.config/brighella/j2me-corpus.toml` (`--config` for another one).
+
+```toml
+[tools]
+arlecchino = "~/arlecchino/target/release/arlecchino"   # default: from PATH
+midp_rt = "~/arlecchino/midp-rt/build/midp-rt.jar"      # lib/asm-*.jar next to it
+jrt = "~/arlecchino/jrt"                                 # port-rust --jrt
+source = "~/arlecchino"        # scripts/determinism-gate.sh, assets/port-rust-api.tsv
+cargo_target = "~/build/j2me-target"   # shared CARGO_TARGET_DIR of the ports
+
+[check]
+work = "~/build/j2me-check"    # crates, logs, report.md / report.json
+timeout_s = 1500               # the limit of one step (decompile, build, port-check)
+gate_runs = 3                  # determinism-gate.sh runs per jar (0 — no gate)
+gate_ticks = 400
+gate_par = 1
+
+[scout]
+work = "~/build/j2me-scout"
+ticks = 300                    # the robot's run of the original
+timeout_s = 900
+snapshot_every = 50
+
+[[game]]
+name = "Lighthouse"                         # an invented game
+jar = "~/J2ME/Lighthouse_240x320.jar"
+decompiled = "~/build/lighthouse/dec"       # optional: else decompiled once into work
+names_map = "~/build/lighthouse/names.map"  # optional: a person's names (copied, never changed)
+observed = "~/build/lighthouse/observed.json"   # optional: names-observe candidates
+playthroughs = ["~/play/lighthouse-menus.json", "~/play/lighthouse-level1.json"]
+```
+
+### The check of a corpus
+
+For every game (or the `--game` ones):
+
+1. `arlecchino decompile` unless `decompiled` is given (cached: a folder with
+   `merged/` is not decompiled again);
+2. `port-rust --names auto` (with `observed` and a copy of `names_map`) and
+   `port-rust --names off`, each built with `cargo build --release`;
+3. `port-check` of both ports against every recording; the robot reads each
+   recording itself first (versions 1 … 6, see "Playthroughs") — a file it
+   cannot read is no verdict;
+4. **names-check**: the verdict with readable names must be the verdict
+   without them (MATCH stays MATCH, a divergence stays at its tick) —
+   otherwise `CHANGED`, and the recording counts as diverged (`--no-names`
+   skips the second port);
+5. **determinism-gate**: Arlecchino's `scripts/determinism-gate.sh` on the
+   corpus's jars (`gate_runs` runs of `gate_ticks` ticks each, the JVM varied
+   per run); a jar that does not draw the same frames every time makes its
+   recordings "no verdict" (`--no-gate` skips it).
+
+`work/report.md` has one row per recording — game, recording, version,
+ticks, events (pointer events counted), `todo_ai` of the port, the verdict of
+the port with names and without, names-check, determinism-gate, the verdict
+and the first divergence (tick, expected/got hashes, the last key or pointer
+event before it, and the line about the pictures: `work/GAME/auto/check-REC/
+diverged/tick_K_{reference,port,diff}.png`). `work/report.json`
+(`"format": "brighella-j2me-check"`) is the same for a CI-like run. Exit
+codes as `port-check`'s: 0 — every recording matched; 3 — one diverged; 1 —
+none diverged but one had no verdict; 2 — bad arguments.
+
+### Scouting a new game: `--scout`
+
+A jar without recordings. The robot, in `OUT/STEM/`:
+
+* reads the jar: the manifest (name, vendor, version, profile), the classes,
+  and every platform member the classes call — as `port-rust`'s API table
+  writes them (`javax.microedition.lcdui.Graphics.drawString(java.lang.String,int,int,int)void`;
+  a call inherited through the game's own classes is named by the platform
+  class it comes from). `api.txt` lists them with their call sites, marking
+  those the table (`source/assets/port-rust-api.tsv`) has no line for. It
+  also notes 3D (M3G, MascotCapsule, JSR-239), network (HTTP, sockets, SMS,
+  Bluetooth, push), vendor APIs and optional packages;
+* a game that needs 3D is only read (`--full-3d` runs it anyway): the port
+  has no 3D stage;
+* runs the original in midp-rt under det-v1 for `ticks` ticks with robot
+  keys (`arlecchino run --headless --inputs keys.json --record run.json
+  --record-ticks N`): first the keys that get through title screens and
+  menus, then keys from a generator seeded by the jar's name, so a game
+  always gets the same keys. The recording is a playthrough like any other;
+* replays it with frames (it must match itself) and keeps snapshots every
+  `snapshot_every` ticks (`snapshots/frame_NNNN.png`);
+* decompiles, translates (`port-rust`) and builds the port; the `todo_ai`
+  left are split into missing platform API (reasons `api <member>`) and the
+  rest;
+* checks the port against the robot's run (`port-check`).
+
+`scout.json` keeps it all, with a category: `translates` (the port builds
+and draws the robot's run frame for frame), `builds-diverges`, `needs-work`
+(the port does not build yet), `no-start` (the original does not start in
+midp-rt), `3d`, `unreadable`. `--scout-catalog CATALOG.tsv --jar-dir DIR`
+scouts every jar a catalog lists (the first column; `.sis`, `.sisx`, `.zip`
+are left out). For many games run one jar per command, so a queue (and a
+time limit per game) can hold each — and `--scout-summary DIR` makes
+`DIR/summary.md` of every `scout.json` there: the categories, the API the
+translations lack by the number of games that want it (and by class), the
+platform members missing from the table, and one row per jar.
+
+### Suites: checks of the runtimes, `--suite`
+
+Some checks of Arlecchino are not a game's port: the length of sounds and the
+player events in midp-rt and in a port, a change of midp-rt replayed over the
+recordings of many games, the Windows build's sound DLLs. Each is a `[[suite]]`
+of the corpus file, and `brighella j2me-check --suite [NAME…] [--out DIR]` runs
+them (all, or the named ones) the same way every time:
+
+```toml
+[[suite]]
+name = "player-events"
+kind = "cargo-test"            # a named test of Arlecchino's source
+source = "~/Projects/arlecchino"   # instead of [tools] source (a checkout under test)
+test = "port_check"
+filter = "player_listeners"    # cargo test --test port_check -- player_listeners
+
+[[suite]]
+name = "mmapi-corpus"
+kind = "replay-list"           # recordings replayed with the midp-rt under test
+list = "~/build/…/list.tsv"    # name<TAB>ticks<TAB>playthrough<TAB>jar
+midp_rt = "~/build/…/midp-rt.jar"
+baseline_midp_rt = "~/build/…/main/midp-rt.jar"
+max_ticks = 20000
+
+[[suite]]
+name = "windows-sound"
+kind = "wine-media"            # the Windows build under Wine
+exe = "~/build/…/arlecchino.exe"
+prefix = "~/build/…/wine"      # a private prefix
+samples = ["~/…/a.mp3", "~/…/b.amr"]
+```
+
+* `cargo-test` passes when at least one test ran and passed and none printed
+  `SKIP:` (a fixture skipped for want of Java proves nothing).
+* `replay-list`: a recording that does not replay with the midp-rt under test
+  is replayed with the baseline; failing there too it is `OLD` (a stalled
+  recording, not this change's), otherwise `NEW` — a failure.
+* `wine-media`: `media selftest` under Wine must pass, and `media convert` of
+  every sample must give the same bytes as the Linux build's (`arlecchino`
+  of the suite, else `[tools]`). Give it a release build with its own `lib/`:
+  a distribution's libmpg123 built for a newer CPU level (CachyOS, x86-64-v3)
+  fuses multiply-adds and differs by one in a few samples — the release's
+  libraries, Linux and Windows, agree to the byte. Wine's server is waited for (`wineserver -w`), never killed.
+
+The table goes to `DIR/summary.md` (default: the check's work folder,
+`suite/`); exit 0 — all passed, 3 — a failure.
+
+### The game's texts: `--texts`
+
+`--texts` (with `--scout JAR…` or `--scout-catalog`) runs no emulator: it
+reads the texts of each jar — the string literals of its classes, and every
+resource that is not a picture or a sound, decoded as UTF-8 (also Java's
+modified UTF-8), UTF-16 (either byte order) or Windows-1251, whichever reads
+as text, cut into readable pieces (by-chance bytes left out) — and looks for
+signs of a story with choices: `hero` (a choice of hero, character, class or
+race), `heroes` (several playable heroes, a party), `sides` (campaigns for
+different sides or races), `class_change`, `choices` (choices with
+consequences), `endings` (several endings), `unlock` (opens after
+completing the game) and `classes` (three character classes named in one
+text). `OUT/STEM/texts.json` keeps the signs with up to three quotes each
+(`resource: …text…`), `OUT/STEM/texts.txt` every piece. `--scout-summary`
+adds a column "story signs", the top candidates with their quotes, and a
+table of the games named in `[scout] watch` (parts of jar names). Texts a
+game keeps packed or in a code page of its own are not read: they show as
+few pieces.
+
+### Quiet and offline
+
+Every tool the robot starts runs without sound — ALSA sees a null device
+only (`ALSA_CONFIG_PATH` → `alsa-null.conf` in the work folder), Pulse and
+PipeWire clients cannot connect — and without network: midp-rt refuses every
+connection under det-v1, and a dead HTTP proxy is set for any other Java
+run. Each step runs in a process group of its own and is killed whole at
+`timeout_s`.
+
+### Recording with the robot: pointer events
+
+`playthrough record` (above) plays keys; for a game that is played with the
+screen (playthrough version 5), a `[[press]]` with `key = "POINTER"` and a
+point touches the screen — `x`, `y` in the game's display pixels, a drag with
+`to = [x, y]` (the pointer moves there in steps while held):
+
+```toml
+[[press]]
+at_ms = 6000
+key = "POINTER"
+x = 120
+y = 160
+
+[[press]]
+at_ms = 8000
+key = "POINTER"
+x = 30
+y = 40
+to = [200, 280]
+hold_ms = 600
+```
+
+The facts say where the game's screen is in the window: `screen_origin =
+[0, 23]` for midp-rt's window (its menu bar is 23 pixels high). A recording
+with such touches is version 5; one with keys only stays version 4.
