@@ -6225,6 +6225,14 @@ pub fn ink_band(pic: &crate::visual_compare::Rgba, origin: (i32, i32), l: &OcrLi
 /// of its element: see [`ink_allowance`].
 pub const INK_ALLOWANCE: f64 = 0.6;
 
+/// Is `inner` wholly within `outer`?
+fn contains_rect(outer: (i32, i32, i32, i32), inner: (i32, i32, i32, i32)) -> bool {
+    inner.0 >= outer.0
+        && inner.1 >= outer.1
+        && inner.0 + inner.2 <= outer.0 + outer.2
+        && inner.1 + inner.3 <= outer.1 + outer.3
+}
+
 /// The text the screen really shows over the `cards` (OCR `lines`; only
 /// cards wholly in view are passed) stays where the tree says it is. The
 /// tree has the rectangle a text item was GIVEN; a text squeezed by its
@@ -6280,7 +6288,23 @@ pub fn check_ink(lines: &[OcrLine], cards: &[LaidCard], slack: i32) -> (usize, V
                 .filter(|p| inside(p.rect))
                 .min_by_key(|p| p.rect.2 as i64 * p.rect.3 as i64)
                 .map(|p| (&p.name, &p.rect, TEXT_ROLES.contains(&p.role.as_str())));
+            // A badge's own words over a picture (the «Wallhaven» mark on a
+            // wallpaper): the line's ink runs on into the photo around it,
+            // which is no text drawn past its place. The line must hold the
+            // part's own words and lie wholly on a picture part (not a text)
+            // that holds the part.
+            let on_picture = |name: &str, r: &(i32, i32, i32, i32)| {
+                words_of(&l.text, name)
+                    && c.parts.iter().any(|p| {
+                        !TEXT_ROLES.contains(&p.role.as_str())
+                            && contains_rect(p.rect, *r)
+                            && contains_rect(p.rect, lr)
+                    })
+            };
             match own {
+                Some((name, r, true))
+                    if sticks_out(lr, *r, ink_allowance(lines, *r, slack))
+                        && on_picture(name, r) => {}
                 Some((name, r, _)) if sticks_out(lr, *r, ink_allowance(lines, *r, slack)) => bad
                     .push(format!(
                         "\"{}\" ({}) is drawn past its own element \"{name}\" ({}) in \"{}\"",
@@ -10652,6 +10676,28 @@ message = "window borders are returned separately"
             h: r.3,
             conf: 90.0,
         }
+    }
+
+    /// The «Wallhaven» mark on a wallpaper: the ink of its last letters runs
+    /// on into the photo above it (measured 19.12.2026: «en» 14x24 at
+    /// 1303,506 over a 64x16 label at 1254,517). On a picture that is no
+    /// text drawn past its place; off a picture, or with other words, it is.
+    #[test]
+    fn a_badge_over_a_picture_may_ink_into_the_photo() {
+        let items = [
+            laid(1, "list item", "3240 × 2160", (1240, 480, 324, 300)),
+            laid(2, "push button", "Open large view", (1240, 490, 324, 170)),
+            laid(2, "label", "Wallhaven", (1254, 517, 64, 16)),
+            laid(2, "label", "3240 × 2160", (1252, 670, 300, 19)),
+        ];
+        let cards = laid_cards(&items, &role("list item"), None);
+        let (_, bad) = check_ink(&[line("en", (1303, 506, 14, 24))], &cards, INK_SLACK);
+        assert!(bad.is_empty(), "{bad:?}");
+        // Without the picture around it the same ink is drawn past the label.
+        let bare: Vec<_> = items.iter().filter(|i| i.name != "Open large view").cloned().collect();
+        let cards = laid_cards(&bare, &role("list item"), None);
+        let (_, bad) = check_ink(&[line("en", (1303, 506, 14, 24))], &cards, INK_SLACK);
+        assert_eq!(bad.len(), 1, "{bad:?}");
     }
 
     #[test]
