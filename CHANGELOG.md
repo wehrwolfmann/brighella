@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `j2me-check --suite [NAME…]`: checks of Arlecchino's runtimes besides the
+  games' ports, as `[[suite]]`s of the corpus file — `cargo-test` (a named
+  fixture test of Arlecchino: sound lengths, player events in midp-rt and the
+  port; a skipped fixture fails), `replay-list` (recordings replayed with the
+  midp-rt under test, a failure replayed with a baseline: old or new) and
+  `wine-media` (the Windows build's `media selftest` and `media convert`
+  under Wine give the Linux build's bytes). One table, `summary.md`.
 - `autoplay`: mode `palm` — the automatic player on the original of a Palm
   OS game (EDGE) in the deterministic emulator (`cp-uarm --deterministic`).
   A cell keeps a session file (`save-session`; a run from it keeps the

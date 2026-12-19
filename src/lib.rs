@@ -32,6 +32,7 @@ pub mod autoplay;
 pub mod desktop_entry;
 pub mod desktop_stand;
 pub mod j2me;
+pub mod j2me_suite;
 pub mod palm;
 pub mod pkg_cache;
 pub mod playthrough;

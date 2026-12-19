@@ -2232,6 +2232,53 @@ time limit per game) can hold each — and `--scout-summary DIR` makes
 translations lack by the number of games that want it (and by class), the
 platform members missing from the table, and one row per jar.
 
+### Suites: checks of the runtimes, `--suite`
+
+Some checks of Arlecchino are not a game's port: the length of sounds and the
+player events in midp-rt and in a port, a change of midp-rt replayed over the
+recordings of many games, the Windows build's sound DLLs. Each is a `[[suite]]`
+of the corpus file, and `brighella j2me-check --suite [NAME…] [--out DIR]` runs
+them (all, or the named ones) the same way every time:
+
+```toml
+[[suite]]
+name = "player-events"
+kind = "cargo-test"            # a named test of Arlecchino's source
+source = "~/Projects/arlecchino"   # instead of [tools] source (a checkout under test)
+test = "port_check"
+filter = "player_listeners"    # cargo test --test port_check -- player_listeners
+
+[[suite]]
+name = "mmapi-corpus"
+kind = "replay-list"           # recordings replayed with the midp-rt under test
+list = "~/build/…/list.tsv"    # name<TAB>ticks<TAB>playthrough<TAB>jar
+midp_rt = "~/build/…/midp-rt.jar"
+baseline_midp_rt = "~/build/…/main/midp-rt.jar"
+max_ticks = 20000
+
+[[suite]]
+name = "windows-sound"
+kind = "wine-media"            # the Windows build under Wine
+exe = "~/build/…/arlecchino.exe"
+prefix = "~/build/…/wine"      # a private prefix
+samples = ["~/…/a.mp3", "~/…/b.amr"]
+```
+
+* `cargo-test` passes when at least one test ran and passed and none printed
+  `SKIP:` (a fixture skipped for want of Java proves nothing).
+* `replay-list`: a recording that does not replay with the midp-rt under test
+  is replayed with the baseline; failing there too it is `OLD` (a stalled
+  recording, not this change's), otherwise `NEW` — a failure.
+* `wine-media`: `media selftest` under Wine must pass, and `media convert` of
+  every sample must give the same bytes as the Linux build's (`arlecchino`
+  of the suite, else `[tools]`). Give it a release build with its own `lib/`:
+  a distribution's libmpg123 built for a newer CPU level (CachyOS, x86-64-v3)
+  fuses multiply-adds and differs by one in a few samples — the release's
+  libraries, Linux and Windows, agree to the byte. Wine's server is waited for (`wineserver -w`), never killed.
+
+The table goes to `DIR/summary.md` (default: the check's work folder,
+`suite/`); exit 0 — all passed, 3 — a failure.
+
 ### The game's texts: `--texts`
 
 `--texts` (with `--scout JAR…` or `--scout-catalog`) runs no emulator: it

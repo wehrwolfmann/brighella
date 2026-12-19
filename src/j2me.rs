@@ -56,6 +56,9 @@ pub struct Config {
     pub scout: ScoutOpts,
     #[serde(default, rename = "game")]
     pub games: Vec<Game>,
+    /// Checks of the runtimes besides the games (`--suite`, [`crate::j2me_suite`]).
+    #[serde(default, rename = "suite")]
+    pub suites: Vec<crate::j2me_suite::Suite>,
 }
 
 /// Where Arlecchino's pieces are.
@@ -965,7 +968,7 @@ impl StepEnd {
 const ALSA_NULL: &str = "pcm.!default { type null }\npcm.null { type null }\n";
 
 /// Environment for every tool run: no sound device, no audio server.
-fn quiet_env(work: &Path) -> Vec<(String, String)> {
+pub(crate) fn quiet_env(work: &Path) -> Vec<(String, String)> {
     let conf = work.join("alsa-null.conf");
     if !conf.is_file() {
         let _ = std::fs::create_dir_all(work);
@@ -987,15 +990,15 @@ fn quiet_env(work: &Path) -> Vec<(String, String)> {
     ]
 }
 
-struct Runner {
-    env: Vec<(String, String)>,
-    timeout: Duration,
+pub(crate) struct Runner {
+    pub(crate) env: Vec<(String, String)>,
+    pub(crate) timeout: Duration,
 }
 
 impl Runner {
     /// Runs `argv` in `cwd` with output to `log`; kills its whole process
     /// group at the time limit.
-    fn run(
+    pub(crate) fn run(
         &self,
         argv: &[String],
         cwd: Option<&Path>,
@@ -2753,7 +2756,8 @@ usage: <robot> j2me-check [--config FILE] [--game NAME]… [--no-gate] [--no-nam
        <robot> j2me-check [--config FILE] --scout JAR… [--out DIR] [--full-3d]
        <robot> j2me-check [--config FILE] --scout-catalog CATALOG.tsv --jar-dir DIR [--out DIR]
        <robot> j2me-check [--config FILE] --texts (--scout JAR… | --scout-catalog … --jar-dir DIR) [--out DIR]
-       <robot> j2me-check [--config FILE] --scout-summary DIR";
+       <robot> j2me-check [--config FILE] --scout-summary DIR
+       <robot> j2me-check [--config FILE] --suite [NAME…] [--out DIR]";
 
 struct Opts {
     config: PathBuf,
@@ -2767,6 +2771,8 @@ struct Opts {
     summary: Option<PathBuf>,
     full_3d: bool,
     texts: bool,
+    suite: bool,
+    suites: Vec<String>,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -2782,6 +2788,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         summary: None,
         full_3d: false,
         texts: false,
+        suite: false,
+        suites: Vec::new(),
     };
     let mut it = args.iter().peekable();
     let mut scouting = false;
@@ -2795,12 +2803,14 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--full-3d" => o.full_3d = true,
             "--texts" => o.texts = true,
             "--scout" => scouting = true,
+            "--suite" => o.suite = true,
             "--scout-catalog" => o.catalog = Some(expand(&value(a)?)),
             "--jar-dir" => o.jar_dir = Some(expand(&value(a)?)),
             "--scout-summary" => o.summary = Some(expand(&value(a)?)),
             "-o" | "--out" => o.out = Some(expand(&value(a)?)),
             "-h" | "--help" => return Err(String::new()),
             x if scouting && !x.starts_with("--") => o.scout.push(expand(x)),
+            x if o.suite && !x.starts_with("--") => o.suites.push(x.to_string()),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -2858,6 +2868,10 @@ pub fn catalog_jars(text: &str, dir: &Path) -> Vec<PathBuf> {
 }
 
 fn run(o: &Opts) -> Result<i32, String> {
+    if o.suite {
+        let cfg = load_config(o, true)?;
+        return crate::j2me_suite::run(&cfg, &o.suites, o.out.as_deref());
+    }
     if let Some(dir) = &o.summary {
         let mut scouts = Vec::new();
         let mut rd: Vec<_> = std::fs::read_dir(dir)
