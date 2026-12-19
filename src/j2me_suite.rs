@@ -17,11 +17,26 @@
 //!   selftest` must pass through the DLLs next to `arlecchino.exe`, and `media
 //!   convert` of every sample must give the same WAV bytes as the Linux build.
 //!
+//! * **command** — any command (`argv`, after `setup` commands) with what it
+//!   must give: an exit code, lines that must and must not be in its output,
+//!   and numbers read from the output with their bounds (`[[suite.metric]]`:
+//!   the share of named fields, the frames matched — a number that falls is
+//!   a regression).
+//!
+//! **A check that cannot fail proves nothing.** Every suite can carry
+//! `[[suite.control]]`s: the same check on a spoiled input (a stale runtime, a
+//! changed hash, a missing DLL), which must come out FAILED — for the reason
+//! named in `because` — or the check is BLIND. A replay-list spoils one frame
+//! hash of its first recording that replays and requires the replay to fail;
+//! a wine-media run hides the DLLs next to `arlecchino.exe` and requires the
+//! self-test to fail. A control that is not caught is a failure of the suite.
+//!
 //! Every run is silent (null ALSA device, no audio server) and has the step's
 //! time limit; Wine's own server is waited for (`wineserver -w`), never killed.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -62,6 +77,195 @@ pub struct Suite {
     pub prefix: Option<String>,
     #[serde(default)]
     pub samples: Vec<String>,
+    /// cargo-test: the package (`-p`); `test = "lib"` runs the library's
+    /// unit tests (`--lib`).
+    #[serde(default)]
+    pub package: Option<String>,
+    /// command: what runs and what it must give (see [`Probe`]).
+    #[serde(default)]
+    pub setup: Vec<Vec<String>>,
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub expect_exit: Option<i32>,
+    #[serde(default)]
+    pub expect: Vec<String>,
+    #[serde(default)]
+    pub reject: Vec<String>,
+    #[serde(default, rename = "metric")]
+    pub metrics: Vec<Metric>,
+    /// The step's time limit, seconds (default: `[check] timeout_s`).
+    #[serde(default)]
+    pub timeout_s: Option<u64>,
+    /// replay-list: spoil a recording to prove the replay can fail (default on).
+    #[serde(default)]
+    pub spoil: Option<bool>,
+    /// Negative controls: the check on a spoiled input must fail.
+    #[serde(default, rename = "control")]
+    pub controls: Vec<Control>,
+}
+
+/// A number read from a command's output: the first number after `after`
+/// (`%` and spaces skipped), which must stay within `min`..=`max`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Metric {
+    pub name: String,
+    pub after: String,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+}
+
+/// A negative control of a suite: the check's own judgement on a spoiled
+/// input. It must come out FAILED (and its output must hold every `because`
+/// line, so it failed for the right reason) — otherwise the check is blind.
+/// A command suite's control runs the suite's `argv` unless it has its own,
+/// after its own `setup`, with its `env` on top of the suite's.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Control {
+    pub what: String,
+    #[serde(default)]
+    pub setup: Vec<Vec<String>>,
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// The judgement: the suite's unless given here.
+    #[serde(default)]
+    pub expect_exit: Option<i32>,
+    #[serde(default)]
+    pub expect: Vec<String>,
+    #[serde(default)]
+    pub reject: Vec<String>,
+    #[serde(default, rename = "metric")]
+    pub metrics: Vec<Metric>,
+    #[serde(default)]
+    pub because: Vec<String>,
+    /// A recording to spoil (one frame hash changed, see [`spoil_recording`]):
+    /// the copy is `{spoiled}` in this control's arguments.
+    #[serde(default)]
+    pub spoil: Option<String>,
+    /// The spoiled run must end within this many seconds (a stale runtime is
+    /// refused before anything starts).
+    #[serde(default)]
+    pub within_s: Option<f64>,
+}
+
+/// What a run must give: the exit code, lines in its output, numbers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Judge {
+    pub exit: i32,
+    pub expect: Vec<String>,
+    pub reject: Vec<String>,
+    pub metrics: Vec<Metric>,
+}
+
+/// A metric's reading: its value (None: not in the output) and whether it is
+/// within its bounds.
+pub fn read_metric(m: &Metric, log: &str) -> (Option<f64>, bool) {
+    let v = log.find(&m.after).and_then(|i| {
+        let rest = log[i + m.after.len()..].trim_start_matches([' ', '\t', ':', '=']);
+        let n: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+            .collect();
+        n.parse::<f64>().ok()
+    });
+    let ok = v.is_some_and(|v| m.min.is_none_or(|lo| v >= lo) && m.max.is_none_or(|hi| v <= hi));
+    (v, ok)
+}
+
+impl Judge {
+    /// The verdict on one run: Ok(detail) or Err(the first reason it failed).
+    pub fn judge(&self, code: Option<i32>, log: &str) -> Result<String, String> {
+        if code != Some(self.exit) {
+            return Err(format!("exit {code:?}, wanted {}", self.exit));
+        }
+        if let Some(e) = self.expect.iter().find(|e| !log.contains(e.as_str())) {
+            return Err(format!("no \"{e}\" in the output"));
+        }
+        if let Some(r) = self.reject.iter().find(|r| log.contains(r.as_str())) {
+            return Err(format!("\"{r}\" in the output"));
+        }
+        let mut got = Vec::new();
+        for m in &self.metrics {
+            match read_metric(m, log) {
+                (Some(v), true) => got.push(format!("{} {v}", m.name)),
+                (Some(v), false) => {
+                    return Err(format!(
+                        "{} {v} out of {}..{}",
+                        m.name,
+                        m.min.map_or("".into(), |x| x.to_string()),
+                        m.max.map_or("".into(), |x| x.to_string())
+                    ))
+                }
+                (None, _) => return Err(format!("{}: no \"{}\" in the output", m.name, m.after)),
+            }
+        }
+        Ok(got.join(", "))
+    }
+}
+
+/// A control's verdict: caught (the spoiled run failed, for the reason
+/// named), or BLIND with why.
+pub fn control_verdict(
+    judged: &Result<String, String>,
+    log: &str,
+    because: &[String],
+    secs: f64,
+    within_s: Option<f64>,
+) -> Result<String, String> {
+    let why = match judged {
+        Ok(_) => return Err("the spoiled input passed the check".into()),
+        Err(w) => w.clone(),
+    };
+    if let Some(b) = because.iter().find(|b| !log.contains(b.as_str())) {
+        return Err(format!("failed ({why}) but not because \"{b}\""));
+    }
+    if let Some(w) = within_s {
+        if secs > w {
+            return Err(format!("failed only after {secs:.0} s (> {w} s)"));
+        }
+    }
+    Ok(format!("caught — {why}"))
+}
+
+/// `{arlecchino}`, `{midp_rt}`, `{source}`, `{jrt}`, `{work}` in an argument,
+/// and a leading `~/`.
+pub fn subst(arg: &str, vars: &BTreeMap<&str, String>) -> String {
+    let mut a = arg.to_string();
+    for (k, v) in vars {
+        a = a.replace(&format!("{{{k}}}"), v);
+    }
+    if a.starts_with("~/") {
+        a = expand(&a).to_string_lossy().into_owned();
+    }
+    a
+}
+
+/// Spoils one frame hash of a recording (the middle frame of its list): the
+/// spoiled copy must not replay. `None`: a recording without frames.
+pub fn spoil_recording(text: &str) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let frames = v.get_mut("frames")?.as_array_mut()?;
+    if frames.is_empty() {
+        return None;
+    }
+    let k = frames.len() / 2;
+    let h = frames[k].get_mut("sha256")?;
+    let old = h.as_str()?.to_string();
+    let first = if old.starts_with('0') { "1" } else { "0" };
+    *h = serde_json::Value::String(format!("{first}{}", &old[1..]));
+    Some(v.to_string())
 }
 
 impl Suite {
@@ -80,10 +284,52 @@ impl Suite {
                 need(&self.exe, "exe")?;
                 need(&self.prefix, "prefix")
             }
+            "command" if self.argv.is_empty() => {
+                Err(format!("suite {}: command needs argv", self.name))
+            }
+            "command" => Ok(()),
             k => Err(format!(
-                "suite {}: unknown kind {k} (cargo-test, replay-list, wine-media)",
+                "suite {}: unknown kind {k} (cargo-test, replay-list, wine-media, command)",
                 self.name
             )),
+        }?;
+        match self.controls.iter().find(|c| c.what.is_empty()) {
+            Some(_) => Err(format!("suite {}: a control needs what", self.name)),
+            None => Ok(()),
+        }
+    }
+
+    /// What this suite's runs must give.
+    pub fn judge(&self) -> Judge {
+        Judge {
+            exit: self.expect_exit.unwrap_or(0),
+            expect: self.expect.clone(),
+            reject: self.reject.clone(),
+            metrics: self.metrics.clone(),
+        }
+    }
+}
+
+impl Control {
+    /// The suite's judgement with this control's own parts in place of it.
+    pub fn judge(&self, suite: &Judge) -> Judge {
+        Judge {
+            exit: self.expect_exit.unwrap_or(suite.exit),
+            expect: if self.expect.is_empty() {
+                suite.expect.clone()
+            } else {
+                self.expect.clone()
+            },
+            reject: if self.reject.is_empty() {
+                suite.reject.clone()
+            } else {
+                self.reject.clone()
+            },
+            metrics: if self.metrics.is_empty() {
+                suite.metrics.clone()
+            } else {
+                self.metrics.clone()
+            },
         }
     }
 }
@@ -184,19 +430,24 @@ pub fn run(cfg: &Config, only: &[String], out: Option<&Path>) -> Result<i32, Str
         .map(Path::to_path_buf)
         .unwrap_or_else(|| expand(&cfg.check.work).join("suite"));
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let r = Runner {
-        env: quiet_env(&work),
-        timeout: Duration::from_secs(cfg.check.timeout_s),
-    };
     let mut rows = Vec::new();
     for s in suites {
         let dir = work.join(&s.name);
         let _ = std::fs::create_dir_all(&dir);
+        let mut env = quiet_env(&work);
+        let vars = vars_of(cfg, s, &dir);
+        env.extend(s.env.iter().map(|(k, v)| (k.clone(), subst(v, &vars))));
+        let r = Runner {
+            env,
+            timeout: Duration::from_secs(s.timeout_s.unwrap_or(cfg.check.timeout_s)),
+        };
         match s.kind.as_str() {
             "cargo-test" => rows.push(cargo_test(cfg, s, &r, &dir)),
             "replay-list" => rows.extend(replay_list(cfg, s, &r, &dir)?),
+            "command" => rows.push(command(s, &r, &dir, &vars)),
             _ => rows.extend(wine_media(cfg, s, &r, &dir)),
         }
+        rows.extend(controls(s, &r, &dir, &vars));
     }
     let mut md = String::from(
         "# j2me-check --suite\n\n| suite | what | verdict | detail |\n|---|---|---|---|\n",
@@ -215,7 +466,17 @@ pub fn run(cfg: &Config, only: &[String], out: Option<&Path>) -> Result<i32, Str
         .iter()
         .filter(|r| !matches!(r.verdict.as_str(), "OK" | "OLD" | "SKIP"))
         .count();
-    let _ = writeln!(md, "\n{} checks, {} failed", rows.len(), bad);
+    let caught = rows
+        .iter()
+        .filter(|r| r.what.starts_with("can-fail: ") && r.verdict == "OK")
+        .count();
+    let _ = writeln!(
+        md,
+        "\n{} checks, {} failed; {} negative controls caught",
+        rows.len(),
+        bad,
+        caught
+    );
     let path = work.join("summary.md");
     std::fs::write(&path, &md).map_err(|e| format!("{}: {e}", path.display()))?;
     print!("{md}");
@@ -250,12 +511,14 @@ fn ended(e: &StepEnd) -> String {
 
 fn cargo_test(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Row {
     let src = tool(&pick(&s.source, &cfg.tools.source), ".");
-    let mut argv = vec![
-        "cargo".to_string(),
-        "test".into(),
-        "--test".into(),
-        s.test.clone().unwrap_or_default(),
-    ];
+    let mut argv = vec!["cargo".to_string(), "test".into()];
+    if let Some(p) = &s.package {
+        argv.extend(["-p".to_string(), p.clone()]);
+    }
+    match s.test.as_deref().unwrap_or_default() {
+        "lib" => argv.push("--lib".into()),
+        t => argv.extend(["--test".to_string(), t.to_string()]),
+    }
     if let Some(f) = &s.filter {
         argv.extend(["--".to_string(), f.clone()]);
     }
@@ -311,6 +574,7 @@ fn replay_list(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Result<Vec<Ro
         r.run(&argv, None, &[], &o.with_extension("log"))
     };
     let mut rows = Vec::new();
+    let mut spoiled: Option<(ListEntry, PathBuf)> = None;
     for (i, e) in parse_list(&text).iter().enumerate() {
         let row = |verdict: &str, detail: String| Row {
             suite: s.name.clone(),
@@ -342,7 +606,50 @@ fn replay_list(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Result<Vec<Ro
         } else {
             format!("{}; {}", ended(&n), o.display())
         };
+        if v == "OK" && spoiled.is_none() && s.spoil != Some(false) {
+            spoiled = Some((e.clone(), o.clone()));
+        }
         rows.push(row(v, detail));
+    }
+    // the replay can fail: one frame hash of a recording that replayed is
+    // spoiled, and the same runtime must refuse the copy
+    if s.spoil != Some(false) {
+        let what = |name: &str| format!("can-fail: {name} with one frame hash spoiled");
+        let mut push = |what: String, ok: bool, detail: String| {
+            rows.push(Row {
+                suite: s.name.clone(),
+                what,
+                verdict: if ok { "OK" } else { "BLIND" }.into(),
+                detail,
+            })
+        };
+        match spoiled {
+            None => push(
+                "can-fail: a spoiled recording".into(),
+                false,
+                "no recording replayed with frames to spoil".into(),
+            ),
+            Some((e, o)) => {
+                let text = std::fs::read_to_string(expand(&e.playthrough)).unwrap_or_default();
+                match spoil_recording(&text) {
+                    None => push(what(&e.name), false, "the recording has no frames".into()),
+                    Some(bad) => {
+                        let f = o.join("spoiled.json");
+                        let _ = std::fs::write(&f, bad);
+                        let spoiled_entry = ListEntry {
+                            playthrough: f.to_string_lossy().into_owned(),
+                            ..e.clone()
+                        };
+                        let n = replay(&spoiled_entry, &new_rt, &o.join("spoiled"));
+                        push(
+                            what(&e.name),
+                            !n.ok() && !n.timed_out,
+                            format!("{}; {}", ended(&n), o.join("spoiled.log").display()),
+                        );
+                    }
+                }
+            }
+        }
     }
     Ok(rows)
 }
@@ -420,6 +727,39 @@ fn wine_media(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Vec<Row> {
             detail,
         ));
     }
+    // the self-test can fail: the same exe without the DLLs next to it must
+    // say so (a plain error, not a crash or a pass)
+    let bare = dir.join("no-dlls");
+    let _ = std::fs::remove_dir_all(&bare);
+    let _ = std::fs::create_dir_all(&bare);
+    let copy = bare.join(exe.file_name().unwrap_or_default());
+    let copied = std::fs::copy(&exe, &copy).is_ok();
+    let log = dir.join("no-dlls.log");
+    let mut argv = vec!["wine".to_string(), copy.to_string_lossy().into_owned()];
+    argv.extend(["media".into(), "selftest".into()]);
+    let e = r.run(&argv, None, &env, &log);
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let named = text.to_lowercase().contains(".dll");
+    rows.push(Row {
+        suite: s.name.clone(),
+        what: "can-fail: media selftest without the DLLs".into(),
+        verdict: if copied && !e.ok() && !e.timed_out && named {
+            "OK"
+        } else {
+            "BLIND"
+        }
+        .into(),
+        detail: format!(
+            "{}{}; {}",
+            ended(&e),
+            if named {
+                ", names the DLL"
+            } else {
+                ", no DLL named"
+            },
+            log.display()
+        ),
+    });
     // Wine's server of this prefix ends by itself; wait for it, never kill it
     let _ = r.run(
         &["wineserver".into(), "-w".into()],
@@ -428,6 +768,158 @@ fn wine_media(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Vec<Row> {
         &dir.join("wineserver.log"),
     );
     rows
+}
+
+fn vars_of<'a>(cfg: &Config, s: &Suite, dir: &Path) -> BTreeMap<&'a str, String> {
+    let mut v = BTreeMap::new();
+    v.insert(
+        "arlecchino",
+        tool(&pick(&s.arlecchino, &cfg.tools.arlecchino), "arlecchino"),
+    );
+    v.insert("midp_rt", tool(&pick(&s.midp_rt, &cfg.tools.midp_rt), ""));
+    v.insert("source", tool(&pick(&s.source, &cfg.tools.source), "."));
+    v.insert("jrt", tool(&cfg.tools.jrt, ""));
+    v.insert("work", dir.to_string_lossy().into_owned());
+    v
+}
+
+/// Runs `setup` then `argv` (placeholders filled in); the log of all of them
+/// is `log`. The end of `argv`, or of the first setup command that failed.
+fn run_probe(
+    r: &Runner,
+    setup: &[Vec<String>],
+    argv: &[String],
+    cwd: Option<&str>,
+    env: &BTreeMap<String, String>,
+    vars: &BTreeMap<&str, String>,
+    log: &Path,
+) -> (StepEnd, String) {
+    let cwd = cwd.map(|c| PathBuf::from(subst(c, vars)));
+    let extra: Vec<(&str, String)> = env
+        .iter()
+        .map(|(k, v)| (k.as_str(), subst(v, vars)))
+        .collect();
+    let mut text = String::new();
+    for (i, cmd) in setup.iter().enumerate() {
+        let argv: Vec<String> = cmd.iter().map(|a| subst(a, vars)).collect();
+        if argv.is_empty() {
+            continue;
+        }
+        let l = log.with_extension(format!("setup{}.log", i + 1));
+        let e = r.run(&argv, cwd.as_deref(), &extra, &l);
+        text.push_str(&std::fs::read_to_string(&l).unwrap_or_default());
+        if !e.ok() {
+            text.push_str(&format!("setup {}: {}\n", i + 1, ended(&e)));
+            let _ = std::fs::write(log, &text);
+            return (e, text);
+        }
+    }
+    let argv: Vec<String> = argv.iter().map(|a| subst(a, vars)).collect();
+    let main = log.with_extension("run.log");
+    let e = r.run(&argv, cwd.as_deref(), &extra, &main);
+    text.push_str(&std::fs::read_to_string(&main).unwrap_or_default());
+    let _ = std::fs::write(log, &text);
+    (e, text)
+}
+
+fn command(s: &Suite, r: &Runner, dir: &Path, vars: &BTreeMap<&str, String>) -> Row {
+    let log = dir.join("command.log");
+    let (e, text) = run_probe(
+        r,
+        &s.setup,
+        &s.argv,
+        s.cwd.as_deref(),
+        &BTreeMap::new(),
+        vars,
+        &log,
+    );
+    let j = if e.timed_out {
+        Err(ended(&e))
+    } else {
+        s.judge().judge(e.code, &text)
+    };
+    let (verdict, why) = match j {
+        Ok(d) => ("OK", d),
+        Err(w) => ("FAIL", w),
+    };
+    Row {
+        suite: s.name.clone(),
+        what: s
+            .argv
+            .iter()
+            .skip(1)
+            .take(3)
+            .map(|a| subst(a, vars).rsplit('/').next().unwrap_or("").to_string())
+            .collect::<Vec<_>>()
+            .join(" "),
+        verdict: verdict.into(),
+        detail: format!(
+            "{why}{}({}); {}",
+            if why.is_empty() { "" } else { " " },
+            ended(&e),
+            log.display()
+        ),
+    }
+}
+
+/// The negative controls of a suite: each spoiled run must fail its check.
+fn controls(s: &Suite, r: &Runner, dir: &Path, vars: &BTreeMap<&str, String>) -> Vec<Row> {
+    let judge = s.judge();
+    s.controls
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let log = dir.join(format!("control-{:02}.log", i + 1));
+            let argv = if c.argv.is_empty() { &s.argv } else { &c.argv };
+            let mut vars = vars.clone();
+            let mut spoil_err = None;
+            if let Some(p) = &c.spoil {
+                let f = dir.join(format!("control-{:02}-spoiled.json", i + 1));
+                let text = std::fs::read_to_string(expand(&subst(p, &vars))).unwrap_or_default();
+                match spoil_recording(&text) {
+                    Some(t) if std::fs::write(&f, &t).is_ok() => {
+                        vars.insert("spoiled", f.to_string_lossy().into_owned());
+                    }
+                    _ => spoil_err = Some(format!("{p}: no recording with frames to spoil")),
+                }
+            }
+            let (e, text) = if argv.is_empty() || spoil_err.is_some() {
+                (StepEnd::default(), String::new())
+            } else {
+                run_probe(
+                    r,
+                    &c.setup,
+                    argv,
+                    c.cwd.as_deref().or(s.cwd.as_deref()),
+                    &c.env,
+                    &vars,
+                    &log,
+                )
+            };
+            let judged = if e.timed_out {
+                Ok(String::new()) // a hang is no proof of anything
+            } else {
+                c.judge(&judge).judge(e.code, &text)
+            };
+            let v = if let Some(e) = spoil_err {
+                Err(e)
+            } else if argv.is_empty() {
+                Err("no argv".to_string())
+            } else {
+                control_verdict(&judged, &text, &c.because, e.secs, c.within_s)
+            };
+            let (verdict, why) = match v {
+                Ok(w) => ("OK", w),
+                Err(w) => ("BLIND", w),
+            };
+            Row {
+                suite: s.name.clone(),
+                what: format!("can-fail: {}", c.what),
+                verdict: verdict.into(),
+                detail: format!("{why} ({}); {}", ended(&e), log.display()),
+            }
+        })
+        .collect()
 }
 
 /// The suite of the corpus file, for the tests.
@@ -487,5 +979,116 @@ mod tests {
             ..Suite::default()
         };
         assert!(odd.validate().is_err());
+    }
+
+    #[test]
+    fn a_command_is_judged_by_its_exit_lines_and_numbers() {
+        let m = Metric {
+            name: "named".into(),
+            after: "meaningful names:".into(),
+            min: Some(40.0),
+            max: None,
+        };
+        assert_eq!(
+            read_metric(&m, "x\nmeaningful names: 57.3% of 120\n"),
+            (Some(57.3), true)
+        );
+        assert_eq!(
+            read_metric(&m, "meaningful names: 12%"),
+            (Some(12.0), false)
+        );
+        assert_eq!(read_metric(&m, "nothing"), (None, false));
+        let j = Judge {
+            exit: 0,
+            expect: vec!["MATCH".into()],
+            reject: vec!["BLIND".into()],
+            metrics: vec![m],
+        };
+        assert!(j.judge(Some(0), "MATCH\nmeaningful names: 50%").is_ok());
+        assert!(j
+            .judge(Some(3), "MATCH\nmeaningful names: 50%")
+            .unwrap_err()
+            .contains("exit"));
+        assert!(j
+            .judge(Some(0), "meaningful names: 50%")
+            .unwrap_err()
+            .contains("no \"MATCH\""));
+        assert!(j
+            .judge(Some(0), "MATCH BLIND meaningful names: 50%")
+            .is_err());
+        assert!(j
+            .judge(Some(0), "MATCH meaningful names: 5%")
+            .unwrap_err()
+            .contains("out of"));
+    }
+
+    #[test]
+    fn a_control_is_caught_only_when_the_spoil_fails_for_its_reason() {
+        let fail: Result<String, String> = Err("exit Some(2), wanted 0".into());
+        let because = vec!["cannot record".to_string()];
+        assert!(control_verdict(&fail, "x cannot record y", &because, 1.0, Some(10.0)).is_ok());
+        // a spoil that passes: the check is blind
+        assert!(control_verdict(&Ok(String::new()), "", &[], 1.0, None).is_err());
+        // failed for another reason
+        assert!(control_verdict(&fail, "java crashed", &because, 1.0, None)
+            .unwrap_err()
+            .contains("not because"));
+        // refused only after the game ran
+        assert!(
+            control_verdict(&fail, "cannot record", &because, 90.0, Some(10.0))
+                .unwrap_err()
+                .contains("after")
+        );
+        let s = Suite {
+            expect: vec!["MATCH".into()],
+            ..Suite::default()
+        };
+        let c = Control {
+            what: "w".into(),
+            expect_exit: Some(2),
+            ..Control::default()
+        };
+        let j = c.judge(&s.judge());
+        assert_eq!((j.exit, j.expect.clone()), (2, vec!["MATCH".to_string()]));
+    }
+
+    #[test]
+    fn placeholders_and_a_spoiled_recording() {
+        let mut v = BTreeMap::new();
+        v.insert("work", "/w".to_string());
+        v.insert("arlecchino", "/b/arl".to_string());
+        assert_eq!(subst("{work}/stale.jar", &v), "/w/stale.jar");
+        assert_eq!(subst("{arlecchino}", &v), "/b/arl");
+        let rec = r#"{"frames":[{"tick":1,"sha256":"aa"},{"tick":2,"sha256":"0b"},{"tick":3,"sha256":"cc"}]}"#;
+        let bad: serde_json::Value = serde_json::from_str(&spoil_recording(rec).unwrap()).unwrap();
+        assert_eq!(bad["frames"][1]["sha256"], "1b");
+        assert_eq!(bad["frames"][0]["sha256"], "aa");
+        assert!(spoil_recording(r#"{"frames":[]}"#).is_none());
+        assert!(spoil_recording("[]").is_none());
+    }
+
+    #[test]
+    fn command_suites_and_controls_are_read() {
+        let s = suites_of(
+            "[[suite]]\nname = \"stale\"\nkind = \"command\"\nargv = [\"{arlecchino}\", \"replay\"]\n\
+             setup = [[\"cp\", \"a\", \"b\"]]\nexpect = [\"REPLAY_MATCH\"]\n\
+             [[suite.metric]]\nname = \"n\"\nafter = \"names:\"\nmin = 1.0\n\
+             [[suite.control]]\nwhat = \"stale midp-rt\"\nbecause = [\"cannot record\"]\nwithin_s = 20.0\n\
+             [[suite]]\nname = \"lib\"\nkind = \"cargo-test\"\npackage = \"arlecchino-jrt\"\ntest = \"lib\"\n",
+        )
+        .unwrap();
+        assert_eq!(s[0].controls.len(), 1);
+        assert_eq!(s[0].metrics.len(), 1);
+        assert_eq!(
+            s[0].setup,
+            vec![vec!["cp".to_string(), "a".into(), "b".into()]]
+        );
+        assert!(s.iter().all(|s| s.validate().is_ok()));
+        let empty = Suite {
+            name: "c".into(),
+            kind: "command".into(),
+            ..Suite::default()
+        };
+        assert!(empty.validate().unwrap_err().contains("argv"));
     }
 }

@@ -2178,11 +2178,16 @@ For every game (or the `--game` ones):
 
 1. `arlecchino decompile` unless `decompiled` is given (cached: a folder with
    `merged/` is not decompiled again);
-2. `port-rust --names auto` (with `observed` and a copy of `names_map`) and
-   `port-rust --names off`, each built with `cargo build --release`;
-3. `port-check` of both ports against every recording; the robot reads each
-   recording itself first (versions 1 … 6, see "Playthroughs") — a file it
-   cannot read is no verdict;
+2. `port-rust --names auto --readable on --tidy on` (with `observed` and a
+   copy of `names_map`) and `port-rust --names off --readable off --tidy off`,
+   each built with `cargo build --release`;
+3. `port-check --self-test` of both ports against every recording; the robot
+   reads each recording itself first (versions 1 … 6, see "Playthroughs") — a
+   file it cannot read is no verdict. A MATCH proves something only if the
+   check could have said otherwise: the self-test spoils the port's output and
+   the reference in known ways (a pixel, a lost or extra frame, a short run, a
+   frame size, a message) and each spoil must diverge as it must. A MATCH
+   whose self-test is not `OK` (blind, or missing) is `blind`, not `match`;
 4. **names-check**: the verdict with readable names must be the verdict
    without them (MATCH stays MATCH, a divergence stays at its tick) —
    otherwise `CHANGED`, and the recording counts as diverged (`--no-names`
@@ -2199,8 +2204,10 @@ and the first divergence (tick, expected/got hashes, the last key or pointer
 event before it, and the line about the pictures: `work/GAME/auto/check-REC/
 diverged/tick_K_{reference,port,diff}.png`). `work/report.json`
 (`"format": "brighella-j2me-check"`) is the same for a CI-like run. Exit
-codes as `port-check`'s: 0 — every recording matched; 3 — one diverged; 1 —
-none diverged but one had no verdict; 2 — bad arguments.
+codes as `port-check`'s: 0 — every recording matched; 3 — one diverged; 4 —
+none diverged but a check could not fail (blind); 1 — none diverged but one
+had no verdict; 2 — bad arguments. The port columns say `MATCH ✓` when the
+self-test caught every spoil.
 
 ### Bytecode audits and name grades: `--audits`
 
@@ -2327,8 +2334,52 @@ samples = ["~/…/a.mp3", "~/…/b.amr"]
   fuses multiply-adds and differs by one in a few samples — the release's
   libraries, Linux and Windows, agree to the byte. Wine's server is waited for (`wineserver -w`), never killed.
 
+* `command`: any command, after its `setup` commands, judged by its exit
+  code (`expect_exit`, default 0), the lines its output must and must not
+  hold (`expect`, `reject`) and numbers read from it (`[[suite.metric]]`:
+  `name`, `after` — the text the number follows —, `min`, `max`; a number
+  that falls out of its bounds is a regression). `{arlecchino}`,
+  `{midp_rt}`, `{source}`, `{jrt}` (the suite's tools, else `[tools]`) and
+  `{work}` (the suite's work folder) are filled into the arguments; `env`
+  adds variables (any kind); `timeout_s` overrides the step limit.
+
+**Every check can fail.** A check that cannot fail proves nothing, so each
+suite carries negative controls — the same check on a spoiled input, which
+must come out FAILED, or the suite is `BLIND` (a failure):
+
+```toml
+[[suite]]
+name = "stale-midp-rt"
+kind = "command"
+setup = [["cp", "{midp_rt}", "{work}/stale.jar"],
+         ["zip", "-qd", "{work}/stale.jar", "org/microemu/app/headless/Playthrough.class"]]
+argv = ["{arlecchino}", "replay", "rec.json", "--midp-rt", "{midp_rt}", "-o", "{work}/ok"]
+expect = ["MATCH — all 288 frames"]
+[[suite.control]]
+what = "replay with a midp-rt without the recorder"
+argv = ["{arlecchino}", "replay", "rec.json", "--midp-rt", "{work}/stale.jar", "-o", "{work}/bad"]
+because = ["cannot record or replay playthroughs"]   # it failed for this reason
+within_s = 15.0                                       # and before anything ran
+[[suite.control]]
+what = "a recording with one frame hash spoiled"
+spoil = "rec.json"             # the copy is {spoiled}
+argv = ["{arlecchino}", "replay", "{spoiled}", "--midp-rt", "{midp_rt}", "-o", "{work}/sp"]
+```
+
+A control runs the suite's `argv` unless it has its own, with the suite's
+judgement unless it gives its own `expect_exit`, `expect`, `reject` or
+metrics. Some controls are built in: a `replay-list` spoils one frame hash
+of the first recording that replayed and requires the replay to fail
+(`spoil = false` turns it off); a `wine-media` suite copies `arlecchino.exe`
+alone into a folder and requires `media selftest` to fail naming the DLL. A
+`cargo-test` suite proves it can fail by the negative controls inside the
+tests it runs (Arlecchino's oracle tests spoil one answer and require
+exactly that case to differ); `test = "lib"` runs a package's unit tests,
+`package` picks the package (`-p`).
+
 The table goes to `DIR/summary.md` (default: the check's work folder,
-`suite/`); exit 0 — all passed, 3 — a failure.
+`suite/`), with the count of negative controls caught; exit 0 — all passed,
+3 — a failure (a `BLIND` control too).
 
 ### The game's texts: `--texts`
 

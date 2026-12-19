@@ -358,6 +358,9 @@ pub struct CheckVerdict {
     pub last_key: String,
     pub stopped: String,
     pub pictures: String,
+    /// `port-check --self-test`: `OK` (every spoil caught), `BLIND`, or empty
+    /// (no self-test in the report — a MATCH that proves nothing).
+    pub self_test: String,
 }
 
 impl CheckVerdict {
@@ -398,6 +401,10 @@ pub fn parse_port_check(text: &str) -> CheckVerdict {
                     .map(|(_, d)| d.to_string())
                     .unwrap_or_default(),
             };
+        } else if t.starts_with("self-test: OK") {
+            v.self_test = "OK".into();
+        } else if t.starts_with("self-test: BLIND") {
+            v.self_test = "BLIND".into();
         } else if let Some(rest) = t.strip_prefix("the port stopped: ") {
             v.stopped = rest.to_string();
         } else if let Some(rest) = t.strip_prefix("last key before it: ") {
@@ -1218,6 +1225,9 @@ impl Kit {
             &s(out),
             "--timeout-s",
             &timeout_s.to_string(),
+            // every check proves it can fail: the port's output and the
+            // reference spoiled in known ways must each diverge as they must
+            "--self-test",
         ]));
         let log = out.join("check.log");
         let end = r.run(&argv, None, &[], &log);
@@ -2397,11 +2407,14 @@ pub struct RecordingResult {
     pub pictures_dir: String,
 }
 
-/// 0 — every recording matched; 3 — one diverged; 1 — none diverged but one
+/// 0 — every recording matched; 3 — one diverged; 4 — none diverged but a
+/// check could not fail (its self-test was blind); 1 — none diverged but one
 /// had no verdict (or nothing was checked).
 pub fn check_exit_code(results: &[RecordingResult]) -> i32 {
     if results.iter().any(|r| r.verdict == "diverged") {
         3
+    } else if results.iter().any(|r| r.verdict == "blind") {
+        4
     } else if results.is_empty() || results.iter().any(|r| r.verdict != "match") {
         1
     } else {
@@ -2415,10 +2428,23 @@ pub fn check_exit_code(results: &[RecordingResult]) -> i32 {
 pub fn combined_verdict(check: &CheckVerdict, names: &str, gate: &str) -> String {
     match check.verdict.as_str() {
         "match" if names == "CHANGED" => "diverged".into(),
+        // a MATCH of a check that was not shown to fail proves nothing
+        "match" if check.self_test != "OK" => "blind".into(),
         "match" if gate.starts_with("DIVERGED") || gate.starts_with("FAILED") => {
             "no_verdict".into()
         }
         v => v.into(),
+    }
+}
+
+/// The port's verdict with its self-test: `MATCH ✓` (the check was shown to
+/// fail on spoiled input), `MATCH (self-test BLIND)`.
+fn with_self_test(c: &CheckVerdict) -> String {
+    match c.self_test.as_str() {
+        "OK" => format!("{} ✓", c.key()),
+        "" if c.verdict == "match" => format!("{} (no self-test)", c.key()),
+        "" => c.key(),
+        st => format!("{} (self-test {st})", c.key()),
     }
 }
 
@@ -2468,8 +2494,8 @@ pub fn check_markdown(results: &[RecordingResult], header: &str) -> String {
                 String::new()
             },
             r.todo_ai,
-            r.check.key(),
-            r.check_off.key(),
+            with_self_test(&r.check),
+            with_self_test(&r.check_off),
             cell(&r.names),
             cell(&r.gate),
             r.verdict,
@@ -2608,6 +2634,13 @@ fn check_corpus(
                     extra.push("--names-map".to_string());
                     extra.push(s(&copy));
                 }
+            }
+            // as Arlecchino's names-check: the readable port is also the tidy
+            // one with readable numbers; the plain one is neither
+            let on = if *mode == "auto" { "on" } else { "off" };
+            for f in ["--readable", "--tidy"] {
+                extra.push(f.to_string());
+                extra.push(on.to_string());
             }
             let crate_dir = mdir.join("port");
             let (end, rep) = kit.port_rust(&r, &dec, &crate_dir, mode, &extra);
@@ -3248,6 +3281,11 @@ mod tests {
             (m.verdict.as_str(), m.frames, m.key()),
             ("match", 403, "MATCH".into())
         );
+        assert_eq!(m.self_test, "", "no self-test in this report");
+        let st = parse_port_check("   MATCH — all 9 frames of the port are the original's\n   self-test pixel        ...: caught — DIVERGED at tick 4\n   self-test: OK — 9 spoil(s) caught, 1 not applicable to this recording\n");
+        assert_eq!(st.self_test, "OK");
+        let bl = parse_port_check("   MATCH — all 9 frames\n   self-test: BLIND — 1 spoil(s) passed unnoticed or broke (8 caught, 0 not applicable)\n");
+        assert_eq!(bl.self_test, "BLIND");
         let d = parse_port_check(
             "   DIVERGED at tick 533 — frames 0 … 532 match; expected 0210b925fab932db got db1999518d7e702e\n   last key before it: tick 521 RIGHT press (12 ticks earlier)\n   366 pixels differ in [45,225]-[183,230]; pictures: out/diverged\n",
         );
@@ -3476,9 +3514,20 @@ mod tests {
     fn verdicts_combine_and_give_the_exit_code() {
         let m = CheckVerdict {
             verdict: "match".into(),
+            self_test: "OK".into(),
             ..Default::default()
         };
         assert_eq!(combined_verdict(&m, "OK", "OK"), "match");
+        // a match whose check was not shown to fail
+        for st in ["", "BLIND"] {
+            let b = CheckVerdict {
+                self_test: st.into(),
+                ..m.clone()
+            };
+            assert_eq!(combined_verdict(&b, "OK", "OK"), "blind");
+            assert!(with_self_test(&b).starts_with("MATCH ("));
+        }
+        assert_eq!(with_self_test(&m), "MATCH ✓");
         assert_eq!(combined_verdict(&m, "CHANGED", "OK"), "diverged");
         assert_eq!(
             combined_verdict(&m, "OK", "DIVERGED (first differing frame: 3)"),
@@ -3491,6 +3540,8 @@ mod tests {
         assert_eq!(check_exit_code(&[r("match"), r("match")]), 0);
         assert_eq!(check_exit_code(&[r("match"), r("no_verdict")]), 1);
         assert_eq!(check_exit_code(&[r("no_verdict"), r("diverged")]), 3);
+        assert_eq!(check_exit_code(&[r("match"), r("blind")]), 4);
+        assert_eq!(check_exit_code(&[r("blind"), r("diverged")]), 3);
         assert_eq!(check_exit_code(&[]), 1);
     }
 
