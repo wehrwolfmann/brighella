@@ -2149,6 +2149,7 @@ midp_rt = "~/arlecchino/midp-rt/build/midp-rt.jar"      # lib/asm-*.jar next to 
 jrt = "~/arlecchino/jrt"                                 # port-rust --jrt
 source = "~/arlecchino"        # scripts/determinism-gate.sh, assets/port-rust-api.tsv
 cargo_target = "~/build/j2me-target"   # shared CARGO_TARGET_DIR of the ports
+home = "~/build/branch-home"   # optional: ARLECCHINO_HOME of every run (a branch's own stub)
 
 [check]
 work = "~/build/j2me-check"    # crates, logs, report.md / report.json
@@ -2170,7 +2171,20 @@ decompiled = "~/build/lighthouse/dec"       # optional: else decompiled once int
 names_map = "~/build/lighthouse/names.map"  # optional: a person's names (copied, never changed)
 observed = "~/build/lighthouse/observed.json"   # optional: names-observe candidates
 playthroughs = ["~/play/lighthouse-menus.json", "~/play/lighthouse-level1.json"]
+
+[[game]]
+name = "Lighthouse-BASIC"                   # a program packed into an interpreter
+jar = "~/J2ME/LighthouseBasic.jar"
+decompiled = "~/build/interp/dec"           # the interpreter's own decompiled runtime
+port_rust_args = ["--report"]               # optional: more port-rust arguments
+port_check_args = ["--reference-replay"]    # optional: e.g. a recording older than midp-rt
+res_from_jar = true                         # the whole jar unpacked as the port's resources
+playthroughs = ["~/play/lighthouse-basic.json"]
 ```
+
+`port_rust_args` and `port_check_args` go to both ports (`~/` expanded).
+`res_from_jar` unpacks the jar into `work/GAME/res` and passes it as
+`port-check --res-dir`: one runtime port checked with each program jar.
 
 ### The check of a corpus
 
