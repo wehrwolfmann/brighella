@@ -102,6 +102,13 @@ pub struct VmSpec {
     /// never writes into it.
     #[serde(default)]
     pub disk: Option<String>,
+    /// UEFI firmware (OVMF) instead of the BIOS: a disk installed in UEFI
+    /// mode (Fedora Atomic, openSUSE Aeon, Vanilla OS, NixOS with
+    /// systemd-boot) boots only so. The variable store is a copy of the
+    /// machine's `ovmf-vars.fd` (or the firmware's empty one) made for the
+    /// run: the machine's own file is never written.
+    #[serde(default)]
+    pub uefi: bool,
     /// Direct boot instead of the ISO's boot loader: kernel and initrd in
     /// the folder and the kernel command line (a live ISO attached as CD).
     #[serde(default)]
@@ -367,6 +374,72 @@ pub fn parse_spec(text: &str) -> Result<VmSpec, String> {
     Ok(s)
 }
 
+/// Where distributions put the OVMF firmware code (4 MiB build first).
+pub const OVMF_CODE: [&str; 4] = [
+    "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+    "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+    "/usr/share/OVMF/OVMF_CODE_4M.fd",
+    "/usr/share/OVMF/OVMF_CODE.fd",
+];
+/// The empty variable store next to each [`OVMF_CODE`].
+pub const OVMF_VARS: [&str; 4] = [
+    "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+    "/usr/share/edk2/ovmf/OVMF_VARS.fd",
+    "/usr/share/OVMF/OVMF_VARS_4M.fd",
+    "/usr/share/OVMF/OVMF_VARS.fd",
+];
+/// The run's copy of the variable store (in the run folder).
+pub const OVMF_VARS_COPY: &str = "ovmf-vars.fd";
+
+fn ovmf_code() -> Option<String> {
+    OVMF_CODE
+        .iter()
+        .find(|p| Path::new(p).is_file())
+        .map(|p| p.to_string())
+}
+
+/// The variable store a run starts from: the machine's own (`ovmf-vars.fd`
+/// in its folder: its boot entries) or the firmware's empty one next to
+/// `code` (the firmware code found, see [`OVMF_CODE`]).
+pub fn ovmf_vars_source(dir: &Path, code: Option<&str>) -> Option<PathBuf> {
+    let own = dir.join(OVMF_VARS_COPY);
+    if own.is_file() {
+        return Some(own);
+    }
+    let i = OVMF_CODE.iter().position(|p| Some(*p) == code)?;
+    Some(PathBuf::from(OVMF_VARS[i])).filter(|p| p.is_file())
+}
+
+/// Copies the variable store a run starts from into the run folder
+/// (writable, the firmware writes its boot entries there) and says where it
+/// came from. The machine's own `ovmf-vars.fd` is only read. `code` — the
+/// firmware code found on this machine.
+pub fn prepare_uefi_vars(
+    dir: &Path,
+    run_dir: &Path,
+    code: Option<&str>,
+) -> Result<PathBuf, String> {
+    if code.is_none() {
+        return Err(format!(
+            "uefi = true: no OVMF firmware on this machine (looked for {}; package edk2-ovmf or ovmf)",
+            OVMF_CODE[0]
+        ));
+    }
+    let src = ovmf_vars_source(dir, code).ok_or_else(|| {
+        format!(
+            "uefi = true: no variable store — neither {} nor the firmware's empty one next to {}",
+            dir.join(OVMF_VARS_COPY).display(),
+            code.unwrap_or_default()
+        )
+    })?;
+    let copy = run_dir.join(OVMF_VARS_COPY);
+    std::fs::copy(&src, &copy)
+        .map_err(|e| format!("{} → {}: {e}", src.display(), copy.display()))?;
+    std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+        .map_err(|e| format!("{}: {e}", copy.display()))?;
+    Ok(src)
+}
+
 /// The qemu command line (without the binary): user networking only,
 /// nothing forwarded from the host into the guest, the disk read-only
 /// through `-snapshot`, no window.
@@ -399,6 +472,15 @@ pub fn qemu_args(spec: &VmSpec, dir: &Path, run: &Path, label: &str) -> Vec<Stri
         ]);
     }
     a.extend(["-no-user-config".into(), "-nodefaults".into()]);
+    if spec.uefi {
+        a.push("-drive".into());
+        a.push(format!(
+            "if=pflash,format=raw,readonly=on,file={}",
+            ovmf_code().unwrap_or_else(|| OVMF_CODE[0].to_string())
+        ));
+        a.push("-drive".into());
+        a.push(format!("if=pflash,format=raw,file={}", r(OVMF_VARS_COPY)));
+    }
     if let Some(d) = &spec.disk {
         a.push("-drive".into());
         a.push(format!("file={},if=virtio,format=qcow2", f(d)));
@@ -1858,6 +1940,10 @@ fn launch(
         "channel on 127.0.0.1:{} (10.0.2.2 in the guest)",
         chan.port
     ));
+    if spec.uefi {
+        let src = prepare_uefi_vars(dir, &run_dir, ovmf_code().as_deref())?;
+        log.line(&format!("UEFI: variables from {}", src.display()));
+    }
     let args = qemu_args(spec, dir, &run_dir, name);
     let qlog = std::fs::File::create(run_dir.join("qemu.log")).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&qemu);
@@ -2526,6 +2612,61 @@ install_package = "sudo apt-get install -y {file}"
         let tpl = LMDE.replace("{file}", "pkg");
         assert!(parse_spec(&tpl).unwrap_err().contains("{file}"));
         assert!(parse_spec(&format!("{LMDE}qemu = \"-hostfwd\"\n")).is_err());
+    }
+
+    #[test]
+    fn uefi_boots_from_firmware_and_a_copy_of_its_variables() {
+        let plain = qemu_args(
+            &parse_spec(LMDE).unwrap(),
+            Path::new("/v/x"),
+            Path::new("/v/x/b"),
+            "x",
+        )
+        .join(" ");
+        assert!(!plain.contains("pflash"));
+        let s = parse_spec(&format!("{LMDE}uefi = true\n")).unwrap();
+        let line = qemu_args(&s, Path::new("/v/x"), Path::new("/v/x/b"), "x").join(" ");
+        assert!(
+            line.contains("if=pflash,format=raw,readonly=on,file=/usr/share/"),
+            "{line}"
+        );
+        // The run's copy, never the machine's own store.
+        assert!(
+            line.contains("if=pflash,format=raw,file=/v/x/b/ovmf-vars.fd"),
+            "{line}"
+        );
+        assert!(!line.contains("file=/v/x/ovmf-vars.fd"));
+        let dir = std::env::temp_dir().join(format!("bg-uefi-{}", std::process::id()));
+        let run = dir.join("brighella");
+        std::fs::create_dir_all(&run).unwrap();
+        // No firmware: a clear error naming the package, nothing copied.
+        let e = prepare_uefi_vars(&dir, &run, None).unwrap_err();
+        assert!(
+            e.contains("no OVMF firmware") && e.contains("edk2-ovmf"),
+            "{e}"
+        );
+        // Firmware code unknown to the list and no store of the machine's own.
+        let e = prepare_uefi_vars(&dir, &run, Some("/nowhere/OVMF_CODE.fd")).unwrap_err();
+        assert!(e.contains("no variable store"), "{e}");
+        assert!(!run.join("ovmf-vars.fd").exists());
+        // The machine's own store: copied for the run, writable there, and
+        // the machine's file stays as it was (read-only here: never opened
+        // for writing).
+        let own = dir.join("ovmf-vars.fd");
+        std::fs::write(&own, b"boot entries").unwrap();
+        std::fs::set_permissions(&own, std::os::unix::fs::PermissionsExt::from_mode(0o444))
+            .unwrap();
+        assert_eq!(ovmf_vars_source(&dir, None), Some(own.clone()));
+        let src = prepare_uefi_vars(&dir, &run, Some(OVMF_CODE[0])).unwrap();
+        assert_eq!(src, own);
+        let copy = run.join("ovmf-vars.fd");
+        std::fs::write(&copy, b"written by the firmware").unwrap();
+        assert_eq!(std::fs::read(&own).unwrap(), b"boot entries");
+        // The next run starts from the machine's store again, not the last run's.
+        prepare_uefi_vars(&dir, &run, Some(OVMF_CODE[0])).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"boot entries");
+        let _ = std::fs::set_permissions(&own, std::os::unix::fs::PermissionsExt::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1474,6 +1474,8 @@ name = "LMDE 7 Cinnamon, live session"
 iso = "lmde-7-cinnamon-64bit.iso"          # files of the machine's folder only
 iso_sha256 = "520b9de3…"                    # checked once, remembered by size and time
 # disk = "disk.qcow2"                       # attached with -snapshot: never written
+# uefi = true                               # OVMF firmware (a disk installed in UEFI mode);
+                                            # variables: a run copy of ./ovmf-vars.fd or the empty store
 # kernel = "boot/vmlinuz"  initrd = "boot/initrd.img"  append = "…"   # direct boot
 memory = 6144                               # MiB (default 4096)
 cpus = 4                                    # (default 2)
@@ -1507,6 +1509,19 @@ QMP `screendump` has no surface for such a device (qemu 11.1, egl-headless):
 the robot then reads the frame over the machine's own VNC socket (raw RFB,
 `vnc_grab`), so the boot is still watched and `vm-final.png` still taken; with
 neither, the boot goes on blind and the agent's line decides.
+
+`uefi = true` boots an installed disk with the OVMF firmware (Fedora Atomic,
+openSUSE Aeon, Vanilla OS, NixOS with systemd-boot, SteamOS boot only in
+UEFI mode). The firmware writes its variables (boot entries) while it runs,
+so the run gets a copy, `<vm>/brighella/ovmf-vars.fd`, made afresh for each
+boot: of the machine's own `ovmf-vars.fd` (the one its manual start has
+been writing, with the installed system's entry) or, without it, of the
+firmware's empty store — the firmware then finds the disk's
+`\EFI\BOOT\BOOTX64.EFI` by itself. The machine's own file is only read,
+as the disk under `-snapshot`. No OVMF on this machine (`edk2-ovmf`,
+`ovmf`) — the run stops before qemu starts and says so.
+`~/VMs/steamos`: SteamOS 3.9 installed from Valve's recovery image,
+straight into Desktop Mode.
 
 What happens (`src/vm_stand.rs`):
 
