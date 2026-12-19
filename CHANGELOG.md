@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Scenarios: `words` finds an element by a whole word of its name or
+  description (case-sensitive, any of a list). With `assert … gone = true` it
+  checks the register of a translation: a German window that says «Sie» uses
+  no informal «du», «dein», «euch» on a page.
 - `j2me-check --suite [NAME…]`: checks of Arlecchino's runtimes besides the
   games' ports, as `[[suite]]`s of the corpus file — `cargo-test` (a named
   fixture test of Arlecchino: sound lengths, player events in midp-rt and the

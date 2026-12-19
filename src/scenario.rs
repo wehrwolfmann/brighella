@@ -184,6 +184,27 @@ pub fn core_name(s: &str) -> String {
 
 /// Do two names mean the same control? Compared by [`core_name`]; names made
 /// only of symbols ("☰") by [`normalize`].
+/// Whether `word` stands in `hay` as a whole word: no letter, digit or `_`
+/// right before or after it (case-sensitive).
+pub fn has_word(hay: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let is_w = |c: char| c.is_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(word) {
+        let at = from + i;
+        let end = at + word.len();
+        let before = hay[..at].chars().next_back().is_some_and(is_w);
+        let after = hay[end..].chars().next().is_some_and(is_w);
+        if !before && !after {
+            return true;
+        }
+        from = at + hay[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 pub fn same_name(a: &str, b: &str) -> bool {
     let (ca, cb) = (core_name(a), core_name(b));
     if ca.is_empty() || cb.is_empty() {
@@ -1356,6 +1377,8 @@ struct RawStep {
     #[serde(default)]
     contains: OneOrMany,
     #[serde(default)]
+    words: OneOrMany,
+    #[serde(default)]
     role: OneOrMany,
     #[serde(default, rename = "in")]
     inside: OneOrMany,
@@ -1722,6 +1745,10 @@ pub struct Target {
     pub name: Vec<String>,
     /// A part of the name, the description or the text, any of.
     pub contains: Vec<String>,
+    /// A whole word of the name, the description or the text, any of —
+    /// case-sensitive, so `"du"` is the German informal "you" and not
+    /// "Modul" or "Du" at a sentence start (list that one too when wanted).
+    pub words: Vec<String>,
     /// AT-SPI role names ("push button", "radio button", "label"), any of.
     pub role: Vec<String>,
     /// The element belongs to the card/row of an element with this name.
@@ -1731,7 +1758,10 @@ pub struct Target {
 
 impl Target {
     pub fn is_empty(&self) -> bool {
-        self.name.is_empty() && self.contains.is_empty() && self.role.is_empty()
+        self.name.is_empty()
+            && self.contains.is_empty()
+            && self.words.is_empty()
+            && self.role.is_empty()
     }
 
     /// Does an element with this role, name, description and text match?
@@ -1752,6 +1782,12 @@ impl Target {
                 return false;
             }
         }
+        if !self.words.is_empty() {
+            let hay = format!("{name}\n{description}\n{text}");
+            if !self.words.iter().any(|w| has_word(&hay, w)) {
+                return false;
+            }
+        }
         true
     }
 
@@ -1768,6 +1804,12 @@ impl Target {
             s.push_str(&format!(
                 " containing \"{}\"",
                 self.contains.join("\" | \"")
+            ));
+        }
+        if !self.words.is_empty() {
+            s.push_str(&format!(
+                " with the word \"{}\"",
+                self.words.join("\" | \"")
             ));
         }
         if !self.inside.is_empty() {
@@ -2607,6 +2649,7 @@ fn target_of(raw: &RawStep, n: usize) -> Result<Target, String> {
     Ok(Target {
         name: with_placeholders(raw.name.list()),
         contains: with_placeholders(raw.contains.list()),
+        words: raw.words.list(),
         role: raw.role.list(),
         inside: raw.inside.list(),
         window: window_of(raw.window.as_deref(), n)?,
@@ -2617,6 +2660,7 @@ fn region_of(raw: &RawRegion, n: usize) -> Result<Target, String> {
     Ok(Target {
         name: raw.name.list(),
         contains: raw.contains.list(),
+        words: Vec::new(),
         role: raw.role.list(),
         inside: raw.inside.list(),
         window: window_of(raw.window.as_deref(), n)?,
@@ -9126,6 +9170,35 @@ message = "window borders are returned separately"
             name: name.into(),
             showing: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn words_are_whole_and_case_sensitive() {
+        assert!(has_word("Willst du das?", "du"));
+        assert!(has_word("du", "du"));
+        assert!(!has_word("Modul laden", "du"));
+        assert!(!has_word("Du bist", "du"));
+        assert!(!has_word("deinstallieren", "dein"));
+        assert!(has_word("Sichere dein Profil.", "dein"));
+        assert!(has_word("«ты» — тест", "ты"));
+        assert!(!has_word("", "du"));
+        let t = Target {
+            words: vec!["du".into(), "dein".into()],
+            ..Target::default()
+        };
+        assert!(!t.is_empty());
+        assert!(t.matches("label", "Hast du Zeit?", "", ""));
+        assert!(t.matches("label", "Profil", "Sichere dein Profil", ""));
+        assert!(!t.matches("label", "Möchten Sie Ihr Profil sichern?", "", ""));
+        assert!(t.describe().contains("with the word \"du\" | \"dein\""));
+        let s = parse(
+            "name = \"w\"\nlanguage = \"de\"\n[[step]]\ndo = \"assert\"\nwords = [\"du\"]\ngone = true\n",
+        )
+        .unwrap();
+        match &s.steps[0].action {
+            Action::Assert { target, .. } => assert_eq!(target.words, vec!["du".to_string()]),
+            a => panic!("{a:?}"),
         }
     }
 
