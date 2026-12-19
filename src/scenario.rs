@@ -7659,11 +7659,27 @@ pub fn ocr_line_resembles(line: &OcrLine, target: &Target) -> bool {
     if ocr_line_matches(line, target) {
         return true;
     }
-    fn words(s: &str) -> Vec<Vec<char>> {
-        s.split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(|w| w.to_lowercase().chars().collect())
-            .collect()
+    /// The words of a text (letters and digits, any case), each with the
+    /// punctuation right before it (spaces left out), and the punctuation
+    /// after the last word.
+    fn parts(s: &str) -> (Vec<(String, Vec<char>)>, String) {
+        let (mut out, mut gap, mut word) = (Vec::new(), String::new(), Vec::new());
+        for c in s.chars() {
+            if c.is_alphanumeric() {
+                word.extend(c.to_lowercase());
+                continue;
+            }
+            if !word.is_empty() {
+                out.push((std::mem::take(&mut gap), std::mem::take(&mut word)));
+            }
+            if !c.is_whitespace() {
+                gap.push(c);
+            }
+        }
+        if !word.is_empty() {
+            out.push((std::mem::take(&mut gap), word));
+        }
+        (out, gap)
     }
     fn close(a: &[char], b: &[char]) -> bool {
         if a.len() < 4 || b.len() < 4 {
@@ -7685,18 +7701,37 @@ pub fn ocr_line_resembles(line: &OcrLine, target: &Target) -> bool {
         }
         prev[b.len()] <= allowed
     }
-    let seen = words(&line.text);
+    let (seen, seen_tail) = parts(&line.text);
+    // The punctuation of the line after its word `j` (before the next one).
+    let after = |j: usize| -> &str {
+        seen.get(j + 1)
+            .map_or(seen_tail.as_str(), |(gap, _)| gap.as_str())
+    };
     target
         .name
         .iter()
         .chain(target.contains.iter())
         .any(|phrase| {
-            let want = words(phrase);
+            let (want, want_tail) = parts(phrase);
             !want.is_empty()
                 && seen.len() >= want.len()
-                && seen
-                    .windows(want.len())
-                    .any(|w| w.iter().zip(&want).all(|(a, b)| close(a, b)))
+                && (0..=seen.len() - want.len()).any(|j| {
+                    // A misread letter is forgiven, the punctuation the phrase
+                    // has is not: "](http" is a raw Markdown link, and without
+                    // its brackets it is every "https" on the screen. Where the
+                    // phrase has none, the line may have any.
+                    want.iter().enumerate().all(|(i, (gap, word))| {
+                        let (line_gap, line_word) = &seen[j + i];
+                        close(line_word, word)
+                            && (gap.is_empty()
+                                || if i == 0 {
+                                    line_gap.ends_with(gap.as_str())
+                                } else {
+                                    line_gap == gap
+                                })
+                    }) && (want_tail.is_empty()
+                        || after(j + want.len() - 1).starts_with(want_tail.as_str()))
+                })
         })
 }
 
@@ -11137,6 +11172,26 @@ except = ["Restore"]
             ..Default::default()
         };
         assert!(ocr_line_resembles(&line("— Untitied"), &by_name));
+        // A phrase of punctuation and a short word keeps its punctuation: a
+        // rendered link ("https://…", "(https://…)") is no raw Markdown link,
+        // one with a space read into it still is.
+        let raw_link = Target {
+            contains: vec!["](http".into()],
+            ..Default::default()
+        };
+        for read in [
+            "« clone the repo (git clone https://qgit.disroot.org/eudaimon/buuf-nestort.git #) in a directory",
+            "see (https://example.org) for more",
+            "https://www.paypal.com/donate/?hosted_button_id=9LW4UGMXG6CQW",
+        ] {
+            assert!(!ocr_line_resembles(&line(read), &raw_link), "{read}");
+        }
+        for read in [
+            "the [repo](https://git.example.org) of the theme",
+            "the [repo] (https://git.example.org)",
+        ] {
+            assert!(ocr_line_resembles(&line(read), &raw_link), "{read}");
+        }
     }
 
     #[test]
