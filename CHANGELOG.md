@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Session stand: a foreground `run` waits at most its step's `timeout` (at
+  least 2 minutes); a program still running then — one waiting for a
+  notification's answer nobody gives — is stopped with its group and fails
+  the step instead of hanging the whole run.
 - Scenarios: `words` finds an element by a whole word of its name or
   description (case-sensitive, any of a list). With `assert … gone = true` it
   checks the register of a translation: a German window that says «Sie» uses

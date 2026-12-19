@@ -917,6 +917,8 @@ how = "unit"                       # optional: every start by the systemd unit (
 do = "run"                         # the application in the session (its environment, bus, display)
 args = ["--autostart-check", "--notify"]
 background = true                  # not waited for; else expect = <exit code>, contains = [output words]
+                                   # (waited for up to the step's timeout, at least 2 min: a program
+                                   # still running then is stopped with its group, the step fails)
 
 [[step]]
 do = "notification"                # came to the stand's notification service

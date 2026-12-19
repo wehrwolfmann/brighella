@@ -934,6 +934,11 @@ impl Drop for SessionStand {
     }
 }
 
+/// The least time a foreground `run` gets before it is stopped (its step's
+/// `timeout` when longer): a program of the session may take a while, but
+/// one that waits for an answer nobody gives must not hang the run.
+pub const FOREGROUND_RUN_MIN: Duration = Duration::from_secs(120);
+
 fn spawn(cmd: &mut Command, log: &Path) -> Result<Child, String> {
     let f = std::fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let g = f.try_clone().map_err(|e| e.to_string())?;
@@ -1412,17 +1417,38 @@ fn step(
                     Err(e) => Outcome::Fail(e),
                 };
             }
-            let o = match c.stdin(Stdio::null()).output() {
-                Ok(o) => o,
-                Err(e) => return Outcome::Fail(format!("{}: {e}", app_bin.display())),
+            // A program that waits for something nobody gives it (a
+            // notification's answer, 19.12.2026) must fail the step, not hang
+            // the run: it gets the step's timeout, at least FOREGROUND_RUN_MIN.
+            let mut child = match spawn(&mut c, &log) {
+                Ok(ch) => ch,
+                Err(e) => return Outcome::Fail(e),
             };
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            let _ = std::fs::write(&log, &text);
-            let code = o.status.code().unwrap_or(-1);
+            let limit = timeout.max(FOREGROUND_RUN_MIN);
+            let started = Instant::now();
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Some(st),
+                    Ok(None) if started.elapsed() < limit => {
+                        std::thread::sleep(Duration::from_millis(100))
+                    }
+                    _ => break None,
+                }
+            };
+            let Some(status) = status else {
+                // `spawn` made it a session leader: its whole group goes.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.wait();
+                return Outcome::Fail(format!(
+                    "did not end in {} s (stopped), output {}",
+                    limit.as_secs(),
+                    log.display()
+                ));
+            };
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let code = status.code().unwrap_or(-1);
             let missing: Vec<&String> = contains
                 .iter()
                 .filter(|w| !text.contains(w.as_str()))
