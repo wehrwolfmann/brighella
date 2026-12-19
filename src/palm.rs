@@ -431,7 +431,7 @@ pub fn extract_semantics(
                 .iter()
                 .filter(|r| (tick..=tick + NEW_GAME_SETTLE).contains(&tick_of(r)))
                 .filter_map(|r| r.get("hero"))
-                .last()
+                .next_back()
                 .cloned()
                 .unwrap_or_else(|| hero.clone());
             actions.push(json!({

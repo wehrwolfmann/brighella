@@ -37,6 +37,8 @@ use super::exec::{Branch, Exec, Job, Sample};
 pub struct Rng(pub u64);
 
 impl Rng {
+    /// splitmix64; not an `Iterator`: the sequence never ends.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
         let mut z = self.0;
@@ -569,11 +571,7 @@ pub fn round(
             }
             rr.new_cov += new_cov.len();
         }
-        let key = if coverage_goal && !new_cov.is_empty() && !st.cells.contains_key(&cell.key) {
-            cell.key.clone()
-        } else {
-            cell.key.clone()
-        };
+        let key = cell.key.clone();
         let better = match st.cells.get(&key) {
             None => true,
             Some(old) => {

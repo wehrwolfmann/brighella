@@ -944,7 +944,7 @@ fn regress_records(p: &mut Prepared, queue: &Queue, rep: &Path) -> Result<usize,
             .filter(|c| c.cov_new > 0)
             .map(|c| (c.cov_new, c.key.clone(), c.node, c.tick))
             .collect();
-    top.sort_by(|a, b| b.0.cmp(&a.0));
+    top.sort_by_key(|t| std::cmp::Reverse(t.0));
     for (i, (_, _, node, tick)) in top.into_iter().take(5).enumerate() {
         let f = dir.join(format!("cov-top{}.json", i + 1));
         if let Ok(play) =
