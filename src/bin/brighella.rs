@@ -5,6 +5,7 @@
 use std::path::Path;
 
 fn main() {
+    brighella::keep_inherited_fds_from_children();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Playthroughs drive a runtime of their own (`--runtime FACTS.toml`), not a window binary.
     if args.first().map(String::as_str) == Some("playthrough") {
