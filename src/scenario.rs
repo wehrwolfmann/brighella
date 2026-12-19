@@ -7117,7 +7117,11 @@ pub fn looks_untranslated(text: &str) -> Option<&'static str> {
     let sentence = words[1..]
         .iter()
         .any(|w| w.chars().next().is_some_and(|c| c.is_ascii_lowercase()));
-    if sentence && ui >= 1 {
+    // A phrase of another Latin-script language can hold one word an English
+    // interface also uses («Bei jeder Anmeldung ein neues Video», «Mostrar ao
+    // fazer login»): it is English when it has an English function word too,
+    // or when interface words are at least half of it.
+    if sentence && ui >= 1 && (function >= 1 || ui * 2 >= words.len()) {
         return Some("an English phrase with interface words");
     }
     if sentence && words.len() >= 4 && function >= 3 {
@@ -10798,6 +10802,8 @@ except = ["Restore"]
             "Nothing to show here yet",
             "⚙ Settings",
             "No wallpapers found",
+            "Show a new video at every login",
+            "Open the folder",
         ] {
             assert!(looks_untranslated(s).is_some(), "{s} must be flagged");
         }
@@ -10829,6 +10835,9 @@ except = ["Restore"]
             "",
             "✅",
             "Café Settings",
+            // Another Latin-script language with one word English shares.
+            "Bei jeder Anmeldung ein neues Video",
+            "Mostrar ao fazer login",
         ] {
             assert_eq!(looks_untranslated(s), None, "{s} must pass");
         }

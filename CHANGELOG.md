@@ -6,6 +6,10 @@
   description (case-sensitive, any of a list). With `assert … gone = true` it
   checks the register of a translation: a German window that says «Sie» uses
   no informal «du», «dein», «euch» on a page.
+- `untranslated`: a phrase of another Latin-script language holding one word
+  an English interface also uses («Bei jeder Anmeldung ein neues Video»,
+  «Mostrar ao fazer login») is not English any more — it needs an English
+  function word too, or interface words for at least half of it.
 - `j2me-check --suite [NAME…]`: checks of Arlecchino's runtimes besides the
   games' ports, as `[[suite]]`s of the corpus file — `cargo-test` (a named
   fixture test of Arlecchino: sound lengths, player events in midp-rt and the
