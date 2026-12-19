@@ -14,6 +14,19 @@
   an English interface also uses («Bei jeder Anmeldung ein neues Video»,
   «Mostrar ao fazer login») is not English any more — it needs an English
   function word too, or interface words for at least half of it.
+- `j2me-check`: every check proves it can fail. The corpus check runs
+  `port-check --self-test` (the port's output and the reference spoiled in
+  known ways must each diverge as they must): a MATCH whose self-test is
+  not `OK` is `blind` (exit 4), the port columns say `MATCH ✓`. The readable
+  port is built `--readable on --tidy on`, the plain one with both off, as
+  Arlecchino's names-check. `--suite`: a `command` kind (any command with
+  `setup` steps, judged by its exit, lines and `[[suite.metric]]` numbers
+  with bounds) and `[[suite.control]]` negative controls for every kind —
+  the check on a spoiled input (a stale runtime, a recording with a spoiled
+  frame hash: `spoil`) must fail, for the reason in `because`, within
+  `within_s`, or the suite is `BLIND`. Built in: a `replay-list` spoils a
+  frame hash of a recording that replayed, `wine-media` runs the self-test
+  without the DLLs. `cargo-test` takes `package` and `test = "lib"`.
 - `j2me-check --suite [NAME…]`: checks of Arlecchino's runtimes besides the
   games' ports, as `[[suite]]`s of the corpus file — `cargo-test` (a named
   fixture test of Arlecchino: sound lengths, player events in midp-rt and the
