@@ -284,8 +284,26 @@ fn expand(p: &str) -> PathBuf {
     }
 }
 
+/// Closes every descriptor above stderr in the child before exec.
+///
+/// The cache container outlives the run that started it, and podman hands
+/// its own open descriptors on to conmon and fuse-overlayfs. A descriptor the
+/// caller inherited without close-on-exec (the slot lock of a build queue such
+/// as heavy-run) would then stay held for as long as the container runs, and
+/// the queue would lose that slot for hours.
+fn without_inherited_fds(cmd: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: close_range is async-signal-safe and touches no memory.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::close_range(3, libc::c_uint::MAX, 0);
+            Ok(())
+        })
+    }
+}
+
 fn podman(args: &[&str]) -> Result<(bool, String), String> {
-    let o = Command::new("podman")
+    let o = without_inherited_fds(&mut Command::new("podman"))
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -497,5 +515,23 @@ mod tests {
             .status()
             .unwrap();
         assert!(st.success());
+    }
+
+    #[test]
+    fn children_do_not_inherit_the_callers_descriptors() {
+        use std::os::fd::AsRawFd;
+        // A descriptor without close-on-exec, as a build queue's slot lock is.
+        let f = std::fs::File::open("/dev/null").unwrap();
+        let fd = f.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+        let probe = format!("test -e /proc/self/fd/{fd} && echo held || echo closed");
+        let plain = Command::new("sh").args(["-c", &probe]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&plain.stdout).trim(), "held");
+        let guarded = without_inherited_fds(&mut Command::new("sh"))
+            .args(["-c", &probe])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&guarded.stdout).trim(), "closed");
     }
 }
