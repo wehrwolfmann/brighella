@@ -84,6 +84,10 @@ pub struct Tools {
     /// `CARGO_TARGET_DIR` shared by the ports (the `jrt` dependencies are built once).
     #[serde(default)]
     pub cargo_target: Option<String>,
+    /// `ARLECCHINO_HOME` of every Arlecchino run: a branch's own stub and
+    /// caches, apart from other checkouts sharing `~/.arlecchino`.
+    #[serde(default)]
+    pub home: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -193,6 +197,58 @@ pub struct Game {
     /// What the bytecode audits must answer (`j2me_audit`).
     #[serde(default)]
     pub audit: Option<crate::j2me_audit::GameAudit>,
+    /// More `port-rust` arguments for both ports (`~/` expanded).
+    #[serde(default)]
+    pub port_rust_args: Vec<String>,
+    /// More `port-check` arguments (`~/` expanded), e.g. `--reference-replay`
+    /// for a recording older than the runtime's last change.
+    #[serde(default)]
+    pub port_check_args: Vec<String>,
+    /// The port reads its resources from the whole jar unpacked
+    /// (`port-check --res-dir`): a runtime port checked with another jar,
+    /// such as an interpreter with the program packed into it.
+    #[serde(default)]
+    pub res_from_jar: bool,
+}
+
+impl Game {
+    /// `port_check_args`, `~/` expanded, plus `--res-dir RES` when
+    /// `res_from_jar` (the caller unpacks the jar into `res`).
+    pub fn check_args(&self, res: &Path) -> Vec<String> {
+        let mut v: Vec<String> = self.port_check_args.iter().map(|a| s(&expand(a))).collect();
+        if self.res_from_jar {
+            v.push("--res-dir".into());
+            v.push(s(res));
+        }
+        v
+    }
+}
+
+/// Every entry of `jar` into `dir` (emptied first): the port's resources.
+pub fn unpack_jar(jar: &Path, dir: &Path) -> Result<usize, String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let f = std::fs::File::open(jar).map_err(|e| format!("{}: {e}", jar.display()))?;
+    let mut z = zip::ZipArchive::new(f).map_err(|e| format!("{}: {e}", jar.display()))?;
+    let mut n = 0;
+    for i in 0..z.len() {
+        let mut e = z.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = e.enclosed_name() else {
+            continue;
+        };
+        let to = dir.join(rel);
+        if e.is_dir() {
+            let _ = std::fs::create_dir_all(&to);
+            continue;
+        }
+        if let Some(p) = to.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let mut out = std::fs::File::create(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+        std::io::copy(&mut e, &mut out).map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 impl Config {
@@ -1203,6 +1259,7 @@ impl Kit {
         (ok, build_errors(&text), first_build_error(&text), end)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn port_check(
         &self,
         r: &Runner,
@@ -1211,10 +1268,11 @@ impl Kit {
         bin: &Path,
         out: &Path,
         timeout_s: u64,
+        extra: &[String],
     ) -> (CheckVerdict, StepEnd) {
         let _ = std::fs::remove_dir_all(out);
         let _ = std::fs::create_dir_all(out);
-        let argv = self.with_rt(self.arl(&[
+        let mut argv = self.with_rt(self.arl(&[
             "port-check",
             &s(jar),
             "--playthrough",
@@ -1229,6 +1287,7 @@ impl Kit {
             // reference spoiled in known ways must each diverge as they must
             "--self-test",
         ]));
+        argv.extend(extra.iter().cloned());
         let log = out.join("check.log");
         let end = r.run(&argv, None, &[], &log);
         let mut v = parse_port_check(&read(&log));
@@ -1570,8 +1629,15 @@ fn scout_one(
             sc.first_build_error = first.unwrap_or_default();
             // 4. The trial port against the robot's run.
             if ok && rec.is_some() {
-                let (v, _) =
-                    kit.port_check(&r, jar, &play, &bin, &dir.join("check"), opts.timeout_s);
+                let (v, _) = kit.port_check(
+                    &r,
+                    jar,
+                    &play,
+                    &bin,
+                    &dir.join("check"),
+                    opts.timeout_s,
+                    &[],
+                );
                 sc.check = v.verdict.clone();
                 sc.check_tick = v.tick;
                 sc.check_detail = [v.detail, v.stopped, v.last_key]
@@ -2514,8 +2580,12 @@ fn check_corpus(
     let work = expand(&cfg.check.work);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let kit = Kit::new(&cfg.tools, &work);
+    let mut env = quiet_env(&work);
+    if let Some(h) = &cfg.tools.home {
+        env.push(("ARLECCHINO_HOME".into(), s(&expand(h))));
+    }
     let r = Runner {
-        env: quiet_env(&work),
+        env,
         timeout: Duration::from_secs(cfg.check.timeout_s),
     };
     let games: Vec<&Game> = cfg
@@ -2622,7 +2692,7 @@ fn check_corpus(
         for mode in modes {
             let mdir = gdir.join(mode);
             let _ = std::fs::create_dir_all(&mdir);
-            let mut extra = Vec::new();
+            let mut extra: Vec<String> = g.port_rust_args.iter().map(|a| s(&expand(a))).collect();
             if *mode == "auto" {
                 if let Some(o) = &g.observed {
                     extra.push("--observed".to_string());
@@ -2679,6 +2749,13 @@ fn check_corpus(
                 },
             );
         }
+        let res = gdir.join("res");
+        if g.res_from_jar {
+            if let Err(e) = unpack_jar(&expand(&g.jar), &res) {
+                eprintln!("j2me-check: {}: the jar is not unpacked: {e}", g.name);
+            }
+        }
+        let check_args = g.check_args(&res);
         for (i, p) in g.playthroughs.iter().enumerate() {
             let play = expand(p);
             let rec = read_recording(&play);
@@ -2718,8 +2795,15 @@ fn check_corpus(
                             res.todo_ai = rep.todo_ai;
                         }
                         let out = gdir.join(mode).join(format!("check-{label}"));
-                        let (v, _) =
-                            kit.port_check(&r, &jar, &play, bin, &out, cfg.check.timeout_s);
+                        let (v, _) = kit.port_check(
+                            &r,
+                            &jar,
+                            &play,
+                            bin,
+                            &out,
+                            cfg.check.timeout_s,
+                            &check_args,
+                        );
                         if *mode == "auto" && v.verdict == "diverged" {
                             res.pictures_dir = s(&out.join("diverged"));
                         }
@@ -3508,6 +3592,59 @@ mod tests {
         .is_err());
         assert!(Config::parse("[[game]]\nname = \"a\"\n").is_err());
         assert!(Config::parse("unknown = 1\n").is_err());
+    }
+
+    #[test]
+    fn a_game_carries_its_own_port_arguments_and_resources() {
+        let c = Config::parse(
+            r#"
+            [tools]
+            home = "~/build/branch-home"
+            [[game]]
+            name = "interp"
+            jar = "~/progs/Program.jar"
+            decompiled = "~/build/interp/dec"
+            port_rust_args = ["--crate-name", "interp"]
+            port_check_args = ["--reference-replay", "--fps", "~/x"]
+            res_from_jar = true
+            playthroughs = ["~/play/p.json"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.tools.home.as_deref(), Some("~/build/branch-home"));
+        let g = &c.games[0];
+        assert_eq!(g.port_rust_args, ["--crate-name", "interp"]);
+        let a = g.check_args(Path::new("/w/interp/res"));
+        assert_eq!(a[0], "--reference-replay");
+        assert!(!a[2].starts_with("~/"), "{a:?}");
+        assert_eq!(&a[3..], ["--res-dir", "/w/interp/res"]);
+        // a game without them gives nothing more
+        let plain = Game::default();
+        assert!(plain.check_args(Path::new("/r")).is_empty());
+
+        // the jar is unpacked whole, folders included
+        let tmp = std::env::temp_dir().join(format!("brighella-unpack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let jar = tmp.join("p.jar");
+        {
+            let f = std::fs::File::create(&jar).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let o = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            w.start_file("META-INF/MANIFEST.MF", o).unwrap();
+            std::io::Write::write_all(&mut w, b"Manifest-Version: 1.0\n").unwrap();
+            w.start_file("Autorun.bas", o).unwrap();
+            std::io::Write::write_all(&mut w, b"MB").unwrap();
+            w.finish().unwrap();
+        }
+        let res = tmp.join("res");
+        std::fs::create_dir_all(res.join("stale")).unwrap();
+        assert_eq!(unpack_jar(&jar, &res).unwrap(), 2);
+        assert_eq!(std::fs::read(res.join("Autorun.bas")).unwrap(), b"MB");
+        assert!(res.join("META-INF/MANIFEST.MF").is_file());
+        assert!(!res.join("stale").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
