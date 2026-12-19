@@ -343,7 +343,11 @@ the kind's own golden picture (see "Visual comparison").
 Finding an element: `name` — the whole name, any of a list, compared without case,
 outer spaces, a trailing "…" and the icons around the words ("🎨 Appearance" is
 `"Appearance"`, "✅ Active" is `"Active"`); `contains` — a part of the name or
-description; `role` — AT-SPI role names (`push button`, `list item`, `check box`,
+description; `words` — a whole word of the name or description, any of a list,
+case-sensitive (no letter or digit around it: `"du"` finds «Hast du Zeit?», not
+«Modul» or «Du bist» — list `"Du"` too for that). With `assert … gone = true` it
+is a register check: `words = ["du", "dich", "dein", …]` — a German window
+that says «Sie» to the person never uses the informal «du» on that page; `role` — AT-SPI role names (`push button`, `list item`, `check box`,
 `radio button`, `page tab`, `label`, `frame`); `in` — the element belongs to the
 card/row named so (the smallest container around that name that has a match, and
 never across another card's title; `"Title (description)"` picks one of two cards
@@ -913,6 +917,8 @@ how = "unit"                       # optional: every start by the systemd unit (
 do = "run"                         # the application in the session (its environment, bus, display)
 args = ["--autostart-check", "--notify"]
 background = true                  # not waited for; else expect = <exit code>, contains = [output words]
+                                   # (waited for up to the step's timeout, at least 2 min: a program
+                                   # still running then is stopped with its group, the step fails)
 
 [[step]]
 do = "notification"                # came to the stand's notification service

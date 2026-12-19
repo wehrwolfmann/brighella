@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Session stand: a foreground `run` waits at most its step's `timeout` (at
+  least 2 minutes); a program still running then — one waiting for a
+  notification's answer nobody gives — is stopped with its group and fails
+  the step instead of hanging the whole run.
+- Scenarios: `words` finds an element by a whole word of its name or
+  description (case-sensitive, any of a list). With `assert … gone = true` it
+  checks the register of a translation: a German window that says «Sie» uses
+  no informal «du», «dein», «euch» on a page.
+- `untranslated`: a phrase of another Latin-script language holding one word
+  an English interface also uses («Bei jeder Anmeldung ein neues Video»,
+  «Mostrar ao fazer login») is not English any more — it needs an English
+  function word too, or interface words for at least half of it.
 - `j2me-check --suite [NAME…]`: checks of Arlecchino's runtimes besides the
   games' ports, as `[[suite]]`s of the corpus file — `cargo-test` (a named
   fixture test of Arlecchino: sound lengths, player events in midp-rt and the
