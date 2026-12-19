@@ -89,9 +89,12 @@ pub struct ServiceOpts {
     /// Run only on mains power (laptops).
     #[serde(default = "yes")]
     pub mains_only: bool,
-    /// Where the readable reports go: `<reports>/<game>/ХОД.md`.
+    /// Where the readable reports go: `<reports>/<game>/PROGRESS.md`.
     #[serde(default = "d_reports")]
     pub reports: String,
+    /// The language of the reports and statuses: "en" (default) or "ru".
+    #[serde(default = "d_language")]
+    pub language: String,
 }
 
 impl Default for ServiceOpts {
@@ -102,6 +105,7 @@ impl Default for ServiceOpts {
             stuck_budget_factor: d_factor(),
             mains_only: true,
             reports: d_reports(),
+            language: d_language(),
         }
     }
 }
@@ -117,6 +121,9 @@ fn d_factor() -> f64 {
 }
 fn yes() -> bool {
     true
+}
+fn d_language() -> String {
+    "en".into()
 }
 fn d_reports() -> String {
     "~/.local/share/brighella/autoplay".into()
@@ -138,7 +145,9 @@ pub struct QueueEntry {
 impl Queue {
     pub fn load(path: &Path) -> Result<Queue, String> {
         let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        toml::from_str(&t).map_err(|e| format!("{}: {e}", path.display()))
+        let q: Queue = toml::from_str(&t).map_err(|e| format!("{}: {e}", path.display()))?;
+        super::lang::set(&q.service.language);
+        Ok(q)
     }
 }
 

@@ -1,6 +1,7 @@
-//! What the player tells a person: `<reports>/<game>/ХОД.md` (Russian, for
-//! the owner) and `ход.json` (the same for machines), and the coverage report
-//! of a port (`покрытие.md`, `coverage.json`).
+//! What the player tells a person: `<reports>/<game>/PROGRESS.md` and
+//! `progress.json` (the same for machines), and the coverage report of a port
+//! (`coverage.md`, `coverage.json`). The language follows `[service] language`
+//! (`super::lang`); with `ru` the files keep their Russian names.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -10,6 +11,7 @@ use serde_json::json;
 
 use super::cells::Names;
 use super::explore::{CompiledHints, State};
+use super::lang::t;
 use super::probe::Site;
 
 /// Extra facts of a turn for the report.
@@ -63,87 +65,152 @@ pub fn write_progress(
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let best = st.best_key.as_ref().and_then(|k| st.cells.get(k));
     let mut md = String::new();
-    let _ = writeln!(md, "# Автоигрок: {}\n", game.name);
     let _ = writeln!(
         md,
-        "Обновлено: {} (UNIX {}). Режим: {} ({}), цель: {}.\n",
-        chrono_like(super::explore::now_unix()),
-        super::explore::now_unix(),
-        match game.mode.as_str() {
-            "port" => "порт на Rust",
-            "palm" => "оригинал Palm OS в cp-uarm --deterministic",
-            _ => "оригинал в midp-rt",
-        },
-        game.mode,
-        if game.goal == "finale" {
-            "дойти до финала"
-        } else {
-            "новый код (покрытие)"
-        }
+        "{}",
+        t!("# Autoplay: {}\n", "# Автоигрок: {}\n", game.name)
     );
-    let _ = writeln!(md, "## Где сейчас\n");
-    let _ = writeln!(md, "- Состояние: **{}**", turn.status);
+    let mode = match game.mode.as_str() {
+        "port" => t!("the Rust port", "порт на Rust"),
+        "palm" => t!(
+            "the Palm OS original in cp-uarm --deterministic",
+            "оригинал Palm OS в cp-uarm --deterministic"
+        ),
+        _ => t!("the original in midp-rt", "оригинал в midp-rt"),
+    };
+    let goal = if game.goal == "finale" {
+        t!("reach the finale", "дойти до финала")
+    } else {
+        t!("new code (coverage)", "новый код (покрытие)")
+    };
+    let now = super::explore::now_unix();
+    let _ = writeln!(
+        md,
+        "{}",
+        t!(
+            "Updated: {} (UNIX {}). Mode: {} ({}), goal: {}.\n",
+            "Обновлено: {} (UNIX {}). Режим: {} ({}), цель: {}.\n",
+            chrono_like(now),
+            now,
+            mode,
+            game.mode,
+            goal
+        )
+    );
+    let _ = writeln!(md, "{}", t!("## Where it is\n", "## Где сейчас\n"));
+    let _ = writeln!(
+        md,
+        "{}",
+        t!("- State: **{}**", "- Состояние: **{}**", turn.status)
+    );
     match &st.finale {
         Some(k) => {
             let c = &st.cells[k];
             let _ = writeln!(
                 md,
-                "- **ФИНАЛ НАЙДЕН** на тике {} от начала главы (раунд {}).",
-                c.tick, c.found_round
+                "{}",
+                t!(
+                    "- **FINALE FOUND** at tick {} of the chapter (round {}).",
+                    "- **ФИНАЛ НАЙДЕН** на тике {} от начала главы (раунд {}).",
+                    c.tick,
+                    c.found_round
+                )
             );
         }
         None => {
-            let _ = writeln!(md, "- Финал ещё не найден.");
+            let _ = writeln!(md, "{}", t!("- No finale yet.", "- Финал ещё не найден."));
         }
     }
     let _ = writeln!(
         md,
-        "- Ячеек в архиве: {} (прорывов, путь которых больше не повторяется: {}).",
-        st.cells.len(),
-        st.broken
+        "{}",
+        t!(
+            "- Cells in the archive: {} (breakthroughs whose path no longer repeats: {}).",
+            "- Ячеек в архиве: {} (прорывов, путь которых больше не повторяется: {}).",
+            st.cells.len(),
+            st.broken
+        )
     );
     let _ = writeln!(
         md,
-        "- Раундов: {}, ветвей: {}, тиков сыграно в ветвях: {}, время поиска: {}.",
-        st.rounds,
-        st.branches,
-        st.ticks_run,
-        hms(st.secs)
+        "{}",
+        t!(
+            "- Rounds: {}, branches: {}, ticks played in branches: {}, search time: {}.",
+            "- Раундов: {}, ветвей: {}, тиков сыграно в ветвях: {}, время поиска: {}.",
+            st.rounds,
+            st.branches,
+            st.ticks_run,
+            hms(st.secs)
+        )
     );
     if st.secs > 0.0 {
         let _ = writeln!(
             md,
-            "- Скорость: {:.0} тиков игры в секунду.",
-            st.ticks_run as f64 / st.secs
+            "{}",
+            t!(
+                "- Speed: {:.0} game ticks a second.",
+                "- Скорость: {:.0} тиков игры в секунду.",
+                st.ticks_run as f64 / st.secs
+            )
         );
     }
     if turn.turn_rounds > 0 {
         let _ = writeln!(
             md,
-            "- Этот заход: {} раундов за {}, новых ячеек {}.",
-            turn.turn_rounds,
-            hms(turn.turn_secs),
-            turn.turn_new_cells
+            "{}",
+            t!(
+                "- This turn: {} rounds in {}, {} new cells.",
+                "- Этот заход: {} раундов за {}, новых ячеек {}.",
+                turn.turn_rounds,
+                hms(turn.turn_secs),
+                turn.turn_new_cells
+            )
         );
     }
     let _ = writeln!(
         md,
-        "- Последняя новая ячейка: раунд {} ({} мин назад).",
-        st.last_new_round, turn.stuck_minutes
+        "{}",
+        t!(
+            "- Last new cell: round {} ({} min ago).",
+            "- Последняя новая ячейка: раунд {} ({} мин назад).",
+            st.last_new_round,
+            turn.stuck_minutes
+        )
     );
     if let Some(b) = best {
-        let _ = writeln!(md, "\n## Лучшая ячейка (счёт {:.0})\n", b.score);
         let _ = writeln!(
             md,
-            "- Тик от начала главы: {}; найдена в раунде {}; выбиралась {} раз.",
-            b.tick, b.found_round, b.chosen
+            "{}",
+            t!(
+                "\n## Best cell (score {:.0})\n",
+                "\n## Лучшая ячейка (счёт {:.0})\n",
+                b.score
+            )
+        );
+        let _ = writeln!(
+            md,
+            "{}",
+            t!(
+                "- Tick of the chapter: {}; found in round {}; chosen {} times.",
+                "- Тик от начала главы: {}; найдена в раунде {}; выбиралась {} раз.",
+                b.tick,
+                b.found_round,
+                b.chosen
+            )
         );
         for l in show_values(&game.cells.show, names, &b.values) {
             let _ = writeln!(md, "- {l}");
         }
     }
     if !turn.chapters.is_empty() {
-        let _ = writeln!(md, "\n## Главы, найденные автоигроком\n");
+        let _ = writeln!(
+            md,
+            "{}",
+            t!(
+                "\n## Chapters the player found\n",
+                "\n## Главы, найденные автоигроком\n"
+            )
+        );
         for c in &turn.chapters {
             let _ = writeln!(md, "- {c}");
         }
@@ -151,14 +218,22 @@ pub fn write_progress(
     if let Some(c) = &turn.check {
         let _ = writeln!(
             md,
-            "\n## Сверка с оригиналом (arlecchino check-chapters)\n\n{c}"
+            "{}",
+            t!(
+                "\n## Against the original (arlecchino check-chapters)\n\n{c}",
+                "\n## Сверка с оригиналом (arlecchino check-chapters)\n\n{c}"
+            )
         );
     }
     // the score over time
     if st.history.len() > 1 {
         let _ = writeln!(
             md,
-            "\n## Рост\n\n| раунд | ячеек | лучший счёт | покрытие |\n|---|---|---|---|"
+            "{}",
+            t!(
+                "\n## Growth\n\n| round | cells | best score | coverage |\n|---|---|---|---|",
+                "\n## Рост\n\n| раунд | ячеек | лучший счёт | покрытие |\n|---|---|---|---|"
+            )
         );
         let step = (st.history.len() / 12).max(1);
         for (i, h) in st.history.iter().enumerate() {
@@ -175,40 +250,71 @@ pub fn write_progress(
             .count();
         let _ = writeln!(
             md,
-            "\n## Покрытие кода порта\n\n- Исполнено мест: {} из {} (методов: {} из {}). Подробно: `покрытие.md`.",
-            st.coverage.len(),
-            sites.len(),
-            hit_m,
-            methods
+            "{}",
+            t!(
+                "\n## Coverage of the port's code\n\n- Sites run: {} of {} (methods: {} of {}). In detail: `{}`.",
+                "\n## Покрытие кода порта\n\n- Исполнено мест: {} из {} (методов: {} из {}). Подробно: `{}`.",
+                st.coverage.len(),
+                sites.len(),
+                hit_m,
+                methods,
+                super::lang::coverage_md()
+            )
         );
     }
-    let _ = writeln!(md, "\n## Подсказки\n");
+    let _ = writeln!(md, "{}", t!("\n## Hints\n", "\n## Подсказки\n"));
     match &game.hints {
         Some(p) => {
-            let _ = writeln!(md, "Файл: `{p}` (перечитывается каждый раунд).");
+            let _ = writeln!(
+                md,
+                "{}",
+                t!(
+                    "File: `{p}` (read again every round).",
+                    "Файл: `{p}` (перечитывается каждый раунд)."
+                )
+            );
         }
         None => {
-            let _ = writeln!(md, "Файла подсказок нет (`hints = …` в файле игры).");
+            let _ = writeln!(
+                md,
+                "{}",
+                t!(
+                    "No hints file (`hints = …` in the game's file).",
+                    "Файла подсказок нет (`hints = …` в файле игры)."
+                )
+            );
         }
     }
     let _ = writeln!(
         md,
-        "Действуют: предпочитать {}, избегать {}, приёмов {}.",
-        hints.prefer.len(),
-        hints.avoid.len(),
-        hints.macros.len()
+        "{}",
+        t!(
+            "In force: prefer {}, avoid {}, macros {}.",
+            "Действуют: предпочитать {}, избегать {}, приёмов {}.",
+            hints.prefer.len(),
+            hints.avoid.len(),
+            hints.macros.len()
+        )
     );
     for e in &hints.errors {
-        let _ = writeln!(md, "- ⚠ не понята строка: {e}");
+        let _ = writeln!(
+            md,
+            "{}",
+            t!("- ⚠ line not understood: {e}", "- ⚠ не понята строка: {e}")
+        );
     }
     for n in &hints.raw.notes {
-        let _ = writeln!(md, "- заметка: {n}");
+        let _ = writeln!(md, "{}", t!("- note: {n}", "- заметка: {n}"));
     }
-    let _ = writeln!(md, "\n## Что помогло бы\n");
+    let _ = writeln!(
+        md,
+        "{}",
+        t!("\n## What would help\n", "\n## Что помогло бы\n")
+    );
     for l in advice(st, turn, game) {
         let _ = writeln!(md, "- {l}");
     }
-    std::fs::write(dir.join("ХОД.md"), md).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(super::lang::progress_md()), md).map_err(|e| e.to_string())?;
     let j = json!({
         "game": game.name,
         "mode": game.mode,
@@ -232,7 +338,7 @@ pub fn write_progress(
         "history": st.history.iter().rev().take(50).collect::<Vec<_>>(),
     });
     std::fs::write(
-        dir.join("ход.json"),
+        dir.join(super::lang::progress_json()),
         serde_json::to_string_pretty(&j).unwrap_or_default(),
     )
     .map_err(|e| e.to_string())
@@ -241,23 +347,36 @@ pub fn write_progress(
 fn advice(st: &State, turn: &Turn, game: &super::config::Game) -> Vec<String> {
     let mut v = vec![];
     if st.finale.is_some() {
-        v.push("Финал найден: глава записана, осталось сверить её с оригиналом (см. выше).".into());
+        v.push(t!(
+            "Finale found: the chapter is recorded; what is left is to check it against the original (see above).",
+            "Финал найден: глава записана, осталось сверить её с оригиналом (см. выше)."
+        ));
         return v;
     }
     if turn.stuck_minutes > 60 {
-        v.push(format!(
+        v.push(t!(
+            "The search has found no new cell for {} min. A goal hint (`prefer: …`) or a macro (`macro W: keys`), such as how to open the menu it needs, will move it on.",
             "Поиск {} мин не находит новых ячеек. Подсказка цели (`prefer: …`) или приём (`macro W: клавиши`) — например, как открыть нужное меню, — сдвинет его.",
             turn.stuck_minutes
         ));
     }
     if st.broken > 0 {
-        v.push("Есть ячейки, путь к которым больше не повторяется: порт пересобран иначе? Пересоберите explore (`brighella autoplay build`).".into());
+        v.push(t!(
+            "Some cells have a path that no longer repeats: was the port rebuilt differently? Rebuild explore (`brighella autoplay build`).",
+            "Есть ячейки, путь к которым больше не повторяется: порт пересобран иначе? Пересоберите explore (`brighella autoplay build`)."
+        ));
     }
     if game.cells.show.is_empty() {
-        v.push("В файле игры нет `[cells] show`: в отчёте не видно, что значат поля.".into());
+        v.push(t!(
+            "The game's file has no `[cells] show`: the report cannot tell what the fields mean.",
+            "В файле игры нет `[cells] show`: в отчёте не видно, что значат поля."
+        ));
     }
     if v.is_empty() {
-        v.push("Пока ничего: поиск идёт, ячейки растут.".into());
+        v.push(t!(
+            "Nothing yet: the search goes on, the cells grow.",
+            "Пока ничего: поиск идёт, ячейки растут."
+        ));
     }
     v
 }
@@ -330,52 +449,95 @@ pub fn write_coverage(
         .count();
     let methods = sites.iter().filter(|s| s.kind == "method").count();
     let mut md = String::new();
-    let _ = writeln!(md, "# Покрытие порта: {game}\n");
     let _ = writeln!(
         md,
-        "Мест со счётчиком: {} (методов {}, ветвей {}). Исполнено: {} мест, {} методов из {}.\n",
-        sites.len(),
-        methods,
-        sites.len() - methods,
-        st.coverage.len(),
-        methods_run,
-        methods
+        "{}",
+        t!(
+            "# Coverage of the port: {game}\n",
+            "# Покрытие порта: {game}\n"
+        )
+    );
+    let _ = writeln!(
+        md,
+        "{}",
+        t!(
+            "Sites with a counter: {} (methods {}, branches {}). Run: {} sites, {} methods of {}.\n",
+            "Мест со счётчиком: {} (методов {}, ветвей {}). Исполнено: {} мест, {} методов из {}.\n",
+            sites.len(),
+            methods,
+            sites.len() - methods,
+            st.coverage.len(),
+            methods_run,
+            methods
+        )
     );
     let todo: Vec<&Site> = sites.iter().filter(|s| s.todo).collect();
     let _ = writeln!(
         md,
-        "## Места с непереведённым (`todo_ai!`): {}\n",
-        todo.len()
+        "{}",
+        t!(
+            "## Sites with untranslated code (`todo_ai!`): {}\n",
+            "## Места с непереведённым (`todo_ai!`): {}\n",
+            todo.len()
+        )
     );
     for s in &todo {
         let w = st.coverage.get(&s.id);
+        let reached = match w {
+            Some(w) => t!(
+                "REACHED at tick {} (recording: `autoplay witness --site {}`)",
+                "ДОСТИГНУТО на тике {} (запись: `autoplay witness --site {}`)",
+                w.tick,
+                s.id
+            ),
+            None => t!("not reached", "не достигнуто"),
+        };
         let _ = writeln!(
             md,
-            "- {} (Java строка {:?}): {}",
-            s.method,
-            s.java_line,
-            match w {
-                Some(w) => format!(
-                    "ДОСТИГНУТО на тике {} (запись: `autoplay witness --site {}`)",
-                    w.tick, s.id
-                ),
-                None => "не достигнуто".into(),
-            }
+            "{}",
+            t!(
+                "- {} (Java line {:?}): {}",
+                "- {} (Java строка {:?}): {}",
+                s.method,
+                s.java_line,
+                reached
+            )
         );
     }
-    let _ = writeln!(md, "\n## Методы, ни разу не исполненные\n");
+    let _ = writeln!(
+        md,
+        "{}",
+        t!(
+            "\n## Methods never run\n",
+            "\n## Методы, ни разу не исполненные\n"
+        )
+    );
     for (m, (n, hit, line)) in &by_method {
         if *hit == 0 {
-            let _ = writeln!(md, "- {m} (Java строка {line:?}, мест {n})");
+            let _ = writeln!(
+                md,
+                "{}",
+                t!(
+                    "- {m} (Java line {line:?}, sites {n})",
+                    "- {m} (Java строка {line:?}, мест {n})"
+                )
+            );
         }
     }
-    let _ = writeln!(md, "\n## Методы, исполненные частично (ветви)\n");
+    let _ = writeln!(
+        md,
+        "{}",
+        t!(
+            "\n## Methods run in part (branches)\n",
+            "\n## Методы, исполненные частично (ветви)\n"
+        )
+    );
     for (m, (n, hit, _)) in &by_method {
         if *hit > 0 && hit < n {
-            let _ = writeln!(md, "- {m}: {hit} из {n}");
+            let _ = writeln!(md, "{}", t!("- {m}: {hit} of {n}", "- {m}: {hit} из {n}"));
         }
     }
-    std::fs::write(dir.join("покрытие.md"), md).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(super::lang::coverage_md()), md).map_err(|e| e.to_string())?;
     let j = json!({
         "game": game,
         "sites": sites.len(),

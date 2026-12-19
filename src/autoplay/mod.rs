@@ -10,6 +10,7 @@ pub mod cells;
 pub mod config;
 pub mod exec;
 pub mod explore;
+pub mod lang;
 pub mod palm;
 pub mod probe;
 pub mod report;

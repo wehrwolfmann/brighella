@@ -148,9 +148,10 @@ hold = [1, 1]
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(stdout.contains("ФИНАЛ НАЙДЕН"), "{stdout}");
-    let j: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(w.join("reports/Maze/ход.json")).unwrap())
-            .unwrap();
+    let j: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(w.join("reports/Maze/progress.json")).unwrap(),
+    )
+    .unwrap();
     assert!(j["finale"]["tick"].as_i64().unwrap() > 0);
     let check = j["check"].as_str().unwrap_or("");
     assert!(check.contains("check-chapters: OK"), "{check}");

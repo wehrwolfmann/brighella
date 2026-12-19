@@ -36,6 +36,7 @@ use serde_json::Value;
 use super::cells::{self, CellSpec, Names};
 use super::config::{expand, Ev, Game, Queue};
 use super::explore::{self, now_unix, CellRec, CompiledHints, Paths, Rng, State};
+use super::lang::t;
 use super::report::{self, Turn};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1047,10 +1048,15 @@ pub fn path_lines(ev: &[Ev], base: u64) -> Vec<String> {
 /// A cold-start script: the boot, the path from the root, the end.
 pub fn etalon_script(boot: &[String], boot_end: u64, ev: &[Ev], end: u64, title: &str) -> String {
     let mut s = vec![
-        format!("# Оригинал EDGE: {title}"),
-        "# Сценарий записан автоигроком Brighella (brighella autoplay, режим palm): загрузка"
-            .into(),
-        "# (сценарий эталона) и найденный путь; кадры точные, повтор совпадает бит в бит.".into(),
+        t!("# EDGE original: {title}", "# Оригинал EDGE: {title}"),
+        t!(
+            "# Script written by the Brighella player (brighella autoplay, palm mode): the boot",
+            "# Сценарий записан автоигроком Brighella (brighella autoplay, режим palm): загрузка"
+        ),
+        t!(
+            "# (the etalon's script) and the path found; frames are exact, a replay matches bit for bit.",
+            "# (сценарий эталона) и найденный путь; кадры точные, повтор совпадает бит в бит."
+        ),
         String::new(),
     ];
     s.extend(boot.iter().cloned());
@@ -1126,7 +1132,7 @@ fn cp_argv(ctx: &Ctx, extra: &[String]) -> Vec<String> {
 
 fn why_new(before: Option<&[i64]>, now: &[i64], names: &Names) -> String {
     let Some(b) = before else {
-        return "старт ветки".into();
+        return "branch start".into();
     };
     let mut w = vec![];
     let g = |v: &[i64], n: &str| {
@@ -1137,31 +1143,31 @@ fn why_new(before: Option<&[i64]>, now: &[i64], names: &Names) -> String {
             .unwrap_or(0)
     };
     if g(now, "map") != g(b, "map") {
-        w.push(format!("карта {}", g(now, "map")));
+        w.push(format!("map {}", g(now, "map")));
     }
     if g(now, "level") > g(b, "level") {
-        w.push(format!("уровень {}", g(now, "level")));
+        w.push(format!("level {}", g(now, "level")));
     }
     if g(now, "kills") > g(b, "kills") {
-        w.push(format!("победа ({} всего)", g(now, "kills")));
+        w.push(format!("victory ({} total)", g(now, "kills")));
     }
     for q in 0..QUEST_SLOTS {
         let (a, c) = (g(b, &format!("Q[{q}]")), g(now, &format!("Q[{q}]")));
         if a != c {
             w.push(if c == 255 {
-                format!("квест {q} выполнен")
+                format!("quest {q} done")
             } else if a == 0 {
-                format!("квест {q} взят (стадия {c})")
+                format!("quest {q} taken (stage {c})")
             } else {
-                format!("квест {q}: стадия {c}")
+                format!("quest {q}: stage {c}")
             });
         }
     }
     if g(now, "gear") > g(b, "gear") {
-        w.push(format!("вещей {}", g(now, "gear")));
+        w.push(format!("items {}", g(now, "gear")));
     }
     if w.is_empty() {
-        format!("клетка ({}, {})", g(now, "x"), g(now, "y"))
+        format!("tile ({}, {})", g(now, "x"), g(now, "y"))
     } else {
         w.join(", ")
     }
@@ -1235,7 +1241,8 @@ fn branch_inner(ctx: &Ctx, job: &BranchJob, out: &mut BranchOut) -> Result<(), S
     let mut mine: HashMap<String, f64> = HashMap::new();
     for k in 0..job.actions {
         if t0.elapsed() > wall || super::service::stopping() {
-            out.log.push("ветка: предел времени".into());
+            out.log
+                .push(t!("branch: time limit", "ветка: предел времени"));
             break;
         }
         let hurt = (k > 0 && look.hp < last_hp) || (k == 0 && look.hp < look.max_hp);
@@ -1257,18 +1264,25 @@ fn branch_inner(ctx: &Ctx, job: &BranchJob, out: &mut BranchOut) -> Result<(), S
             .filter(|n| n.3 > 0)
             .map(|n| ((n.1 - look.x).abs().max((n.2 - look.y).abs()), n.3))
             .min();
-        out.log.push(format!(
+        out.log.push(t!(
+            "[{}] {what} → map {} ({}, {}) hp {}{}",
             "[{}] {what} → карта {} ({}, {}) hp {}{}",
             m.frame + job.base,
             look.map,
             look.x,
             look.y,
             look.hp,
-            foe.map(|(d, hp)| format!(", ближайшее существо: {d} кл., hp {hp}"))
-                .unwrap_or_default()
+            foe.map(|(d, hp)| t!(
+                ", nearest creature: {d} tiles, hp {hp}",
+                ", ближайшее существо: {d} кл., hp {hp}"
+            ))
+            .unwrap_or_default()
         ));
         if !look.in_game() {
-            out.log.push("ветка: не в игре (меню/другой экран)".into());
+            out.log.push(t!(
+                "branch: not in the game (a menu or another screen)",
+                "ветка: не в игре (меню/другой экран)"
+            ));
             continue;
         }
         let cell = ctx.spec.cell(&v, "");
@@ -1367,10 +1381,14 @@ pub fn open(game: &Game, queue: &Queue) -> Result<PalmGame, String> {
         ..Default::default()
     });
     let paths = Paths::open(&work.join("nodes.jsonl"));
-    let why = std::fs::read_to_string(work.join("why.json"))
+    // milestones are stored in English; an older why.json has Russian ones
+    let why: BTreeMap<String, String> = std::fs::read_to_string(work.join("why.json"))
         .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+        .and_then(|t| serde_json::from_str::<BTreeMap<String, String>>(&t).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, w)| (k, super::lang::to_en(&w)))
+        .collect();
     Ok(PalmGame {
         game: game.clone(),
         cfg,
@@ -1489,7 +1507,7 @@ impl PalmGame {
         self.st.best_score = rec.score;
         self.st.best_key = Some(rec.key.clone());
         self.why
-            .insert(rec.key.clone(), "корень: конец сценария загрузки".into());
+            .insert(rec.key.clone(), "root: end of the load script".into());
         self.st.cells.insert(rec.key.clone(), rec);
         self.st.last_new_unix = now_unix();
         self.save()
@@ -1590,24 +1608,31 @@ impl PalmGame {
         if let Some(c) = self.st.cells.get_mut(&chosen.key) {
             c.chosen += 1;
         }
-        let mut log = vec![format!(
+        let how = if prefix.is_empty() {
+            t!("snapshot", "снимок")
+        } else {
+            t!("path replayed from the root", "повтор пути от корня")
+        };
+        let mut log = vec![t!(
+            "round {}: from cell {} (frame {}, {})",
             "раунд {}: из ячейки {} (кадр {}, {})",
             self.st.rounds,
             chosen.key,
             chosen.tick,
-            if prefix.is_empty() {
-                "снимок"
-            } else {
-                "повтор пути от корня"
-            }
+            how
         )];
         for o in outs {
             self.st.branches += 1;
             self.st.ticks_run += o.frames;
-            log.push(format!("  ветка {}: {} кадров", o.i, o.frames));
+            log.push(t!(
+                "  branch {}: {} frames",
+                "  ветка {}: {} кадров",
+                o.i,
+                o.frames
+            ));
             log.extend(o.log.iter().map(|l| format!("    {l}")));
             if let Some(e) = &o.error {
-                log.push(format!("    ОШИБКА: {e}"));
+                log.push(t!("    ERROR: {e}", "    ОШИБКА: {e}"));
                 rr.prefix_failed = Some(e.clone());
                 if e.contains("came late") || e.contains("not in the game at the start") {
                     if let Some(c) = self.st.cells.get_mut(&chosen.key) {
@@ -1745,7 +1770,7 @@ pub fn turn(game: &Game, queue: &Queue, budget: Duration, max_rounds: u64) -> Re
     g.ensure_root()?;
     let rep = super::service::reports_dir(queue, game);
     let mut tr = Turn {
-        status: "идёт поиск".into(),
+        status: super::lang::status_searching(),
         ..Default::default()
     };
     let t0 = Instant::now();
@@ -1753,7 +1778,10 @@ pub fn turn(game: &Game, queue: &Queue, budget: Duration, max_rounds: u64) -> Re
     let mut rounds = 0;
     while t0.elapsed() < budget && rounds < max_rounds && !super::service::stopping() {
         if queue.service.mains_only && !super::service::on_mains() {
-            tr.status = "остановлен: ноутбук от батареи".into();
+            tr.status = t!(
+                "stopped: the laptop is on battery",
+                "остановлен: ноутбук от батареи"
+            );
             break;
         }
         let hints = explore::load_hints(&g.game, &g.names);
@@ -1780,14 +1808,18 @@ pub fn turn(game: &Game, queue: &Queue, budget: Duration, max_rounds: u64) -> Re
             last_report = Instant::now();
         }
         if r.finale {
-            tr.status = "ФИНАЛ НАЙДЕН".into();
+            tr.status = t!("FINALE FOUND", "ФИНАЛ НАЙДЕН");
             break;
         }
     }
     if super::service::stopping() {
-        tr.status = "остановлен (сигнал)".into();
-    } else if tr.status == "идёт поиск" {
-        tr.status = format!("заход окончен (бюджет {} мин)", budget.as_secs() / 60);
+        tr.status = t!("stopped (signal)", "остановлен (сигнал)");
+    } else if tr.status == super::lang::status_searching() {
+        tr.status = t!(
+            "turn over (budget {} min)",
+            "заход окончен (бюджет {} мин)",
+            budget.as_secs() / 60
+        );
     }
     tr.turn_secs = t0.elapsed().as_secs_f64();
     tr.turn_rounds = rounds;
@@ -1833,15 +1865,25 @@ fn write_reports(g: &PalmGame, rep: &Path, tr: &Turn) -> Result<(), String> {
         g.st.cells
             .values()
             .filter_map(|c| g.why.get(&c.key).map(|w| (c, w)))
-            .filter(|(_, w)| !w.starts_with("клетка"))
+            .filter(|(_, w)| !w.starts_with("tile"))
             .collect();
     ms.sort_by_key(|(c, _)| (c.found_round, c.tick));
-    let mut md = String::from("# Вехи автоигрока (EDGE, оригинал в cp-uarm)\n\n");
-    md.push_str("| раунд | кадр от корня | что нового | счёт | ячейка |\n|---|---|---|---|---|\n");
+    let mut md = t!(
+        "# Milestones of the player (EDGE, the original in cp-uarm)\n\n",
+        "# Вехи автоигрока (EDGE, оригинал в cp-uarm)\n\n"
+    );
+    md.push_str(&t!(
+        "| round | frame from the root | what is new | score | cell |\n|---|---|---|---|---|\n",
+        "| раунд | кадр от корня | что нового | счёт | ячейка |\n|---|---|---|---|---|\n"
+    ));
     for (c, w) in &ms {
         md.push_str(&format!(
             "| {} | {} | {} | {:.0} | `{}` |\n",
-            c.found_round, c.tick, w, c.score, c.key
+            c.found_round,
+            c.tick,
+            super::lang::show(w),
+            c.score,
+            c.key
         ));
     }
     let maps: Vec<i64> = {
@@ -1850,15 +1892,18 @@ fn write_reports(g: &PalmGame, rep: &Path, tr: &Turn) -> Result<(), String> {
         m.dedup();
         m
     };
-    md.push_str(&format!("\nКарты, где побывал: {maps:?}\n"));
+    md.push_str(&t!(
+        "\nMaps visited: {maps:?}\n",
+        "\nКарты, где побывал: {maps:?}\n"
+    ));
     let el = etalon_lines(g);
     if !el.is_empty() {
-        md.push_str("\n## Эталоны\n\n");
+        md.push_str(&t!("\n## Etalons\n\n", "\n## Эталоны\n\n"));
         for l in el {
             md.push_str(&format!("- {l}\n"));
         }
     }
-    std::fs::write(rep.join("вехи.md"), md).map_err(|e| e.to_string())
+    std::fs::write(rep.join(super::lang::milestones_md()), md).map_err(|e| e.to_string())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1883,7 +1928,13 @@ pub fn pick_cell(g: &PalmGame, which: &str) -> Result<CellRec, String> {
 /// Writes the path of cell `c` as an etalon NAME (cold start), records it
 /// with `playthrough.py record`, checks its end against the cell and two
 /// replays; a line for the report.
-pub fn make_etalon(g: &PalmGame, c: &CellRec, name: &str, title: &str) -> Result<String, String> {
+/// The line for the report, and whether the end matched and the replay agreed.
+pub fn make_etalon(
+    g: &PalmGame,
+    c: &CellRec,
+    name: &str,
+    title: &str,
+) -> Result<(String, bool), String> {
     let dir = expand(&g.cfg.etalons);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let ev = g.paths.events(c.node, c.tick);
@@ -1938,20 +1989,20 @@ pub fn make_etalon(g: &PalmGame, c: &CellRec, name: &str, title: &str) -> Result
             quests_ok = false;
         }
     }
-    let state = if want.0 == got.0
-        && quests_ok
-        && (want.1 - got.1).abs() <= 1
-        && (want.2 - got.2).abs() <= 1
-    {
-        "конец совпал с ячейкой".to_string()
+    let end_ok =
+        want.0 == got.0 && quests_ok && (want.1 - got.1).abs() <= 1 && (want.2 - got.2).abs() <= 1;
+    let state = if end_ok {
+        t!("the end matches the cell", "конец совпал с ячейкой")
     } else {
-        format!(
+        let quests = if quests_ok {
+            t!("the same", "те же")
+        } else {
+            t!("different", "другие")
+        };
+        t!(
+            "WRONG END: cell map/tile {want:?}, cold run {got:?}, quests {}",
             "КОНЕЦ НЕ ТОТ: ячейка карта/клетка {want:?}, холодный прогон {got:?}, квесты {}",
-            if quests_ok {
-                "те же"
-            } else {
-                "другие"
-            }
+            quests
         )
     };
     // two replays agree with the record and with each other
@@ -1973,17 +2024,25 @@ pub fn make_etalon(g: &PalmGame, c: &CellRec, name: &str, title: &str) -> Result
         Duration::from_secs(14400),
     );
     let replay = std::fs::read_to_string(&rlog).unwrap_or_default();
-    let det = if code == Some(0) && replay.contains("ИТОГ: совпало") {
-        "детерминизм 2 из 2".to_string()
+    // the replay script's own verdict line
+    let replay_ok = code == Some(0) && replay.contains("ИТОГ: совпало");
+    let det = if replay_ok {
+        t!("deterministic 2 of 2", "детерминизм 2 из 2")
     } else {
-        format!("ПОВТОР РАСХОДИТСЯ (exit {code:?}, см. {})", rlog.display())
+        t!(
+            "REPLAY DIVERGES (exit {code:?}, see {})",
+            "ПОВТОР РАСХОДИТСЯ (exit {code:?}, см. {})",
+            rlog.display()
+        )
     };
     let frames = read_ticks(&out);
-    Ok(format!(
+    let line = t!(
+        "{name}: {title} — {frames} frames, {} path events; {state}; {det} ({})",
         "{name}: {title} — {frames} кадров, {} событий пути; {state}; {det} ({})",
         ev.len(),
         out.display()
-    ))
+    );
+    Ok((line, end_ok && replay_ok))
 }
 
 fn read_ticks(p: &Path) -> u64 {
@@ -2009,14 +2068,14 @@ pub fn milestones(g: &PalmGame) -> Vec<(String, CellRec)> {
             continue;
         }
         for part in w.split(", ") {
-            let kind = if part.starts_with("карта ") {
+            let kind = if part.starts_with("map ") {
                 part.to_string()
-            } else if part.starts_with("квест ") {
+            } else if part.starts_with("quest ") {
                 part.split(" (").next().unwrap_or(part).to_string()
-            } else if part.starts_with("уровень ") {
+            } else if part.starts_with("level ") {
                 part.to_string()
-            } else if part.starts_with("победа") {
-                "победа".to_string()
+            } else if part.starts_with("victory") {
+                "victory".to_string()
             } else {
                 continue;
             };
@@ -2041,12 +2100,12 @@ pub fn export_cli(game: &Game, queue: &Queue, which: &str, max: usize) -> Result
     };
     let mut bad = 0;
     for (n, (kind, c)) in list.into_iter().take(max).enumerate() {
-        let title = g.why.get(&c.key).cloned().unwrap_or(kind.clone());
+        let title = super::lang::show(g.why.get(&c.key).unwrap_or(&kind));
         let name = format!("autoplay_{:02}_{}", n + 1, slug(&kind));
         match make_etalon(&g, &c, &name, &title) {
-            Ok(line) => {
+            Ok((line, ok)) => {
                 println!("{line}");
-                if !line.contains("конец совпал") || !line.contains("2 из 2") {
+                if !ok {
                     bad += 1;
                 }
                 let mut f = std::fs::OpenOptions::new()
@@ -2057,7 +2116,10 @@ pub fn export_cli(game: &Game, queue: &Queue, which: &str, max: usize) -> Result
                 let _ = writeln!(f, "{line}");
             }
             Err(e) => {
-                println!("{name}: не записан: {e}");
+                println!(
+                    "{}",
+                    t!("{name}: not recorded: {e}", "{name}: не записан: {e}")
+                );
                 bad += 1;
             }
         }
@@ -2086,16 +2148,15 @@ pub fn edge_check_cli(game: &Game, _queue: &Queue, out: Option<&str>) -> Result<
     Ok(crate::palm::main(&args))
 }
 
-/// A file name from a milestone ("карта 3" → "map3", "квест 2 взят" → "quest2_taken").
+/// A file name from a milestone ("map 3" → "map3", "quest 2 taken" → "quest2_taken").
 pub fn slug(kind: &str) -> String {
-    let s = kind
-        .replace("карта ", "map")
-        .replace("квест ", "quest")
-        .replace("уровень ", "level")
-        .replace("победа", "victory")
-        .replace(" выполнен", "_done")
-        .replace(" взят", "_taken")
-        .replace(": стадия ", "_stage");
+    let s = super::lang::to_en(kind)
+        .replace("map ", "map")
+        .replace("quest ", "quest")
+        .replace("level ", "level")
+        .replace(" done", "_done")
+        .replace(" taken", "_taken")
+        .replace(": stage ", "_stage");
     s.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' {
@@ -2178,7 +2239,7 @@ mod tests {
         assert_eq!(Carry::from_values(&v), c);
         assert_eq!(
             why_new(Some(&values(&l, &Carry::default())), &v, &names),
-            "победа (1 всего)"
+            "victory (1 total)"
         );
     }
 

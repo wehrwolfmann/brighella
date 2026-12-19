@@ -15,6 +15,7 @@ use super::cells::{self, CellSpec, Names};
 use super::config::{expand, parse_keys, Ev, Game, Queue, Tools};
 use super::exec::{self, Exec, OriginalExec, PortExec};
 use super::explore::{self, Paths, Setup, State};
+use super::lang::t;
 use super::probe::Site;
 use super::report::{self, Turn};
 use super::sh;
@@ -566,7 +567,7 @@ pub fn turn(game: &Game, queue: &Queue, budget: Duration, max_rounds: u64) -> Re
     let t0 = Instant::now();
     let rep = reports_dir(queue, game);
     let mut tr = Turn {
-        status: "идёт поиск".into(),
+        status: super::lang::status_searching(),
         ..Default::default()
     };
     let state_file = p.setup.work.join("state.json");
@@ -574,7 +575,10 @@ pub fn turn(game: &Game, queue: &Queue, budget: Duration, max_rounds: u64) -> Re
     let mut rounds = 0u64;
     while t0.elapsed() < budget && rounds < max_rounds && !stopping() {
         if queue.service.mains_only && !on_mains() {
-            tr.status = "остановлен: ноутбук от батареи".into();
+            tr.status = t!(
+                "stopped: the laptop is on battery",
+                "остановлен: ноутбук от батареи"
+            );
             break;
         }
         let hints = explore::load_hints(&p.setup.game, &p.setup.names);
@@ -604,14 +608,18 @@ pub fn turn(game: &Game, queue: &Queue, budget: Duration, max_rounds: u64) -> Re
             last_report = Instant::now();
         }
         if r.finale {
-            tr.status = "ФИНАЛ НАЙДЕН".into();
+            tr.status = t!("FINALE FOUND", "ФИНАЛ НАЙДЕН");
             break;
         }
     }
     if stopping() {
-        tr.status = "остановлен (сигнал)".into();
-    } else if tr.status == "идёт поиск" {
-        tr.status = format!("заход окончен (бюджет {} мин)", budget.as_secs() / 60);
+        tr.status = t!("stopped (signal)", "остановлен (сигнал)");
+    } else if tr.status == super::lang::status_searching() {
+        tr.status = t!(
+            "turn over (budget {} min)",
+            "заход окончен (бюджет {} мин)",
+            budget.as_secs() / 60
+        );
     }
     tr.turn_secs = t0.elapsed().as_secs_f64();
     tr.turn_rounds = rounds;
@@ -628,7 +636,7 @@ pub fn turn(game: &Game, queue: &Queue, budget: Duration, max_rounds: u64) -> Re
                 tr.chapters.push(line.clone());
                 tr.check = Some(line);
             }
-            Err(e) => tr.check = Some(format!("глава не записана: {e}")),
+            Err(e) => tr.check = Some(t!("chapter not recorded: {e}", "глава не записана: {e}")),
         }
         if p.setup.game.goal == "coverage" || !p.sites.is_empty() {
             let _ = regress_records(&mut p, queue, &rep);
@@ -770,7 +778,7 @@ fn path_playthrough(
 /// Writes the path of a cell (`best`, `finale` or a key) as the next chapter
 /// in `work/draft/` (beside copies of the start chapters) and, with `check`,
 /// runs `arlecchino check-chapters --from N` on it: the original must replay
-/// it frame for frame. A chapter that matches is kept in `<reports>/главы/`
+/// it frame for frame. A chapter that matches is kept in `<work>/chapters/`
 /// with its end stores, ready for `arlecchino run --chapters`.
 pub fn export(
     p: &mut Prepared,
@@ -811,7 +819,8 @@ pub fn export(
     let file = draft.join(format!("p{n}.json"));
     std::fs::write(&file, serde_json::to_string(&play).unwrap_or_default())
         .map_err(|e| e.to_string())?;
-    let mut line = format!(
+    let mut line = t!(
+        "p{n}.json: cell score {:.0}, {} ticks, {} keys ({})",
         "p{n}.json: ячейка счёт {:.0}, {} тиков, {} клавиш ({})",
         c.score,
         c.tick + 30,
@@ -861,7 +870,8 @@ pub fn export(
         .and_then(|a| a.last())
         .cloned()
         .unwrap_or(Value::Null);
-    line.push_str(&format!(
+    line.push_str(&t!(
+        "; check-chapters: {verdict} (exit {code:?}): original {}, chain {}, port {}",
         "; check-chapters: {verdict} (exit {code:?}): оригинал {}, цепочка {}, порт {}",
         row["replay"].as_str().unwrap_or("?"),
         row["chain"].as_str().unwrap_or("?"),
@@ -901,7 +911,7 @@ pub fn witness(p: &mut Prepared, queue: &Queue, id: u32) -> Result<PathBuf, Stri
         w.tick.max(1),
         &format!("site-{id}"),
     )?;
-    let dir = reports_dir(queue, &p.setup.game).join("записи");
+    let dir = reports_dir(queue, &p.setup.game).join(super::lang::recordings_dir());
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let f = dir.join(format!("site-{id}.json"));
     std::fs::write(&f, serde_json::to_string(&play).unwrap_or_default())
@@ -914,7 +924,7 @@ pub fn witness(p: &mut Prepared, queue: &Queue, id: u32) -> Result<PathBuf, Stri
 /// cells that brought the most new code; each replays on its own
 /// (`arlecchino replay`, `port-check`, a `j2me-check` corpus entry).
 fn regress_records(p: &mut Prepared, queue: &Queue, rep: &Path) -> Result<usize, String> {
-    let dir = rep.join("записи");
+    let dir = rep.join(super::lang::recordings_dir());
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut n = 0;
     let todo: Vec<u32> = p
@@ -1024,8 +1034,9 @@ fn service(queue0: &Queue, qpath: &Path, once: bool) -> Result<(), String> {
             let dir = expand(&queue.service.reports).join(&name);
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(
-                dir.join("ХОД.md"),
-                format!(
+                dir.join(super::lang::progress_md()),
+                t!(
+                    "# Autoplay: {name}\n\nSkipped: {}.\n",
                     "# Автоигрок: {name}\n\nПропущена: {}.\n",
                     e.skip.as_deref().unwrap_or("")
                 ),
