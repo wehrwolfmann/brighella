@@ -7392,14 +7392,33 @@ impl Run<'_> {
                 if choose && t.role.is_empty() {
                     t.role = CHOICE_ROLES.iter().map(|r| r.to_string()).collect();
                 }
-                let (node, c) = found!(self.wait_for(&t, false, s.timeout));
+                let (mut node, mut c) = found!(self.wait_for(&t, false, s.timeout));
                 if !node.has(STATE_SENSITIVE)
                     && !node.has(STATE_ENABLED)
                     && node.role != "list item"
                 {
                     return Outcome::Fail(format!("{} is disabled", node.short()));
                 }
-                match self.drv.press(&node, &c) {
+                // A list that rebuilds its delegates between the walk and the
+                // press (a grid filled again as a widget starts) hands out a
+                // hidden one: look again, within the step's time, for the
+                // delegate in view (rows-left-fixtures-narrow, 19.12.2026).
+                let deadline = Instant::now() + s.timeout;
+                let mut pressed = self.drv.press(&node, &c);
+                while matches!(&pressed, Err(e) if e.contains("a hidden delegate"))
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    match self.wait_for(&t, false, left) {
+                        Ok(Some(again)) => {
+                            (node, c) = again;
+                            pressed = self.drv.press(&node, &c);
+                        }
+                        _ => break,
+                    }
+                }
+                match pressed {
                     Ok(how) => {
                         std::thread::sleep(settle);
                         let mut msg = format!("{} {}: {how}", node.short(), ctx(&c));
