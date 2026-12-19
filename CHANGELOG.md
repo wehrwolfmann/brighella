@@ -9,6 +9,11 @@
   midp-rt under test, a failure replayed with a baseline: old or new) and
   `wine-media` (the Windows build's `media selftest` and `media convert`
   under Wine give the Linux build's bytes). One table, `summary.md`.
+- `j2me-check --audits` and `[game.audit]`/`[[grade]]` in the corpus file:
+  Arlecchino's `float-audit`, `device-audit` and `variants` with what they must
+  answer and their self-tests, `float-audit --port` on the port the check made,
+  and name-guesser grades with bounds; `audits/audits.md`/`.json`, exit 3 when an
+  answer moves or a self-test goes blind (docs/robot.md).
 - `autoplay`: mode `palm` — the automatic player on the original of a Palm
   OS game (EDGE) in the deterministic emulator (`cp-uarm --deterministic`).
   A cell keeps a session file (`save-session`; a run from it keeps the
