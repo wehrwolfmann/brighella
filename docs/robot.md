@@ -523,6 +523,13 @@ Russian label cannot be found by name. The window's language picks the model:
 `tesseract-data-<model>`). A `full_text` step in a window whose model is not
 installed is SKIPPED with the model to install: read with another language's
 model the window's own words would come out "cut" or whole by chance.
+The models are read from the application's own folder only when it holds the
+window's model; otherwise from the system folder that does (one tesseract call
+reads one folder). A name mixing Latin with another script («Шпалери HD»,
+«GTK-теми») is read three ways — the window's model first, English first, the
+window's model alone — and is whole when every word, the last one included,
+came out in one of the reads: each model reads the other script's word in its
+own letters («НО» for «HD»).
 
 `do = "scroll"` turns the mouse wheel over the target, `notches` down
 (negative: up) — for a list without a published scroll bar (the waywallen

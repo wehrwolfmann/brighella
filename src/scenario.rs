@@ -12710,6 +12710,7 @@ mod stand_system_tests {
         let reads = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(whole_by_words("Шпалери HD", &reads(&["Ш Шпалери НО", "Ш Wnanepu HD"])));
         assert!(whole_by_words("GTK-теми", &reads(&["® сткК-теми", "Ф GTK-Temmn"])));
+        assert!(whole_by_words("GTK-теми", &reads(&["Ф GTK-Ttemmn", "Ф GTK-Ttemmn", "Ф СстТкК-теми"])));
         // The tail is gone in every read: cut.
         assert!(!whole_by_words("Шпалери HD", &reads(&["Ш Шпалери", "Ш Wnanepu"])));
         assert!(!whole_by_words("Шпалери HD", &reads(&["Шпалери H…", "Wnanepu H…"])));
