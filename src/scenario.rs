@@ -7352,10 +7352,16 @@ pub fn looks_untranslated(text: &str) -> Option<&'static str> {
         .iter()
         .filter(|w| ENGLISH_FUNCTION_WORDS.contains(&w.as_str()))
         .collect();
-    // Only words shared with other languages: no proof of English.
-    let function = if function_words
-        .iter()
-        .all(|w| SHARED_FUNCTION_WORDS.contains(&w.as_str()))
+    // Only words shared with other languages: no proof of English — unless
+    // one opens the phrase as English does («No wallpapers found»); inside a
+    // phrase («Der Reiter „Desktops“ in Bewegung») it says nothing.
+    let opens = lower
+        .first()
+        .is_some_and(|w| SHARED_FUNCTION_WORDS.contains(&w.as_str()));
+    let function = if !opens
+        && function_words
+            .iter()
+            .all(|w| SHARED_FUNCTION_WORDS.contains(&w.as_str()))
     {
         0
     } else {
@@ -7892,6 +7898,43 @@ pub fn latin_only(text: &str) -> bool {
         && text
             .chars()
             .all(|c| !c.is_alphabetic() || (c as u32) < 0x250)
+}
+
+/// Does `text` mix Latin letters with letters of another script («Шпалери
+/// HD», «GTK-теми»)? tesseract with the window's model first reads the Latin
+/// word in that script («НО» for «HD»), with English first the other words in
+/// Latin («Wnanepu»): such a name is read both ways and judged by its words
+/// ([`whole_by_words`]).
+pub fn mixed_script(text: &str) -> bool {
+    let latin = |c: char| c.is_alphabetic() && (c as u32) < 0x250;
+    text.chars().any(latin) && text.chars().any(|c| c.is_alphabetic() && !latin(c))
+}
+
+/// Is every word of `name` (split at spaces and hyphens) read in one of
+/// `reads`, its last word included? A name cut short loses its tail; a
+/// mixed-script name is whole when each of its words came out right in the
+/// read of its own script. Words are compared as letters and digits, case
+/// ignored, one misread letter in eight allowed.
+pub fn whole_by_words(name: &str, reads: &[String]) -> bool {
+    let words: Vec<Vec<char>> = name
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .map(ocr_letters)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return true;
+    }
+    let read_words: Vec<Vec<char>> = reads
+        .iter()
+        .flat_map(|r| r.split(|c: char| c.is_whitespace() || c == '-'))
+        .filter(|w| !w.trim_end().ends_with('…'))
+        .map(ocr_letters)
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().all(|w| {
+        let tolerance = w.len() / 8;
+        read_words.iter().any(|r| edit_distance(w, r) <= tolerance)
+    })
 }
 
 /// How much a crop of `height` px is enlarged for tesseract, in the order
@@ -12656,6 +12699,20 @@ mod stand_system_tests {
         }
         let stray = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\npath = \"~/x\"\n";
         assert!(with_steps("", stray).unwrap_err().contains("only for file"));
+    }
+
+    #[test]
+    fn a_mixed_script_name_is_whole_word_by_word() {
+        assert!(mixed_script("Шпалери HD"));
+        assert!(mixed_script("GTK-теми"));
+        assert!(!mixed_script("Шпалери"));
+        assert!(!mixed_script("HD Wallpapers"));
+        let reads = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(whole_by_words("Шпалери HD", &reads(&["Ш Шпалери НО", "Ш Wnanepu HD"])));
+        assert!(whole_by_words("GTK-теми", &reads(&["® сткК-теми", "Ф GTK-Temmn"])));
+        // The tail is gone in every read: cut.
+        assert!(!whole_by_words("Шпалери HD", &reads(&["Ш Шпалери", "Ш Wnanepu"])));
+        assert!(!whole_by_words("Шпалери HD", &reads(&["Шпалери H…", "Wnanepu H…"])));
     }
 
     #[test]

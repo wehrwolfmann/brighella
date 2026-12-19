@@ -8958,6 +8958,19 @@ impl Run<'_> {
         } else {
             languages
         };
+        // A name of two scripts is read once more with English first
+        // ([`sc::mixed_script`]); the reads are judged word by word.
+        let mut orders = vec![languages.clone()];
+        if sc::mixed_script(expected) {
+            if let Some((own, rest)) = languages.split_once('+') {
+                if own != "eng" && rest.split('+').any(|l| l == "eng") {
+                    let others: Vec<&str> = std::iter::once(own)
+                        .chain(rest.split('+').filter(|l| *l != "eng"))
+                        .collect();
+                    orders.push(format!("eng+{}", others.join("+")));
+                }
+            }
+        }
         let raw = self.out.join(format!(".{slug}-ocr.png"));
         let prepared = self.out.join(format!(".{slug}-ocr-prepared.png"));
         visual_compare::save(pic, &raw)?;
@@ -8970,6 +8983,7 @@ impl Run<'_> {
             if reads
                 .iter()
                 .any(|r: &String| sc::judge_reading(expected, r) == sc::Reading::Whole)
+                || (orders.len() > 1 && sc::whole_by_words(expected, &reads))
             {
                 break;
             }
@@ -8992,21 +9006,23 @@ impl Run<'_> {
                     let _ = std::fs::remove_file(&raw);
                     return Err(format!("`magick` failed ({st})"));
                 }
-                let mut cmd = Command::new(&tesseract);
-                cmd.arg(&prepared).arg("-");
-                if let Some(dir) = &dir {
-                    cmd.arg("--tessdata-dir").arg(dir);
+                for languages in &orders {
+                    let mut cmd = Command::new(&tesseract);
+                    cmd.arg(&prepared).arg("-");
+                    if let Some(dir) = &dir {
+                        cmd.arg("--tessdata-dir").arg(dir);
+                    }
+                    let o = cmd
+                        .args(["-l", languages, "--psm", "6"])
+                        .stderr(Stdio::null())
+                        .output()
+                        .map_err(|e| e.to_string())?;
+                    if o.status.success() {
+                        let text = String::from_utf8_lossy(&o.stdout);
+                        reads.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
+                    }
                 }
-                let o = cmd
-                    .args(["-l", &languages, "--psm", "6"])
-                    .stderr(Stdio::null())
-                    .output()
-                    .map_err(|e| e.to_string())?;
                 let _ = std::fs::remove_file(&prepared);
-                if o.status.success() {
-                    let text = String::from_utf8_lossy(&o.stdout);
-                    reads.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
-                }
             }
         }
         let _ = std::fs::remove_file(&raw);
@@ -9181,7 +9197,9 @@ impl Run<'_> {
                         .iter()
                         .map(|r| sc::judge_reading(&node.name, r))
                         .collect();
-                    if judged.contains(&sc::Reading::Whole) {
+                    if judged.contains(&sc::Reading::Whole)
+                        || (sc::mixed_script(&node.name) && sc::whole_by_words(&node.name, &reads))
+                    {
                         whole.push(format!("\"{}\" {w}x{h}", node.name));
                         continue;
                     }
