@@ -11360,6 +11360,7 @@ fn run_all(a: &Args, dir: &Path, args: &[String]) -> i32 {
 /// Runs the robot for `app` with the process's arguments and exits with the
 /// robot's exit code (see the module documentation).
 pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
+    crate::keep_inherited_fds_from_children();
     crate::app::install(app_facts);
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("playthrough") {

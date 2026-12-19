@@ -49,3 +49,48 @@ pub mod window_log;
 
 pub use app::{App, DaemonRequest, Generic, WallpaperEngine, WebPageHost};
 pub use robot::run;
+
+/// Keeps every descriptor the robot inherited (above stderr) from its children.
+///
+/// A build queue such as heavy-run gives the robot its slot as an open lock
+/// descriptor without close-on-exec. The robot holds the slot while it runs,
+/// but the long-lived helpers it starts in groups of their own — Xvfb, sway,
+/// a VM, a cache container — would inherit the lock too and, if the robot is
+/// killed before it stops them, keep the slot for hours. Marking the inherited
+/// descriptors close-on-exec once at start keeps them with the robot alone.
+/// Called by [`run`] and by the `brighella` binary before anything else.
+pub fn keep_inherited_fds_from_children() {
+    // SAFETY: close_range only sets a flag on descriptors; no memory is touched.
+    unsafe {
+        libc::close_range(
+            3,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
+        );
+    }
+}
+
+#[cfg(test)]
+mod inherited_fds_tests {
+    use std::os::fd::AsRawFd;
+    use std::process::Command;
+
+    #[test]
+    fn inherited_descriptors_stay_with_the_robot() {
+        // A descriptor without close-on-exec, as a build queue's slot lock is.
+        let f = std::fs::File::open("/dev/null").unwrap();
+        let fd = f.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+        let probe = format!("test -e /proc/self/fd/{fd} && echo held || echo closed");
+        let child = |p: &str| {
+            let o = Command::new("sh").args(["-c", p]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        assert_eq!(child(&probe), "held");
+        super::keep_inherited_fds_from_children();
+        assert_eq!(child(&probe), "closed");
+        // The robot itself keeps it.
+        assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+    }
+}
