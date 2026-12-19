@@ -7119,6 +7119,14 @@ pub const ENGLISH_FUNCTION_WORDS: &[&str] = &[
     "no", "not", "of", "on", "or", "that", "the", "this", "to", "with", "your",
 ];
 
+/// English function words that are also words of other Latin-script
+/// interface languages: «in» (German, Italian, Dutch), «a» (Spanish, Italian,
+/// Portuguese, French), «no» (Spanish, Italian, Portuguese), «on» (French),
+/// «an» (German). One of them does not make a phrase English — «Der Reiter
+/// „Desktops“ in Bewegung» is German — and is counted only with an
+/// unambiguous one beside it.
+pub const SHARED_FUNCTION_WORDS: &[&str] = &["a", "an", "in", "no", "on"];
+
 /// Does the window speak a language that is not English? An English (or
 /// unset, "C") interface has nothing to translate.
 pub fn language_needs_translation(language: &str) -> bool {
@@ -7340,10 +7348,19 @@ pub fn looks_untranslated(text: &str) -> Option<&'static str> {
         .iter()
         .filter(|w| ENGLISH_UI_WORDS.contains(&w.as_str()))
         .count();
-    let function = lower
+    let function_words: Vec<&String> = lower
         .iter()
         .filter(|w| ENGLISH_FUNCTION_WORDS.contains(&w.as_str()))
-        .count();
+        .collect();
+    // Only words shared with other languages: no proof of English.
+    let function = if function_words
+        .iter()
+        .all(|w| SHARED_FUNCTION_WORDS.contains(&w.as_str()))
+    {
+        0
+    } else {
+        function_words.len()
+    };
     if words.len() == 1 {
         return (ui == 1 && words[0].len() >= 3).then_some("an English interface word");
     }
@@ -12639,6 +12656,14 @@ mod stand_system_tests {
         }
         let stray = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\npath = \"~/x\"\n";
         assert!(with_steps("", stray).unwrap_err().contains("only for file"));
+    }
+
+    #[test]
+    fn a_word_other_languages_share_does_not_make_a_phrase_english() {
+        assert_eq!(looks_untranslated("Video abspielen: Der Reiter „Desktops“ in Bewegung"), None);
+        assert_eq!(looks_untranslated("Riproduci il video: la scheda Steam in movimento"), None);
+        assert!(looks_untranslated("Play the video in the Desktops tab").is_some());
+        assert!(looks_untranslated("Enable audio for this wallpaper").is_some());
     }
 
     #[test]
