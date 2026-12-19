@@ -556,6 +556,13 @@ pub struct StandConfig {
     /// folder for the Steam sections. Nothing is written through them.
     #[serde(default)]
     pub share: Vec<String>,
+    /// Programs of this machine the stand window must not find (`hide =
+    /// ["plasmashell"]`): every folder of PATH that holds one is replaced by
+    /// a stand folder of links to all its other programs, so the window runs
+    /// as on a machine without them — "Plasma is not installed" checked on a
+    /// machine with Plasma. Plain names, no slash.
+    #[serde(default)]
+    pub hide: Vec<String>,
     /// Files written into the stand profile before the window starts
     /// (`[[stand.file]]`): a widget in `~/.config/conky`, an install log.
     #[serde(default, rename = "file")]
@@ -1652,6 +1659,12 @@ struct RawStep {
     /// `guest_run`: the shell command run in the VM stand's guest (`sh -c`).
     #[serde(default)]
     command: Option<String>,
+    /// `fetch`: the page (`https://…`, `http://…` or `file://…`).
+    #[serde(default)]
+    url: Option<String>,
+    /// `fetch`: judge the page's own text for English nobody translated.
+    #[serde(default)]
+    untranslated: bool,
 }
 
 /// `area = { x = 600, y = 300, w = 400, h = 200 }`: screen pixels.
@@ -2299,6 +2312,35 @@ pub enum Action {
         contains: Vec<String>,
         background: bool,
     },
+    /// A web page without a window (`url`: `https://…`, `http://…` or
+    /// `file://…`): it is served (HTTP 200; a file that exists), its HTML
+    /// holds every text of `contains` and none of `lacks`, and with
+    /// `untranslated` its text (the words between the tags, `alt`, `title`,
+    /// `aria-label`, `<title>` and `content` of description metas — not
+    /// scripts, styles or code) has no English nobody translated
+    /// ([`looks_untranslated`], `allow_english` as for `untranslated`). The
+    /// network is the robot's own (the site as people get it), the window is
+    /// not involved: a project's site, a download page, a feed.
+    Fetch {
+        url: String,
+        contains: Vec<String>,
+        lacks: Vec<String>,
+        untranslated: bool,
+        allow: Vec<String>,
+    },
+    /// A shell command on a local stand, as the window's own programs run
+    /// there: the stand's environment (its HOME, XDG folders, session bus,
+    /// PATH) and its sandbox (the live HOME read-only, pkexec/sudo stubs).
+    /// What a person runs in a terminal next to the application — `xdg-mime
+    /// query default`, `gio info` — judged by its output: it passes when `sh
+    /// -c` exits with 0 within the step's timeout, its output (stdout and
+    /// stderr) holds every text of `contains` and none of `lacks`. A live run
+    /// skips it: the command is for the stand, never the person's session.
+    StandRun {
+        command: String,
+        contains: Vec<String>,
+        lacks: Vec<String>,
+    },
     /// A `.desktop` file as a menu reads it: every match of `path` has the
     /// `keys` (and, with `language`, their translations), its `Exec` starts
     /// a program that exists, and `desktop-file-validate` (when installed)
@@ -2749,6 +2791,11 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         cache: "/k".into(),
         state: "/s".into(),
     };
+    for h in &raw.stand.hide {
+        if h.is_empty() || h.contains('/') || h == "." || h == ".." {
+            return Err(format!("[stand] hide: \"{h}\" is not a program name (no slash)"));
+        }
+    }
     for sh in &raw.stand.share {
         let (dir, _) = sh.rsplit_once('/').unwrap_or(("", sh));
         if dir.contains('*') || sh.ends_with("/*") {
@@ -3592,6 +3639,44 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     Action::DesktopEntry { path, keys, language: r.language.clone(), except: r.except.clone() }
                 }
             }
+            "fetch" => {
+                let url = r.url.clone().unwrap_or_default();
+                if !["https://", "http://", "file://"].iter().any(|s| url.starts_with(s)) {
+                    return Err(format!("step {n} (fetch): needs url (https://, http:// or file://)"));
+                }
+                if !target.name.is_empty() || !target.role.is_empty() || !target.inside.is_empty() || r.window.is_some() || r.ocr {
+                    return Err(format!("step {n} (fetch): reads a page, not the window; give url, contains, lacks, untranslated, allow_english"));
+                }
+                if r.lacks.iter().any(|l| l.trim().is_empty()) {
+                    return Err(format!("step {n} (fetch): an empty entry in lacks"));
+                }
+                if !r.untranslated && !r.allow_english.is_empty() {
+                    return Err(format!("step {n} (fetch): allow_english goes with untranslated = true"));
+                }
+                Action::Fetch {
+                    url,
+                    contains: target.contains.clone(),
+                    lacks: r.lacks.clone(),
+                    untranslated: r.untranslated,
+                    allow: r.allow_english.clone(),
+                }
+            }
+            "stand_run" => {
+                let command = r.command.clone().unwrap_or_default();
+                if command.trim().is_empty() {
+                    return Err(format!("step {n} (stand_run): needs command"));
+                }
+                if raw.stand.vm.is_some() {
+                    return Err(format!("step {n} (stand_run): a VM stand runs commands with guest_run"));
+                }
+                if !target.name.is_empty() || !target.role.is_empty() || !target.inside.is_empty() || r.window.is_some() || r.background {
+                    return Err(format!("step {n} (stand_run): runs a command; give command, contains, lacks"));
+                }
+                if r.lacks.iter().any(|l| l.trim().is_empty()) {
+                    return Err(format!("step {n} (stand_run): an empty entry in lacks"));
+                }
+                Action::StandRun { command, contains: target.contains.clone(), lacks: r.lacks.clone() }
+            }
             "guest_run" => {
                 let command = r.command.clone().unwrap_or_default();
                 if command.trim().is_empty() {
@@ -3734,7 +3819,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, own_pictures, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, own_pictures, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run, stand_run, fetch)"
                 ))
             }
         };
@@ -3775,11 +3860,11 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         }
         if !matches!(
             action,
-            Action::Untranslated { .. } | Action::Accessible { .. }
+            Action::Untranslated { .. } | Action::Accessible { .. } | Action::Fetch { .. }
         ) && !r.allow_english.is_empty()
         {
             return Err(format!(
-                "step {n} ({}): allow_english is only for untranslated and accessible",
+                "step {n} ({}): allow_english is only for untranslated, accessible and fetch",
                 r.kind
             ));
         }
@@ -3837,9 +3922,12 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         if !matches!(action, Action::Tray { .. }) && !r.menu.list().is_empty() {
             return Err(format!("step {n} ({}): menu is only for tray", r.kind));
         }
-        if !matches!(action, Action::GuestRun { .. }) && r.command.is_some() {
+        if !matches!(action, Action::Fetch { .. }) && (r.url.is_some() || r.untranslated) {
+            return Err(format!("step {n} ({}): url and untranslated are only for fetch", r.kind));
+        }
+        if !matches!(action, Action::GuestRun { .. } | Action::StandRun { .. }) && r.command.is_some() {
             return Err(format!(
-                "step {n} ({}): command is only for guest_run",
+                "step {n} ({}): command is only for guest_run and stand_run",
                 r.kind
             ));
         }
@@ -4385,6 +4473,13 @@ fn default_label(a: &Action) -> String {
                 format!("in the guest: {short}{more}")
             }
         }
+        Action::StandRun { command, .. } => {
+            let line = command.lines().next().unwrap_or_default();
+            let short: String = line.chars().take(60).collect();
+            let more = if short.len() < command.trim_end().len() { "…" } else { "" };
+            format!("on the stand: {short}{more}")
+        }
+        Action::Fetch { url, .. } => format!("the page {url}"),
         Action::DesktopEntry { path, language, .. } => format!(
             "the shortcut {path}{}",
             language
@@ -7072,6 +7167,144 @@ fn non_word_token(token: &str) -> bool {
     false
 }
 
+/// The texts a reader of HTML page `html` reads: the runs of text between
+/// the tags (entities decoded, whitespace folded), the `<title>`, and the
+/// `alt`, `title`, `aria-label` and `placeholder` attributes, plus the
+/// `content` of `<meta name="description">` and `og:`/`twitter:` titles and
+/// descriptions. Scripts, styles, `<code>`, `<pre>`, `<kbd>` and `<svg>` are
+/// not read: commands and file names are not interface text.
+pub fn page_texts(html: &str) -> Vec<String> {
+    fn decode(s: &str) -> String {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(i) = rest.find('&') {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            let Some(end) = tail.find(';').filter(|e| *e <= 10) else {
+                out.push('&');
+                rest = &tail[1..];
+                continue;
+            };
+            let ent = &tail[1..end];
+            let ch = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                "mdash" => Some('—'),
+                "ndash" => Some('–'),
+                "hellip" => Some('…'),
+                "laquo" => Some('«'),
+                "raquo" => Some('»'),
+                e if e.starts_with("#x") => u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32),
+                e if e.starts_with('#') => e[1..].parse().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            match ch {
+                Some(c) => {
+                    out.push(c);
+                    rest = &tail[end + 1..];
+                }
+                None => {
+                    out.push('&');
+                    rest = &tail[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    fn attr(tag: &str, name: &str) -> Option<String> {
+        let lower = tag.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(i) = lower[from..].find(name) {
+            let at = from + i;
+            from = at + name.len();
+            let before_ok = at > 0 && lower.as_bytes()[at - 1].is_ascii_whitespace();
+            let rest = lower[at + name.len()..].trim_start();
+            if !before_ok || !rest.starts_with('=') {
+                continue;
+            }
+            let start = tag.len() - rest.len() + 1;
+            let v = tag[start..].trim_start();
+            let q = v.chars().next()?;
+            if q == '"' || q == '\'' {
+                let body = &v[1..];
+                return body.find(q).map(|e| body[..e].to_string());
+            }
+            return Some(v.split(|c: char| c.is_whitespace() || c == '>').next()?.to_string());
+        }
+        None
+    }
+    const SKIP: &[&str] = &["script", "style", "code", "pre", "kbd", "svg", "noscript"];
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |s: String| {
+        let s = decode(&s);
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    let mut skip: Option<String> = None;
+    let mut rest = html;
+    while !rest.is_empty() {
+        let Some(lt) = rest.find('<') else {
+            if skip.is_none() {
+                push(rest.to_string());
+            }
+            break;
+        };
+        if skip.is_none() {
+            push(rest[..lt].to_string());
+        }
+        let after = &rest[lt..];
+        if after.starts_with("<!--") {
+            rest = after.find("-->").map_or("", |e| &after[e + 3..]);
+            continue;
+        }
+        let Some(gt) = after.find('>') else { break };
+        let tag = &after[1..gt];
+        rest = &after[gt + 1..];
+        let closing = tag.starts_with('/');
+        let name: String = tag
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if let Some(open) = &skip {
+            if closing && &name == open {
+                skip = None;
+            }
+            continue;
+        }
+        if closing {
+            continue;
+        }
+        if SKIP.contains(&name.as_str()) && !tag.trim_end().ends_with('/') {
+            skip = Some(name);
+            continue;
+        }
+        for a in ["alt", "title", "aria-label", "placeholder"] {
+            if let Some(v) = attr(tag, a) {
+                push(v);
+            }
+        }
+        if name == "meta" {
+            let key = attr(tag, "name").or_else(|| attr(tag, "property")).unwrap_or_default();
+            if ["description", "og:title", "og:description", "twitter:title", "twitter:description"]
+                .contains(&key.as_str())
+            {
+                if let Some(v) = attr(tag, "content") {
+                    push(v);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Why `text` looks like English nobody translated, or `None`.
 ///
 /// Only Latin strings are judged: one letter of another script (Cyrillic,
@@ -7656,7 +7889,9 @@ pub fn ocr_scales(height: i32) -> [&'static str; 3] {
     }
 }
 
-pub fn ocr_languages(language: &str, installed: &[String]) -> String {
+/// The tesseract model of a window language (`de_DE.UTF-8` → `deu`), or ""
+/// for English and the languages without one here.
+pub fn ocr_model(language: &str) -> &'static str {
     let primary = language
         .trim()
         .to_lowercase()
@@ -7664,17 +7899,39 @@ pub fn ocr_languages(language: &str, installed: &[String]) -> String {
         .next()
         .unwrap_or("")
         .to_string();
-    let own = match primary.as_str() {
+    match primary.as_str() {
         "ru" => "rus",
         "uk" => "ukr",
         "de" => "deu",
         "fr" => "fra",
         "es" => "spa",
+        "it" => "ita",
         "pl" => "pol",
         "pt" => "por",
         "zh" => "chi_sim",
         _ => "",
-    };
+    }
+}
+
+/// A model of a Latin-script language: it reads Latin names (with their
+/// accents — «Configurações», «Apparence») better than English alone, and
+/// never turns them into another script the way `rus` does («SteamOS» →
+/// «Зеато$»).
+pub fn latin_script_model(model: &str) -> bool {
+    matches!(model, "deu" | "fra" | "spa" | "ita" | "pol" | "por")
+}
+
+/// The window language has a model of its own that is not installed: the
+/// model's name. A step that judges the window's own words by OCR cannot
+/// do it honestly with another language's model — it is skipped and says
+/// which model to install, never read with English instead.
+pub fn ocr_model_missing(language: &str, installed: &[String]) -> Option<&'static str> {
+    let own = ocr_model(language);
+    (!own.is_empty() && !installed.iter().any(|l| l == own)).then_some(own)
+}
+
+pub fn ocr_languages(language: &str, installed: &[String]) -> String {
+    let own = ocr_model(language);
     if !own.is_empty() && installed.iter().any(|l| l == own) {
         format!("{own}+eng")
     } else {
@@ -11429,6 +11686,13 @@ except = ["Restore"]
         let more = vec!["eng".to_string(), "pol".to_string(), "por".to_string()];
         assert_eq!(ocr_languages("pl_PL.UTF-8", &more), "pol+eng");
         assert_eq!(ocr_languages("pt_BR", &more), "por+eng");
+        let six = ["eng", "deu", "spa", "fra", "ukr", "chi_sim", "ita"].map(String::from);
+        assert_eq!(ocr_languages("it_IT.UTF-8", &six), "ita+eng");
+        assert_eq!(ocr_languages("zh_CN", &six), "chi_sim+eng");
+        assert_eq!(ocr_model_missing("pt_BR", &six), Some("por"));
+        assert_eq!(ocr_model_missing("de", &six), None);
+        assert_eq!(ocr_model_missing("en", &six), None);
+        assert!(latin_script_model("ita") && !latin_script_model("ukr"));
     }
 
     #[test]
@@ -12375,6 +12639,54 @@ mod stand_system_tests {
         }
         let stray = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\npath = \"~/x\"\n";
         assert!(with_steps("", stray).unwrap_err().contains("only for file"));
+    }
+
+    #[test]
+    fn page_texts_read_what_a_reader_reads() {
+        let html = r#"<html><head><title>Rexon &mdash; themes</title>
+<meta name="description" content="Download Rexon">
+<style>.a{content:"Install now"}</style><script>let x = "Click here";</script></head>
+<body><a href="/x" title="Open the page">Скачать</a> <img alt="Main window" src="a.png">
+<pre><code>sudo pacman -U rexon.pkg</code></pre><!-- Hidden note -->
+<p>Star &laquo;Rexon&raquo;&nbsp;on GitHub</p></body></html>"#;
+        let t = page_texts(html);
+        assert!(t.contains(&"Rexon — themes".to_string()), "{t:?}");
+        assert!(t.contains(&"Download Rexon".to_string()));
+        assert!(t.contains(&"Open the page".to_string()));
+        assert!(t.contains(&"Main window".to_string()));
+        assert!(t.contains(&"Star «Rexon» on GitHub".to_string()));
+        assert!(t.contains(&"Скачать".to_string()));
+        for never in ["Install now", "Click here", "sudo", "Hidden note"] {
+            assert!(!t.iter().any(|x| x.contains(never)), "{never}: {t:?}");
+        }
+    }
+
+    #[test]
+    fn fetch_and_stand_run_are_window_free_steps() {
+        let f = "\n[[step]]\ndo = \"fetch\"\nurl = \"https://example.org/ru/\"\ncontains = \"v0.1.4\"\nlacks = [\"v0.1.3\"]\nuntranslated = true\nallow_english = [\"Rexon\"]\n";
+        let s = with_steps("", f).unwrap();
+        assert_eq!(
+            s.steps[0].action,
+            Action::Fetch {
+                url: "https://example.org/ru/".into(),
+                contains: vec!["v0.1.4".into()],
+                lacks: vec!["v0.1.3".into()],
+                untranslated: true,
+                allow: vec!["Rexon".into()],
+            }
+        );
+        assert!(with_steps("", "\n[[step]]\ndo = \"fetch\"\nurl = \"ftp://x\"\n").is_err());
+        assert!(with_steps("", "\n[[step]]\ndo = \"fetch\"\nurl = \"https://x\"\nallow_english = [\"A\"]\n")
+            .unwrap_err()
+            .contains("untranslated = true"));
+        assert!(with_steps("", "\n[[step]]\ndo = \"note\"\nmessage = \"m\"\nurl = \"https://x\"\n")
+            .unwrap_err()
+            .contains("only for fetch"));
+        let r = "\n[[step]]\ndo = \"stand_run\"\ncommand = \"xdg-mime query default x\"\ncontains = \"rexon\"\nlacks = [\"none\"]\n";
+        let s = with_steps("", r).unwrap();
+        assert_eq!(s.steps[0].label, "on the stand: xdg-mime query default x");
+        assert!(with_steps("vm = \"lmde\"\n", r).unwrap_err().contains("guest_run"));
+        assert!(with_steps("", "\n[[step]]\ndo = \"stand_run\"\ncommand = \"x\"\nname = \"A\"\n").is_err());
     }
 
     #[test]

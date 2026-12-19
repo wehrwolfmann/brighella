@@ -1290,7 +1290,15 @@ impl Stand {
         }
 
         let p = |d: &str| profile.join(d).to_string_lossy().into_owned();
-        let path = format!("{}:{}", p("bin"), std::env::var("PATH").unwrap_or_default());
+        let host_path = hide_programs(
+            &std::env::var("PATH").unwrap_or_default(),
+            &config.hide,
+            &profile.join("hidden-path"),
+        )?;
+        for h in &config.hide {
+            notes.push(format!("hidden from the window: {h} (PATH without it)"));
+        }
+        let path = format!("{}:{}", p("bin"), host_path);
         let mut env: Vec<(String, String)> = env_vars_utf8()
             .into_iter()
             .filter(|(k, _)| inherit_var(k))
@@ -1551,6 +1559,7 @@ impl Stand {
             // it, and `stand_process` starts it again the same way.
             procs: std::sync::Arc::new(std::sync::Mutex::new(StandProcs {
                 wrap: wrap.clone(),
+                env: env.clone(),
                 ..Default::default()
             })),
             profile,
@@ -7804,6 +7813,18 @@ impl Run<'_> {
                 contains,
                 background,
             } => self.guest_run(s, command, contains, *background),
+            Action::StandRun {
+                command,
+                contains,
+                lacks,
+            } => self.stand_run(s, command, contains, lacks),
+            Action::Fetch {
+                url,
+                contains,
+                lacks,
+                untranslated,
+                allow,
+            } => self.fetch(s, url, contains, lacks, *untranslated, allow),
             Action::File {
                 path,
                 contains,
@@ -8109,6 +8130,216 @@ impl Run<'_> {
             }
         }
         "no element has the focus on the accessibility bus".to_string()
+    }
+
+    /// `fetch`: see [`Action::Fetch`]. The page goes to `<step>-page.html`
+    /// in the output folder.
+    fn fetch(
+        &mut self,
+        s: &Step,
+        url: &str,
+        contains: &[String],
+        lacks: &[String],
+        untranslated: bool,
+        allow: &[String],
+    ) -> Outcome {
+        let Some(curl) = which("curl") else {
+            return Outcome::Fail("no `curl`: fetch steps cannot run".into());
+        };
+        let page = self
+            .out
+            .join(format!("{}-page.html", sc::file_slug(self.step_no, &s.label)));
+        let secs = s.timeout.as_secs().max(5).to_string();
+        let out = Command::new(curl)
+            .args(["-sSL", "--max-time", &secs, "-o"])
+            .arg(&page)
+            .args(["-w", "%{http_code}", "--", url])
+            .stdin(Stdio::null())
+            .output();
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => return Outcome::Fail(format!("curl: {e}")),
+        };
+        let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !out.status.success() {
+            return Outcome::Fail(format!(
+                "not served: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        // file:// has no status (curl prints 000).
+        if url.starts_with("http") && code != "200" {
+            return Outcome::Fail(format!("HTTP {code}"));
+        }
+        let html = std::fs::read(&page)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let missing: Vec<&str> = contains
+            .iter()
+            .filter(|c| !html.contains(c.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Outcome::Fail(format!(
+                "the page has no \"{}\" ({})",
+                missing.join("\", \""),
+                page.display()
+            ));
+        }
+        let found: Vec<&str> = lacks
+            .iter()
+            .filter(|l| html.contains(l.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !found.is_empty() {
+            return Outcome::Fail(format!(
+                "the page has \"{}\" ({})",
+                found.join("\", \""),
+                page.display()
+            ));
+        }
+        let mut said = format!("{} bytes", html.len());
+        if untranslated {
+            let allow = match self.english_allow(allow) {
+                Ok(a) => a,
+                Err(e) => return Outcome::Fail(e),
+            };
+            let texts = sc::page_texts(&html);
+            let bad: Vec<String> = texts
+                .iter()
+                .filter_map(|t| {
+                    let why = sc::looks_untranslated(t)?;
+                    (!allow.allows(t)).then(|| format!("\"{t}\" ({why})"))
+                })
+                .collect();
+            if !bad.is_empty() {
+                return Outcome::Fail(format!(
+                    "{} English text(s) nobody translated: {}",
+                    bad.len(),
+                    bad.join("; ")
+                ));
+            }
+            said.push_str(&format!(", {} texts read, none English", texts.len()));
+        }
+        Outcome::Pass(said)
+    }
+
+    /// `stand_run`: see [`Action::StandRun`]. The output goes to
+    /// `<step>-stand-run.txt` in the output folder.
+    fn stand_run(&mut self, s: &Step, command: &str, contains: &[String], lacks: &[String]) -> Outcome {
+        let Some(procs) = self.procs.clone() else {
+            return Outcome::Skipped("a command for the stand: this run has none (live)".into());
+        };
+        let (env, wrap) = {
+            let p = procs.lock().unwrap_or_else(|e| e.into_inner());
+            (p.env.clone(), p.wrap.clone())
+        };
+        if env.is_empty() {
+            return Outcome::Skipped("a command for a local stand: this run has none".into());
+        }
+        let log = self.out.join(format!(
+            "{}-stand-run.txt",
+            sc::file_slug(self.step_no, &s.label)
+        ));
+        let mut cmd = if wrap.is_empty() {
+            Command::new("sh")
+        } else {
+            let mut c = Command::new(&wrap[0]);
+            c.args(&wrap[1..]).arg("--").arg("sh");
+            c
+        };
+        cmd.arg("-c")
+            .arg(command)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        if let Some(home) = env.iter().find(|(k, _)| k == "HOME") {
+            cmd.current_dir(&home.1);
+        }
+        self.run_judged(s, cmd, &log, contains, lacks)
+    }
+
+    /// Runs `cmd` (in a process group of its own, output into `log`) until it
+    /// ends or the step's timeout; passes on exit 0 with every text of
+    /// `contains` in the output and none of `lacks`.
+    fn run_judged(
+        &mut self,
+        s: &Step,
+        mut cmd: Command,
+        log: &Path,
+        contains: &[String],
+        lacks: &[String],
+    ) -> Outcome {
+        use std::os::unix::process::CommandExt;
+        let (out, err) = match std::fs::File::create(log).and_then(|f| Ok((f.try_clone()?, f))) {
+            Ok(p) => p,
+            Err(e) => return Outcome::Fail(format!("{}: {e}", log.display())),
+        };
+        let mut child = match cmd
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .process_group(0)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return Outcome::Fail(format!("sh: {e}")),
+        };
+        let t0 = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if t0.elapsed() >= s.timeout => break None,
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => return Outcome::Fail(format!("sh: {e}")),
+            }
+        };
+        if status.is_none() {
+            // Our own child's group, by its pid.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.wait();
+        }
+        let text = std::fs::read(log)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let tail = {
+            let lines: Vec<&str> = text.lines().collect();
+            let t = lines[lines.len().saturating_sub(6)..].join(" | ");
+            if t.is_empty() { "no output".to_string() } else { t }
+        };
+        match status {
+            None => Outcome::Fail(format!(
+                "still running after {:.0} s, stopped: {tail}",
+                s.timeout.as_secs_f64()
+            )),
+            Some(st) if !st.success() => Outcome::Fail(format!(
+                "exit {}: {tail}",
+                st.code().map_or_else(|| "by a signal".to_string(), |c| c.to_string())
+            )),
+            Some(_) => {
+                let missing: Vec<&String> =
+                    contains.iter().filter(|c| !text.contains(c.as_str())).collect();
+                let found: Vec<&String> =
+                    lacks.iter().filter(|l| text.contains(l.as_str())).collect();
+                if missing.is_empty() && found.is_empty() {
+                    Outcome::Pass(format!(
+                        "exit 0 in {:.1} s: {tail}",
+                        t0.elapsed().as_secs_f64()
+                    ))
+                } else if !missing.is_empty() {
+                    Outcome::Fail(format!(
+                        "the output has no \"{}\": {tail}",
+                        missing.iter().map(|m| m.as_str()).collect::<Vec<_>>().join("\", \"")
+                    ))
+                } else {
+                    Outcome::Fail(format!(
+                        "the output has \"{}\": {tail}",
+                        found.iter().map(|m| m.as_str()).collect::<Vec<_>>().join("\", \"")
+                    ))
+                }
+            }
+        }
     }
 
     /// `guest_run`: see [`Action::GuestRun`]. The output goes to
@@ -8689,21 +8920,7 @@ impl Run<'_> {
             let p = Path::new(&home).join(format!(".cache/{}/tessdata", app().id()));
             p.join("eng.traineddata").exists().then_some(p)
         });
-        let installed: Vec<String> = std::fs::read_dir(
-            dir.clone()
-                .unwrap_or_else(|| PathBuf::from("/usr/share/tessdata")),
-        )
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .strip_suffix(".traineddata")
-                        .map(str::to_string)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+        let installed = tesseract_models(dir.as_deref());
         let languages = sc::ocr_languages(&self.language, &installed);
         Ok((tesseract, dir, languages))
     }
@@ -8723,7 +8940,10 @@ impl Run<'_> {
         // The text looked for tells its script: a Latin name read with the
         // window's own model as well comes out in its letters ("SteamOS"
         // read «Зеато$» by rus+eng); English alone reads it.
-        let languages = if sc::latin_only(expected) {
+        // A Latin-script window's own model reads them as well, accents and
+        // all («Configurações»): it stays.
+        let own_latin = sc::latin_script_model(sc::ocr_model(&self.language));
+        let languages = if sc::latin_only(expected) && !own_latin {
             "eng".to_string()
         } else {
             languages
@@ -8791,6 +9011,16 @@ impl Run<'_> {
     /// `tooltip`, an element still cut at the end is hovered: a tool tip with
     /// its whole name lets it pass. The pictures of the cut ones are kept.
     fn full_text(&mut self, s: &Step, target: &Target, min: usize, tooltip: bool) -> Outcome {
+        // The window's own words read with another language's model would
+        // be "cut" everywhere (or whole by luck): no verdict without its model.
+        if let Ok((_, dir, _)) = self.tesseract() {
+            if let Some(model) = sc::ocr_model_missing(&self.language, &tesseract_models(dir.as_deref())) {
+                return Outcome::Skipped(format!(
+                    "no tesseract model \"{model}\" for the window language {}: install it (tesseract-data-{model})",
+                    self.language
+                ));
+            }
+        }
         let slug = sc::file_slug(self.step_no, &s.label);
         let t0 = Instant::now();
         loop {
@@ -11743,5 +11973,80 @@ mod tests {
         assert!(is_descendant(me, me));
         assert!(parent_pid(me).is_some_and(|p| is_descendant(me, p)));
         assert!(!is_descendant(1, me));
+    }
+}
+
+/// The tesseract models installed in `dir` (default: the system's
+/// `/usr/share/tessdata`), by name: `eng`, `rus`, `chi_sim`…
+fn tesseract_models(dir: Option<&Path>) -> Vec<String> {
+    std::fs::read_dir(dir.unwrap_or(Path::new("/usr/share/tessdata")))
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .strip_suffix(".traineddata")
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `path` with every folder that holds one of `hide` replaced by a folder
+/// under `farm` of links to all its OTHER entries: the window finds every
+/// program of the machine but those. Nothing of the machine changes.
+fn hide_programs(path: &str, hide: &[String], farm: &Path) -> Result<String, String> {
+    if hide.is_empty() {
+        return Ok(path.to_string());
+    }
+    let mut out = Vec::new();
+    for (k, dir) in path.split(':').enumerate() {
+        let d = Path::new(dir);
+        if dir.is_empty() || !hide.iter().any(|h| d.join(h).exists()) {
+            out.push(dir.to_string());
+            continue;
+        }
+        let copy = farm.join(k.to_string());
+        std::fs::create_dir_all(&copy).map_err(|e| format!("hide: {}: {e}", copy.display()))?;
+        let entries = std::fs::read_dir(d).map_err(|e| format!("hide: {dir}: {e}"))?;
+        for e in entries.flatten() {
+            let name = e.file_name();
+            if hide.iter().any(|h| name.to_str() == Some(h.as_str())) {
+                continue;
+            }
+            let _ = std::os::unix::fs::symlink(e.path(), copy.join(&name));
+        }
+        out.push(copy.to_string_lossy().into_owned());
+    }
+    Ok(out.join(":"))
+}
+
+#[cfg(test)]
+mod hide_tests {
+    use super::hide_programs;
+
+    #[test]
+    fn a_hidden_program_leaves_the_path_and_the_rest_stays() {
+        let base = std::env::temp_dir().join(format!("brighella-hide-{}", std::process::id()));
+        let bin = base.join("bin");
+        let other = base.join("other");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        for f in ["plasmashell", "kwin", "ls"] {
+            std::fs::write(bin.join(f), "").unwrap();
+        }
+        std::fs::write(other.join("tool"), "").unwrap();
+        let path = format!("{}:{}", bin.display(), other.display());
+        let farm = base.join("farm");
+        assert_eq!(hide_programs(&path, &[], &farm).unwrap(), path);
+        let got = hide_programs(&path, &["plasmashell".into()], &farm).unwrap();
+        let dirs: Vec<&str> = got.split(':').collect();
+        assert_eq!(dirs[1], other.to_str().unwrap(), "a folder without it stays");
+        let copy = std::path::Path::new(dirs[0]);
+        assert!(copy.starts_with(&farm));
+        assert!(!copy.join("plasmashell").exists());
+        assert!(copy.join("kwin").exists() && copy.join("ls").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
