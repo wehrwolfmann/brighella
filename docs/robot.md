@@ -1692,6 +1692,45 @@ host's screenshot after), `#TIMEOUT s`; files the guest posts to
 `$BRIGHELLA_CHANNEL/up/<name>` land in `DIR/up/`. `DIR/stop` ends it. For
 looking around in a guest and for what the robot cannot do yet.
 
+A reboot inside a scenario — image-based systems (rpm-ostree,
+transactional-update, ABRoot, NixOS) finish an install with «Reboot now»,
+and what was installed is only seen on the system that booted it:
+
+```toml
+[[step]]
+do = "reboot"
+label = "boot the new deployment"
+timeout = 300            # down and up again (default 300 s; ostree finalizes on the way down)
+```
+
+* only in a scenario with `[stand] vm` whose machine has a `disk` (a live
+  session forgets everything); never `optional`; with `--no-vm` the step
+  fails — nothing reboots on this machine;
+* the run's disk is then its own layer, `<vm>/brighella/run-disk.qcow2`
+  over the machine's disk (`qemu-img create -b`), instead of `-snapshot`:
+  what the guest wrote survives the boot, the machine's disk is still only
+  read, and the layer is deleted at the end;
+* the guest robot stops after the step (the window closed as at the end of
+  a run) and exits with code 7 and `out/reboot-after`; the host writes an
+  XDG autostart entry that fetches the agent again at the next login, asks
+  the guest for `systemctl reboot` (the session's user through logind,
+  else sudo), waits for QMP's `RESET` within the step's `timeout` (a hard
+  `system_reset` otherwise, `reboot-NN-stuck.png`), then for the desktop as
+  at the first boot (`setup` again; the terminal keys if the agent does not
+  come back by itself in 180 s) and requires a new
+  `/proc/sys/kernel/random/boot_id`;
+* the robot is delivered again and goes on at the next step
+  (`--vm-resume N`) with the window started anew; a package is not
+  installed again;
+* `report.txt` holds every boot under its own heading; the files of the
+  boots before — `boot1-report.txt`, `boot1-collected/`… — stay in `--out`;
+* a polkit window is still never answered — the machine's description lets
+  its test user through polkit (`setup` or the disk itself).
+
+Checked on `~/VMs/steamos` (SteamOS 3.9, UEFI): the window, the reboot, the
+window again on the booted system — about 3.5 min in all (the reboot
+itself, down to a desktop with the agent back: about 90 s).
+
 `--no-vm` runs a `[stand] vm` scenario on this machine's stand (the AppImage
 or `--window` as usual); `--all` does that for every such scenario unless
 `--with-vm` is given — a whole run does not boot machines by itself.

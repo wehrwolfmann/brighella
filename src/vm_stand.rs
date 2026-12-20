@@ -441,10 +441,29 @@ pub fn prepare_uefi_vars(
     Ok(src)
 }
 
+/// The run's throw-away layer over the machine's disk (in the run folder)
+/// when the scenario reboots the machine.
+pub const RUN_DISK: &str = "run-disk.qcow2";
+
 /// The qemu command line (without the binary): user networking only,
 /// nothing forwarded from the host into the guest, the disk read-only
 /// through `-snapshot`, no window.
 pub fn qemu_args(spec: &VmSpec, dir: &Path, run: &Path, label: &str) -> Vec<String> {
+    qemu_args_with(spec, dir, run, label, false)
+}
+
+/// [`qemu_args`]; `layer` — the disk is the run's own layer over the
+/// machine's disk ([`RUN_DISK`], made by [`layer_args`]) instead of
+/// `-snapshot`: a scenario that reboots the machine keeps what the guest
+/// wrote across the boot (an rpm-ostree deployment), and the machine's
+/// disk is still never written.
+pub fn qemu_args_with(
+    spec: &VmSpec,
+    dir: &Path,
+    run: &Path,
+    label: &str,
+    layer: bool,
+) -> Vec<String> {
     let f = |n: &str| dir.join(n).to_string_lossy().into_owned();
     let r = |n: &str| run.join(n).to_string_lossy().into_owned();
     let mut a: Vec<String> = vec![
@@ -484,8 +503,12 @@ pub fn qemu_args(spec: &VmSpec, dir: &Path, run: &Path, label: &str) -> Vec<Stri
     }
     if let Some(d) = &spec.disk {
         a.push("-drive".into());
-        a.push(format!("file={},if=virtio,format=qcow2", f(d)));
-        a.push("-snapshot".into());
+        if layer {
+            a.push(format!("file={},if=virtio,format=qcow2", r(RUN_DISK)));
+        } else {
+            a.push(format!("file={},if=virtio,format=qcow2", f(d)));
+            a.push("-snapshot".into());
+        }
     }
     if let Some(i) = &spec.iso {
         a.push("-drive".into());
@@ -549,6 +572,22 @@ pub fn qemu_args(spec: &VmSpec, dir: &Path, run: &Path, label: &str) -> Vec<Stri
         r("qemu.pid"),
     ]);
     a
+}
+
+/// The `qemu-img` arguments that make the run's layer ([`RUN_DISK`]) over
+/// the machine's disk: writes go into the layer, the disk is only read.
+pub fn layer_args(dir: &Path, run: &Path, disk: &str) -> Vec<String> {
+    vec![
+        "create".into(),
+        "-q".into(),
+        "-f".into(),
+        "qcow2".into(),
+        "-b".into(),
+        dir.join(disk).to_string_lossy().into_owned(),
+        "-F".into(),
+        "qcow2".into(),
+        run.join(RUN_DISK).to_string_lossy().into_owned(),
+    ]
 }
 
 /// Whether a running qemu (its argv and working folder) uses this machine:
@@ -885,6 +924,16 @@ struct Qmp {
     /// The machine's VNC socket (next to QMP's): the picture when QMP has
     /// none (a GL device shown through egl-headless).
     vnc: PathBuf,
+    /// The names of the events read between answers (`RESET`, `SHUTDOWN`),
+    /// oldest first, until [`Qmp::take_events`].
+    events: Vec<String>,
+}
+
+/// The name of a QMP event line (`{"event": "RESET", …}`), `None` for an
+/// answer.
+pub fn qmp_event(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    v.get("event")?.as_str().map(str::to_string)
 }
 
 /// One full frame from a qemu VNC socket (RFB 3.8, no authentication, raw
@@ -991,6 +1040,7 @@ impl Qmp {
             w: s,
             size,
             vnc: sock.with_file_name("vnc.sock"),
+            events: Vec::new(),
         };
         let mut greeting = String::new();
         q.r.read_line(&mut greeting).map_err(|e| e.to_string())?;
@@ -1016,6 +1066,10 @@ impl Qmp {
             {
                 return Err(format!("qmp {name}: the connection closed"));
             }
+            if let Some(e) = qmp_event(&l) {
+                self.events.push(e);
+                continue;
+            }
             if l.contains("\"return\"") {
                 return Ok(l);
             }
@@ -1023,6 +1077,13 @@ impl Qmp {
                 return Err(format!("qmp {name}: {}", l.trim()));
             }
         }
+    }
+
+    /// The events read so far (and forgets them); a `query-status` first
+    /// reads what came since the last command.
+    fn take_events(&mut self) -> Result<Vec<String>, String> {
+        self.cmd("query-status", "{}")?;
+        Ok(std::mem::take(&mut self.events))
     }
 
     /// The screen into a PNG. A 3D GPU drawn through egl-headless leaves
@@ -1446,6 +1507,16 @@ impl Channel {
         self.st.0.lock().is_ok_and(|g| g.last_poll.is_some())
     }
 
+    /// The machine rebooted: the agent of the boot before is gone, a new
+    /// one must call (commands never fetched are dropped with it).
+    fn forget_agent(&self) {
+        if let Ok(mut g) = self.st.0.lock() {
+            g.last_poll = None;
+            g.queue.clear();
+            g.outputs.clear();
+        }
+    }
+
     fn offer(&self, name: &str, path: &Path) {
         if let Ok(mut g) = self.st.0.lock() {
             g.files.insert(name.to_string(), path.to_path_buf());
@@ -1538,6 +1609,9 @@ pub struct VmRun<'a> {
     /// How long a busy machine is waited for.
     pub wait: Duration,
     pub update_golden: bool,
+    /// The scenario's `reboot` steps: their numbers and timeouts. With any
+    /// the disk is the run's own layer ([`RUN_DISK`]), not `-snapshot`.
+    pub reboots: Vec<(usize, Duration)>,
     /// The guest robot runs as root (a real login, `login:` sessions).
     pub as_root: bool,
 }
@@ -1785,24 +1859,60 @@ pub fn run(r: &VmRun) -> Result<(String, i32), String> {
         robot.display()
     ));
 
-    let mut m = match launch(r.vm, &dir, &spec, &files, r.wait, &mut log)? {
+    if !r.reboots.is_empty() && spec.disk.is_none() {
+        return Err(format!(
+            "the scenario reboots the machine, but \"{}\" has no disk (a live session forgets everything at a reboot)",
+            r.vm
+        ));
+    }
+    let mut m = match launch(
+        r.vm,
+        &dir,
+        &spec,
+        &files,
+        r.wait,
+        !r.reboots.is_empty(),
+        &mut log,
+    )? {
         Launch::Up(m) => m,
         Launch::Skip(why) => return skipped(why, &log),
     };
+    // Every boot's guest report, and after which step it rebooted.
+    let mut boots: Vec<(String, usize)> = Vec::new();
     let result = bring_up(&spec, &dir, r.out, &mut m, &mut log).and_then(|()| {
-        drive(
-            r,
-            &spec,
-            &m.run_dir,
-            &mut m.chan,
-            m.vm.qmp.as_mut(),
-            &mut log,
-            &robot,
-            &app_file,
-            &app_name,
-            is_package,
-            m.pkg.as_ref(),
-        )
+        let mut resume = None;
+        loop {
+            let (rep, code) = drive(
+                r,
+                &spec,
+                &m.run_dir,
+                &mut m.chan,
+                m.vm.qmp.as_mut(),
+                &mut log,
+                &robot,
+                &app_file,
+                &app_name,
+                is_package,
+                m.pkg.as_ref(),
+                resume,
+            )?;
+            if code != crate::scenario::REBOOT_CODE {
+                break Ok((rep, code));
+            }
+            let mark_file = r.out.join(crate::scenario::REBOOT_MARK_FILE);
+            let mark = std::fs::read_to_string(&mark_file).ok();
+            let _ = std::fs::remove_file(&mark_file);
+            let (n, timeout) = reboot_step(mark.as_deref(), &r.reboots, resume)?;
+            keep_boot_files(r.out, boots.len() + 1);
+            boots.push((rep, n));
+            log.line(&format!(
+                "boot {}: the guest robot stopped at the reboot step {n} (boot{}-report.txt)",
+                boots.len(),
+                boots.len()
+            ));
+            reboot(&spec, &dir, r.out, &mut m, &mut log, n, timeout)?;
+            resume = Some(n);
+        }
     });
     // The last look before the machine goes down.
     if let Some(q) = &mut m.vm.qmp {
@@ -1813,9 +1923,11 @@ pub fn run(r: &VmRun) -> Result<(String, i32), String> {
         }
     }
     drop(m);
+    // The layer holds what the guest wrote (a whole image after a rebase).
+    let _ = std::fs::remove_file(dir.join(RUN_DIR).join(RUN_DISK));
     log.line("the machine is down");
     let (guest_report, code) = match result {
-        Ok(v) => v,
+        Ok((last, code)) => (boots_report(&boots, &last), code),
         Err(e) => {
             log.line(&format!("FAILED: {e}"));
             let mut rep = format!(
@@ -1826,6 +1938,13 @@ pub fn run(r: &VmRun) -> Result<(String, i32), String> {
             );
             for l in &log.lines {
                 let _ = writeln!(rep, "{l}");
+            }
+            if !boots.is_empty() {
+                rep.push('\n');
+                rep.push_str(&boots_report(
+                    &boots,
+                    "(the robot did not run in this boot)\n",
+                ));
             }
             return Ok((rep, 1));
         }
@@ -1850,6 +1969,9 @@ struct Booted {
     chan: Channel,
     /// The host's package cache, while the guest can reach it.
     pkg: Option<crate::pkg_cache::Ready>,
+    /// After a reboot the agent comes back by itself (an autostart entry):
+    /// it is waited for before the terminal keys are tried.
+    agent_returns: bool,
     _lock: std::fs::File,
 }
 
@@ -1859,12 +1981,14 @@ enum Launch {
 }
 
 /// Takes the machine and starts our qemu on it (up to its QMP).
+#[allow(clippy::too_many_arguments)]
 fn launch(
     name: &str,
     dir: &Path,
     spec: &VmSpec,
     files: &[PathBuf],
     wait: Duration,
+    layer: bool,
     log: &mut Log,
 ) -> Result<Launch, String> {
     let qemu = std::env::var_os("PATH")
@@ -1941,7 +2065,24 @@ fn launch(
         let src = prepare_uefi_vars(dir, &run_dir, ovmf_code().as_deref())?;
         log.line(&format!("UEFI: variables from {}", src.display()));
     }
-    let args = qemu_args(spec, dir, &run_dir, name);
+    let layer = layer && spec.disk.is_some();
+    if let (true, Some(d)) = (layer, &spec.disk) {
+        let st = Command::new("qemu-img")
+            .args(layer_args(dir, &run_dir, d))
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("qemu-img: {e}"))?;
+        if !st.status.success() {
+            return Err(format!(
+                "qemu-img create (the run's layer over {d}): {}",
+                String::from_utf8_lossy(&st.stderr).trim()
+            ));
+        }
+        log.line(&format!(
+            "disk: {d} under the run's own layer {RUN_DISK} (the scenario reboots; the disk is not written)"
+        ));
+    }
+    let args = qemu_args_with(spec, dir, &run_dir, name, layer);
     let qlog = std::fs::File::create(run_dir.join("qemu.log")).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&qemu);
     cmd.args(&args)
@@ -1983,6 +2124,7 @@ fn launch(
         vm,
         chan,
         pkg: cache,
+        agent_returns: false,
         _lock: lock,
     })))
 }
@@ -2051,7 +2193,7 @@ pub fn console(name: &str, out: &Path, wait: Duration, hours: u64) -> Result<i32
         .flatten()
         .map(|f| dir.join(f))
         .collect();
-    let mut m = match launch(name, &dir, &spec, &files, wait, &mut log)? {
+    let mut m = match launch(name, &dir, &spec, &files, wait, false, &mut log)? {
         Launch::Up(m) => m,
         Launch::Skip(why) => {
             log.line(&format!("SKIPPED: {why}"));
@@ -2232,6 +2374,17 @@ fn bring_up(
     // The agent: a terminal, one typed line; again while the boot time lasts
     // (at least two minutes more: a blind boot used all of it).
     let deadline = deadline.max(Instant::now() + Duration::from_secs(120));
+    if m.agent_returns {
+        let by_itself = Instant::now() + Duration::from_secs(180);
+        while !chan.agent_seen() && Instant::now() < by_itself.min(deadline) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if chan.agent_seen() {
+            log.line("the agent came back by itself (autostart)");
+        } else {
+            log.line("the agent did not come back by itself in 180 s: the terminal keys");
+        }
+    }
     let mut tries = 0;
     while !chan.agent_seen() {
         if Instant::now() >= deadline || tries >= 5 {
@@ -2403,6 +2556,220 @@ fn bring_up(
     Ok(())
 }
 
+/// The guest's XDG autostart entry that brings the agent back after a
+/// reboot (under the guest HOME).
+pub const AGENT_AUTOSTART: &str = ".config/autostart/brighella-agent.desktop";
+
+/// The guest script, written before a reboot, that makes the agent come
+/// back by itself at the next login: an XDG autostart entry (Plasma, GNOME,
+/// Cinnamon, Xfce… start it in the session, with its display and buses)
+/// running `~/brighella/agent-again.sh`, which fetches the agent from the
+/// channel as the typed line does — the network may come up a little later
+/// than the session. The desktop after the reboot may be another one (an
+/// image switched from KDE to GNOME), whose terminal keys the machine's
+/// description does not know; those keys stay the fallback.
+pub fn agent_autostart_script(port: u16) -> String {
+    format!(
+        "set -e; mkdir -p \"$HOME/{GUEST_DIR}\" \"$HOME/.config/autostart\"\n\
+         cat > \"$HOME/{GUEST_DIR}/agent-again.sh\" <<'BRIGHELLA_EOF'\n\
+         #!/bin/bash\n\
+         for i in $(seq 90); do a=$(curl -sf --max-time 5 http://10.0.2.2:{port}/a) && break; sleep 2; done\n\
+         [ -n \"$a\" ] && setsid bash -c \"$a\" >/dev/null 2>&1 < /dev/null &\n\
+         BRIGHELLA_EOF\n\
+         chmod +x \"$HOME/{GUEST_DIR}/agent-again.sh\"\n\
+         printf '[Desktop Entry]\\nType=Application\\nName=Brighella agent\\nExec=/bin/bash %s/{GUEST_DIR}/agent-again.sh\\nNoDisplay=true\\nX-GNOME-Autostart-enabled=true\\nX-KDE-autostart-phase=2\\n' \"$HOME\" > \"$HOME/{AGENT_AUTOSTART}\"\n\
+         echo autostart ready\n"
+    )
+}
+
+/// The guest's boot id (`/proc/sys/kernel/random/boot_id`): a new one
+/// proves the machine booted again.
+fn boot_id(chan: &mut Channel) -> Result<String, String> {
+    let (o, code) = chan.exec(
+        "cat /proc/sys/kernel/random/boot_id",
+        Duration::from_secs(30),
+    )?;
+    let id = o.trim().to_string();
+    if code != 0 || id.len() < 32 {
+        return Err(format!("the guest's boot id: {}", o.trim()));
+    }
+    Ok(id)
+}
+
+/// Whether the events QMP read say the guest restarted: a guest reboot is a
+/// `RESET` (qemu keeps running: no `-no-reboot`).
+pub fn guest_restarted(events: &[String]) -> bool {
+    events.iter().any(|e| e == "RESET")
+}
+
+/// The `reboot` step's host side: the agent is made to come back by itself
+/// ([`agent_autostart_script`]), the guest is asked for `systemctl reboot`;
+/// once QMP says it reset (within `timeout`, else a hard `system_reset`)
+/// the desktop is waited for again ([`bring_up`]: the agent, `setup`) and
+/// a new boot id is required. Returns the boot ids before and after.
+fn reboot(
+    spec: &VmSpec,
+    dir: &Path,
+    out: &Path,
+    m: &mut Booted,
+    log: &mut Log,
+    step: usize,
+    timeout: Duration,
+) -> Result<(String, String), String> {
+    let before = boot_id(&mut m.chan)?;
+    let (o, code) = m.chan.exec(
+        &agent_autostart_script(m.chan.port),
+        Duration::from_secs(60),
+    )?;
+    if code != 0 {
+        log.line(&format!(
+            "reboot: the agent's autostart entry was not written ({code}): {}; the terminal keys bring it back",
+            o.trim()
+        ));
+    }
+    {
+        let q = m.vm.qmp.as_mut().ok_or("no QMP")?;
+        q.take_events()?;
+    }
+    // Answered at once; the reboot starts two seconds later. The session's user
+    // may reboot through logind (polkit allows the active session); sudo else.
+    let (o, code) = m.chan.exec(
+        &format!(
+            "{AS_ROOT} (sleep 2; systemctl reboot || s systemctl reboot) >/dev/null 2>&1 < /dev/null & echo asked"
+        ),
+        Duration::from_secs(60),
+    )?;
+    let q = m.vm.qmp.as_mut().ok_or("no QMP")?;
+    if code != 0 || !o.contains("asked") {
+        log.line(&format!(
+            "reboot after step {step}: the guest refused systemctl reboot ({code}): {}; a hard reset",
+            o.trim()
+        ));
+        q.cmd("system_reset", "{}")?;
+    } else {
+        log.line(&format!(
+            "reboot after step {step}: the guest runs systemctl reboot (boot {before}); waiting up to {} s for it to restart",
+            timeout.as_secs()
+        ));
+    }
+    let end = Instant::now() + timeout;
+    let mut reset = false;
+    while Instant::now() < end {
+        if let Ok(Some(st)) = m.vm.child.try_wait() {
+            return Err(format!(
+                "qemu ended during the reboot ({st}): the machine powered off instead of restarting"
+            ));
+        }
+        if guest_restarted(&q.take_events()?) {
+            reset = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    if reset {
+        log.line("the guest restarted (QMP RESET)");
+    } else {
+        let shot = m.run_dir.join("reboot-stuck.png");
+        let _ = q.screendump(&shot);
+        let _ = std::fs::copy(&shot, out.join(format!("reboot-{step:02}-stuck.png")));
+        log.line(&format!(
+            "the guest did not restart in {} s (reboot-{step:02}-stuck.png): a hard reset (system_reset)",
+            timeout.as_secs()
+        ));
+        q.cmd("system_reset", "{}")?;
+    }
+    m.chan.forget_agent();
+    m.agent_returns = true;
+    let up = bring_up(spec, dir, out, m, log);
+    m.agent_returns = false;
+    up.map_err(|e| format!("after the reboot at step {step}: {e}"))?;
+    let after = boot_id(&mut m.chan)?;
+    if after == before {
+        return Err(format!(
+            "after the reboot at step {step} the guest has the same boot id {before}: it did not boot again"
+        ));
+    }
+    // One agent per session: the entry is written again before the next reboot.
+    let _ = m.chan.exec(
+        &format!("rm -f \"$HOME/{AGENT_AUTOSTART}\""),
+        Duration::from_secs(30),
+    );
+    log.line(&format!("the machine booted again (boot {after})"));
+    Ok((before, after))
+}
+
+/// The guest reports of a run that rebooted, one after another under a
+/// heading per boot; with no reboot the report as it is.
+pub fn boots_report(boots: &[(String, usize)], last: &str) -> String {
+    if boots.is_empty() {
+        return last.to_string();
+    }
+    let mut out = String::new();
+    for (i, (rep, n)) in boots.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "======== boot {} (until the reboot after step {n}; boot{}-report.txt) ========",
+            i + 1,
+            i + 1
+        );
+        out.push_str(rep);
+        out.push('\n');
+    }
+    let (_, n) = boots[boots.len() - 1];
+    let _ = writeln!(
+        out,
+        "======== boot {} (after the reboot at step {n}) ========",
+        boots.len() + 1
+    );
+    out.push_str(last);
+    out
+}
+
+/// The files of one boot's guest output renamed before the next boot's
+/// output comes into the same folder: `report.txt` → `boot1-report.txt`…
+pub const BOOT_FILES: [&str; 5] = [
+    "report.txt",
+    "journal.txt",
+    "guest-robot.txt",
+    "vm-setup.log",
+    "collected",
+];
+
+fn keep_boot_files(out: &Path, boot: usize) {
+    for f in BOOT_FILES {
+        let from = out.join(f);
+        if from.exists() {
+            let _ = std::fs::rename(&from, out.join(format!("boot{boot}-{f}")));
+        }
+    }
+}
+
+/// The step a guest robot that ended with [`crate::scenario::REBOOT_CODE`]
+/// reboots after (its [`crate::scenario::REBOOT_MARK_FILE`]), checked: one
+/// of the scenario's `reboot` steps, past the step it resumed from.
+pub fn reboot_step(
+    mark: Option<&str>,
+    reboots: &[(usize, Duration)],
+    resumed: Option<usize>,
+) -> Result<(usize, Duration), String> {
+    let n: usize = mark
+        .and_then(|m| m.trim().parse().ok())
+        .ok_or("the guest robot asked for a reboot without saying after which step")?;
+    if resumed.is_some_and(|r| n <= r) {
+        return Err(format!(
+            "the guest robot asked for a reboot at step {n} again (it resumed after step {})",
+            resumed.unwrap_or_default()
+        ));
+    }
+    reboots
+        .iter()
+        .find(|(s, _)| *s == n)
+        .copied()
+        .ok_or_else(|| {
+            format!("the guest robot asked for a reboot after step {n}, which is not a reboot step")
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drive(
     r: &VmRun,
@@ -2416,6 +2783,7 @@ fn drive(
     app_name: &str,
     is_package: bool,
     cache: Option<&crate::pkg_cache::Ready>,
+    resume: Option<usize>,
 ) -> Result<(String, i32), String> {
     let command_time = command_time(cache);
     // Delivery, each file checked by its sum.
@@ -2462,7 +2830,13 @@ fn drive(
             .map(|(n, _)| format!(", {n}"))
             .collect::<String>()
     ));
-    let window = if is_package {
+    let window = if is_package && resume.is_some() {
+        log.line("the package was installed before the reboot");
+        r.deliver.and_then(|d| d.run.clone()).unwrap_or_else(|| {
+            let a = crate::app::app();
+            format!("/usr/lib/{}/{}", a.id(), a.window_exe())
+        })
+    } else if is_package {
         let tpl = spec
             .install_package
             .as_deref()
@@ -2511,7 +2885,13 @@ fn drive(
     if r.update_golden {
         robot_cmd.push_str(" --update-golden");
     }
-    log.line("the robot runs in the guest");
+    if let Some(n) = resume {
+        let _ = write!(robot_cmd, " --vm-resume {n}");
+    }
+    log.line(&match resume {
+        Some(n) => format!("the robot runs in the guest again, from step {}", n + 1),
+        None => "the robot runs in the guest".to_string(),
+    });
     if r.as_root {
         robot_cmd = format!(
             "{robot_cmd}; c=$?; $S chown -R \"$(id -u):$(id -g)\" \"$HOME/{GUEST_DIR}/out\"; exit $c"
@@ -2609,6 +2989,88 @@ install_package = "sudo apt-get install -y {file}"
         let tpl = LMDE.replace("{file}", "pkg");
         assert!(parse_spec(&tpl).unwrap_err().contains("{file}"));
         assert!(parse_spec(&format!("{LMDE}qemu = \"-hostfwd\"\n")).is_err());
+    }
+
+    #[test]
+    fn a_rebooting_run_writes_into_its_own_layer_never_the_disk() {
+        let s = parse_spec(LMDE).unwrap();
+        let (dir, run) = (Path::new("/v/x"), Path::new("/v/x/brighella"));
+        let plain = qemu_args(&s, dir, run, "x").join(" ");
+        assert!(plain.contains("file=/v/x/disk.qcow2,if=virtio") && plain.contains("-snapshot"));
+        let layered = qemu_args_with(&s, dir, run, "x", true).join(" ");
+        assert!(
+            layered.contains("file=/v/x/brighella/run-disk.qcow2,if=virtio"),
+            "{layered}"
+        );
+        assert!(!layered.contains("file=/v/x/disk.qcow2"), "{layered}");
+        let img = layer_args(dir, run, "disk.qcow2").join(" ");
+        assert_eq!(
+            img,
+            "create -q -f qcow2 -b /v/x/disk.qcow2 -F qcow2 /v/x/brighella/run-disk.qcow2"
+        );
+    }
+
+    #[test]
+    fn a_guest_reset_is_told_by_the_qmp_event() {
+        assert_eq!(
+            qmp_event(
+                r#"{"timestamp": {"seconds": 1}, "event": "RESET", "data": {"guest": true}}"#
+            ),
+            Some("RESET".into())
+        );
+        assert_eq!(qmp_event(r#"{"return": {}}"#), None);
+        assert_eq!(qmp_event("not json"), None);
+        assert!(guest_restarted(&["SHUTDOWN".into(), "RESET".into()]));
+        // A powered-off guest is no reboot.
+        assert!(!guest_restarted(&["SHUTDOWN".into(), "STOP".into()]));
+        assert!(!guest_restarted(&[]));
+    }
+
+    #[test]
+    fn the_reboot_mark_names_a_reboot_step_past_the_last_one() {
+        let steps = [(3, Duration::from_secs(300)), (7, Duration::from_secs(600))];
+        assert_eq!(reboot_step(Some("3\n"), &steps, None), Ok(steps[0]));
+        assert_eq!(reboot_step(Some("7"), &steps, Some(3)), Ok(steps[1]));
+        assert!(reboot_step(None, &steps, None)
+            .unwrap_err()
+            .contains("without saying"));
+        assert!(reboot_step(Some("x"), &steps, None).is_err());
+        assert!(reboot_step(Some("5"), &steps, None)
+            .unwrap_err()
+            .contains("not a reboot step"));
+        // The same reboot again after resuming from it: no endless loop.
+        assert!(reboot_step(Some("3"), &steps, Some(3))
+            .unwrap_err()
+            .contains("again"));
+    }
+
+    #[test]
+    fn every_boot_has_its_part_of_the_report() {
+        assert_eq!(boots_report(&[], "only\n"), "only\n");
+        let r = boots_report(&[("first\n".into(), 3), ("second\n".into(), 7)], "third\n");
+        let b1 = r
+            .find("boot 1 (until the reboot after step 3; boot1-report.txt)")
+            .unwrap();
+        let b2 = r
+            .find("boot 2 (until the reboot after step 7; boot2-report.txt)")
+            .unwrap();
+        let b3 = r.find("boot 3 (after the reboot at step 7)").unwrap();
+        assert!(b1 < r.find("first").unwrap() && r.find("first").unwrap() < b2);
+        assert!(b2 < r.find("second").unwrap() && r.find("second").unwrap() < b3);
+        assert!(r.ends_with("third\n"));
+    }
+
+    #[test]
+    fn the_agent_comes_back_by_itself_after_the_reboot() {
+        let s = agent_autostart_script(41234);
+        assert!(s.contains("http://10.0.2.2:41234/a"), "{s}");
+        assert!(
+            s.contains(AGENT_AUTOSTART.trim_start_matches(".config/")) || s.contains("autostart")
+        );
+        assert!(s.contains("[Desktop Entry]") && s.contains("Exec=/bin/bash"));
+        // It waits for the network instead of failing at once.
+        assert!(s.contains("seq 90") && s.contains("sleep 2"));
+        assert!(s.trim_end().ends_with("echo autostart ready"));
     }
 
     #[test]
