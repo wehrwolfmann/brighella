@@ -2383,7 +2383,7 @@ platform members missing from the table, and one row per jar.
 Some checks of Arlecchino are not a game's port: the length of sounds and the
 player events in midp-rt and in a port, a change of midp-rt replayed over the
 recordings of many games, the Windows build's sound DLLs. Each is a `[[suite]]`
-of the corpus file, and `brighella j2me-check --suite [NAME…] [--out DIR]` runs
+of the corpus file, and `brighella j2me-check --suite [NAME…] [--out DIR] [--update-recordings]` runs
 them (all, or the named ones) the same way every time:
 
 ```toml
@@ -2415,6 +2415,17 @@ samples = ["~/…/a.mp3", "~/…/b.amr"]
 * `replay-list`: a recording that does not replay with the midp-rt under test
   is replayed with the baseline; failing there too it is `OLD` (a stalled
   recording, not this change's), otherwise `NEW` — a failure.
+  `--update-recordings` records such a recording again: the midp-rt under
+  test replays its events once more (`arlecchino replay --hashes-out`), the
+  frames it drew replace the recorded ones (events, stores, screen, jar and
+  the rest kept; `meta` gains `jvm_math: fdlibm` and `rerecorded`), and the
+  new file must match in two independent replays — only then the old one
+  goes next to it as `<name>.before-<date>.json` and the new one takes its
+  place (`REC` in the summary, listed under "Re-recorded"). A recording
+  whose re-recording does not match twice is left as it was and stays
+  `NEW`: a runtime that draws differently from run to run is a defect, not
+  a recording to replace. Use it after a deliberate change of what midp-rt
+  draws (Math.sin & co. by fdlibm), never to silence a regression.
 * `wine-media`: `media selftest` under Wine must pass, and `media convert` of
   every sample must give the same bytes as the Linux build's (`arlecchino`
   of the suite, else `[tools]`). Give it a release build with its own `lib/`:

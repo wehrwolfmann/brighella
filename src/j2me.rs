@@ -2881,7 +2881,7 @@ usage: <robot> j2me-check [--config FILE] [--game NAME]… [--no-gate] [--no-nam
        <robot> j2me-check [--config FILE] --scout-catalog CATALOG.tsv --jar-dir DIR [--out DIR]
        <robot> j2me-check [--config FILE] --texts (--scout JAR… | --scout-catalog … --jar-dir DIR) [--out DIR]
        <robot> j2me-check [--config FILE] --scout-summary DIR
-       <robot> j2me-check [--config FILE] --suite [NAME…] [--out DIR]";
+       <robot> j2me-check [--config FILE] --suite [NAME…] [--out DIR] [--update-recordings]";
 
 struct Opts {
     config: PathBuf,
@@ -2897,6 +2897,9 @@ struct Opts {
     texts: bool,
     suite: bool,
     suites: Vec<String>,
+    /// `--suite --update-recordings`: a replay-list recording that no longer
+    /// replays is recorded again (see `j2me_suite`).
+    update_recordings: bool,
     audits: bool,
 }
 
@@ -2915,6 +2918,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         texts: false,
         suite: false,
         suites: Vec::new(),
+        update_recordings: false,
         audits: false,
     };
     let mut it = args.iter().peekable();
@@ -2931,6 +2935,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--audits" => o.audits = true,
             "--scout" => scouting = true,
             "--suite" => o.suite = true,
+            "--update-recordings" => o.update_recordings = true,
             "--scout-catalog" => o.catalog = Some(expand(&value(a)?)),
             "--jar-dir" => o.jar_dir = Some(expand(&value(a)?)),
             "--scout-summary" => o.summary = Some(expand(&value(a)?)),
@@ -2943,6 +2948,9 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     }
     if scouting && o.scout.is_empty() {
         return Err("--scout: give one or more jars".into());
+    }
+    if o.update_recordings && !o.suite {
+        return Err("--update-recordings goes with --suite".into());
     }
     if o.catalog.is_some() != o.jar_dir.is_some() {
         return Err("--scout-catalog needs --jar-dir (and the other way round)".into());
@@ -3225,7 +3233,7 @@ fn audit_corpus(cfg: &Config, only: &[String]) -> Result<i32, String> {
 fn run(o: &Opts) -> Result<i32, String> {
     if o.suite {
         let cfg = load_config(o, true)?;
-        return crate::j2me_suite::run(&cfg, &o.suites, o.out.as_deref());
+        return crate::j2me_suite::run(&cfg, &o.suites, o.out.as_deref(), o.update_recordings);
     }
     if let Some(dir) = &o.summary {
         let mut scouts = Vec::new();
