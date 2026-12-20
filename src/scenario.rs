@@ -733,6 +733,12 @@ pub struct StandConfig {
     /// `os-release`.
     #[serde(default)]
     pub vm: Option<String>,
+    /// `vm_only = true`: the scenario means something only in its machine
+    /// (it installs or removes system packages, or needs the guest's
+    /// repositories), so `--no-vm` and `--all` without `--with-vm` skip it
+    /// instead of running it on this machine's stand.
+    #[serde(default)]
+    pub vm_only: bool,
     /// What goes into the machine (`[stand.deliver]`): the application as an
     /// AppImage or a package, and the guest files brought back.
     #[serde(default)]
@@ -1251,6 +1257,11 @@ fn check_stand_system(stand: &StandConfig) -> Result<(), String> {
         return Err(
             "scenario: [stand] warnings_allow without warnings = \"fail\" or \"report\""
                 .to_string(),
+        );
+    }
+    if stand.vm_only && stand.vm.is_none() {
+        return Err(
+            "scenario: [stand] vm_only without [stand] vm: no machine to run in".to_string(),
         );
     }
     crate::vm_stand::check_stand(
@@ -2793,7 +2804,9 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
     };
     for h in &raw.stand.hide {
         if h.is_empty() || h.contains('/') || h == "." || h == ".." {
-            return Err(format!("[stand] hide: \"{h}\" is not a program name (no slash)"));
+            return Err(format!(
+                "[stand] hide: \"{h}\" is not a program name (no slash)"
+            ));
         }
     }
     for sh in &raw.stand.share {
@@ -3923,9 +3936,14 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             return Err(format!("step {n} ({}): menu is only for tray", r.kind));
         }
         if !matches!(action, Action::Fetch { .. }) && (r.url.is_some() || r.untranslated) {
-            return Err(format!("step {n} ({}): url and untranslated are only for fetch", r.kind));
+            return Err(format!(
+                "step {n} ({}): url and untranslated are only for fetch",
+                r.kind
+            ));
         }
-        if !matches!(action, Action::GuestRun { .. } | Action::StandRun { .. }) && r.command.is_some() {
+        if !matches!(action, Action::GuestRun { .. } | Action::StandRun { .. })
+            && r.command.is_some()
+        {
             return Err(format!(
                 "step {n} ({}): command is only for guest_run and stand_run",
                 r.kind
@@ -4476,7 +4494,11 @@ fn default_label(a: &Action) -> String {
         Action::StandRun { command, .. } => {
             let line = command.lines().next().unwrap_or_default();
             let short: String = line.chars().take(60).collect();
-            let more = if short.len() < command.trim_end().len() { "…" } else { "" };
+            let more = if short.len() < command.trim_end().len() {
+                "…"
+            } else {
+                ""
+            };
             format!("on the stand: {short}{more}")
         }
         Action::Fetch { url, .. } => format!("the page {url}"),
@@ -7230,7 +7252,9 @@ pub fn page_texts(html: &str) -> Vec<String> {
                 "hellip" => Some('…'),
                 "laquo" => Some('«'),
                 "raquo" => Some('»'),
-                e if e.starts_with("#x") => u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32),
+                e if e.starts_with("#x") => u32::from_str_radix(&e[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32),
                 e if e.starts_with('#') => e[1..].parse().ok().and_then(char::from_u32),
                 _ => None,
             };
@@ -7266,7 +7290,11 @@ pub fn page_texts(html: &str) -> Vec<String> {
                 let body = &v[1..];
                 return body.find(q).map(|e| body[..e].to_string());
             }
-            return Some(v.split(|c: char| c.is_whitespace() || c == '>').next()?.to_string());
+            return Some(
+                v.split(|c: char| c.is_whitespace() || c == '>')
+                    .next()?
+                    .to_string(),
+            );
         }
         None
     }
@@ -7324,9 +7352,17 @@ pub fn page_texts(html: &str) -> Vec<String> {
             }
         }
         if name == "meta" {
-            let key = attr(tag, "name").or_else(|| attr(tag, "property")).unwrap_or_default();
-            if ["description", "og:title", "og:description", "twitter:title", "twitter:description"]
-                .contains(&key.as_str())
+            let key = attr(tag, "name")
+                .or_else(|| attr(tag, "property"))
+                .unwrap_or_default();
+            if [
+                "description",
+                "og:title",
+                "og:description",
+                "twitter:title",
+                "twitter:description",
+            ]
+            .contains(&key.as_str())
             {
                 if let Some(v) = attr(tag, "content") {
                     push(v);
@@ -10694,7 +10730,11 @@ message = "window borders are returned separately"
         let (_, bad) = check_ink(&[line("en", (1303, 506, 14, 24))], &cards, INK_SLACK);
         assert!(bad.is_empty(), "{bad:?}");
         // Without the picture around it the same ink is drawn past the label.
-        let bare: Vec<_> = items.iter().filter(|i| i.name != "Open large view").cloned().collect();
+        let bare: Vec<_> = items
+            .iter()
+            .filter(|i| i.name != "Open large view")
+            .cloned()
+            .collect();
         let cards = laid_cards(&bare, &role("list item"), None);
         let (_, bad) = check_ink(&[line("en", (1303, 506, 14, 24))], &cards, INK_SLACK);
         assert_eq!(bad.len(), 1, "{bad:?}");
@@ -12401,6 +12441,15 @@ mod stand_system_tests {
     }
 
     #[test]
+    fn vm_only_needs_its_machine() {
+        let s = stand("vm = \"aeon\"\nvm_only = true\n").unwrap();
+        assert!(s.stand.vm_only);
+        assert!(!stand("vm = \"aeon\"\n").unwrap().stand.vm_only);
+        let e = stand("vm_only = true\n").unwrap_err();
+        assert!(e.contains("vm_only without [stand] vm"), "{e}");
+    }
+
+    #[test]
     fn a_known_distro_gives_its_os_release() {
         let s = stand("distro = \"lmde\"\n").unwrap();
         let text = s.stand.os_release_text().unwrap();
@@ -12754,18 +12803,39 @@ mod stand_system_tests {
         assert!(!mixed_script("Шпалери"));
         assert!(!mixed_script("HD Wallpapers"));
         let reads = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(whole_by_words("Шпалери HD", &reads(&["Ш Шпалери НО", "Ш Wnanepu HD"])));
-        assert!(whole_by_words("GTK-теми", &reads(&["® сткК-теми", "Ф GTK-Temmn"])));
-        assert!(whole_by_words("GTK-теми", &reads(&["Ф GTK-Ttemmn", "Ф GTK-Ttemmn", "Ф СстТкК-теми"])));
+        assert!(whole_by_words(
+            "Шпалери HD",
+            &reads(&["Ш Шпалери НО", "Ш Wnanepu HD"])
+        ));
+        assert!(whole_by_words(
+            "GTK-теми",
+            &reads(&["® сткК-теми", "Ф GTK-Temmn"])
+        ));
+        assert!(whole_by_words(
+            "GTK-теми",
+            &reads(&["Ф GTK-Ttemmn", "Ф GTK-Ttemmn", "Ф СстТкК-теми"])
+        ));
         // The tail is gone in every read: cut.
-        assert!(!whole_by_words("Шпалери HD", &reads(&["Ш Шпалери", "Ш Wnanepu"])));
-        assert!(!whole_by_words("Шпалери HD", &reads(&["Шпалери H…", "Wnanepu H…"])));
+        assert!(!whole_by_words(
+            "Шпалери HD",
+            &reads(&["Ш Шпалери", "Ш Wnanepu"])
+        ));
+        assert!(!whole_by_words(
+            "Шпалери HD",
+            &reads(&["Шпалери H…", "Wnanepu H…"])
+        ));
     }
 
     #[test]
     fn a_word_other_languages_share_does_not_make_a_phrase_english() {
-        assert_eq!(looks_untranslated("Video abspielen: Der Reiter „Desktops“ in Bewegung"), None);
-        assert_eq!(looks_untranslated("Riproduci il video: la scheda Steam in movimento"), None);
+        assert_eq!(
+            looks_untranslated("Video abspielen: Der Reiter „Desktops“ in Bewegung"),
+            None
+        );
+        assert_eq!(
+            looks_untranslated("Riproduci il video: la scheda Steam in movimento"),
+            None
+        );
         assert!(looks_untranslated("Play the video in the Desktops tab").is_some());
         assert!(looks_untranslated("Enable audio for this wallpaper").is_some());
     }
@@ -12805,17 +12875,29 @@ mod stand_system_tests {
             }
         );
         assert!(with_steps("", "\n[[step]]\ndo = \"fetch\"\nurl = \"ftp://x\"\n").is_err());
-        assert!(with_steps("", "\n[[step]]\ndo = \"fetch\"\nurl = \"https://x\"\nallow_english = [\"A\"]\n")
-            .unwrap_err()
-            .contains("untranslated = true"));
-        assert!(with_steps("", "\n[[step]]\ndo = \"note\"\nmessage = \"m\"\nurl = \"https://x\"\n")
-            .unwrap_err()
-            .contains("only for fetch"));
+        assert!(with_steps(
+            "",
+            "\n[[step]]\ndo = \"fetch\"\nurl = \"https://x\"\nallow_english = [\"A\"]\n"
+        )
+        .unwrap_err()
+        .contains("untranslated = true"));
+        assert!(with_steps(
+            "",
+            "\n[[step]]\ndo = \"note\"\nmessage = \"m\"\nurl = \"https://x\"\n"
+        )
+        .unwrap_err()
+        .contains("only for fetch"));
         let r = "\n[[step]]\ndo = \"stand_run\"\ncommand = \"xdg-mime query default x\"\ncontains = \"rexon\"\nlacks = [\"none\"]\n";
         let s = with_steps("", r).unwrap();
         assert_eq!(s.steps[0].label, "on the stand: xdg-mime query default x");
-        assert!(with_steps("vm = \"lmde\"\n", r).unwrap_err().contains("guest_run"));
-        assert!(with_steps("", "\n[[step]]\ndo = \"stand_run\"\ncommand = \"x\"\nname = \"A\"\n").is_err());
+        assert!(with_steps("vm = \"lmde\"\n", r)
+            .unwrap_err()
+            .contains("guest_run"));
+        assert!(with_steps(
+            "",
+            "\n[[step]]\ndo = \"stand_run\"\ncommand = \"x\"\nname = \"A\"\n"
+        )
+        .is_err());
     }
 
     #[test]

@@ -8203,9 +8203,10 @@ impl Run<'_> {
         let Some(curl) = which("curl") else {
             return Outcome::Fail("no `curl`: fetch steps cannot run".into());
         };
-        let page = self
-            .out
-            .join(format!("{}-page.html", sc::file_slug(self.step_no, &s.label)));
+        let page = self.out.join(format!(
+            "{}-page.html",
+            sc::file_slug(self.step_no, &s.label)
+        ));
         let secs = s.timeout.as_secs().max(5).to_string();
         let out = Command::new(curl)
             .args(["-sSL", "--max-time", &secs, "-o"])
@@ -8283,7 +8284,13 @@ impl Run<'_> {
 
     /// `stand_run`: see [`Action::StandRun`]. The output goes to
     /// `<step>-stand-run.txt` in the output folder.
-    fn stand_run(&mut self, s: &Step, command: &str, contains: &[String], lacks: &[String]) -> Outcome {
+    fn stand_run(
+        &mut self,
+        s: &Step,
+        command: &str,
+        contains: &[String],
+        lacks: &[String],
+    ) -> Outcome {
         let Some(procs) = self.procs.clone() else {
             return Outcome::Skipped("a command for the stand: this run has none (live)".into());
         };
@@ -8363,7 +8370,11 @@ impl Run<'_> {
         let tail = {
             let lines: Vec<&str> = text.lines().collect();
             let t = lines[lines.len().saturating_sub(6)..].join(" | ");
-            if t.is_empty() { "no output".to_string() } else { t }
+            if t.is_empty() {
+                "no output".to_string()
+            } else {
+                t
+            }
         };
         match status {
             None => Outcome::Fail(format!(
@@ -8372,11 +8383,14 @@ impl Run<'_> {
             )),
             Some(st) if !st.success() => Outcome::Fail(format!(
                 "exit {}: {tail}",
-                st.code().map_or_else(|| "by a signal".to_string(), |c| c.to_string())
+                st.code()
+                    .map_or_else(|| "by a signal".to_string(), |c| c.to_string())
             )),
             Some(_) => {
-                let missing: Vec<&String> =
-                    contains.iter().filter(|c| !text.contains(c.as_str())).collect();
+                let missing: Vec<&String> = contains
+                    .iter()
+                    .filter(|c| !text.contains(c.as_str()))
+                    .collect();
                 let found: Vec<&String> =
                     lacks.iter().filter(|l| text.contains(l.as_str())).collect();
                 if missing.is_empty() && found.is_empty() {
@@ -8387,12 +8401,20 @@ impl Run<'_> {
                 } else if !missing.is_empty() {
                     Outcome::Fail(format!(
                         "the output has no \"{}\": {tail}",
-                        missing.iter().map(|m| m.as_str()).collect::<Vec<_>>().join("\", \"")
+                        missing
+                            .iter()
+                            .map(|m| m.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\", \"")
                     ))
                 } else {
                     Outcome::Fail(format!(
                         "the output has \"{}\": {tail}",
-                        found.iter().map(|m| m.as_str()).collect::<Vec<_>>().join("\", \"")
+                        found
+                            .iter()
+                            .map(|m| m.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\", \"")
                     ))
                 }
             }
@@ -8984,7 +9006,8 @@ impl Run<'_> {
         let dir = env_var("TESSDATA_DIR").map(PathBuf::from).or_else(|| {
             let p = Path::new(&home).join(format!(".cache/{}/tessdata", app().id()));
             let usable = has(&p, "eng");
-            let lacks_own = !own.is_empty() && !has(&p, own) && has(&system, own) && has(&system, "eng");
+            let lacks_own =
+                !own.is_empty() && !has(&p, own) && has(&system, own) && has(&system, "eng");
             (usable && !lacks_own).then_some(p)
         });
         let installed = tesseract_models(dir.as_deref());
@@ -9099,7 +9122,9 @@ impl Run<'_> {
         // The window's own words read with another language's model would
         // be "cut" everywhere (or whole by luck): no verdict without its model.
         if let Ok((_, dir, _)) = self.tesseract() {
-            if let Some(model) = sc::ocr_model_missing(&self.language, &tesseract_models(dir.as_deref())) {
+            if let Some(model) =
+                sc::ocr_model_missing(&self.language, &tesseract_models(dir.as_deref()))
+            {
                 return Outcome::Skipped(format!(
                     "no tesseract model \"{model}\" for the window language {}: install it (tesseract-data-{model})",
                     self.language
@@ -10857,6 +10882,19 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     clean_out(&a.out)?;
     // A VM stand: the machine boots and the robot runs inside it.
     let vm = a.vm.as_deref().or(scen.stand.vm.as_deref());
+    if scen.stand.vm_only && (a.live || a.no_vm) {
+        let why = format!(
+            "SKIPPED: the scenario runs only in its virtual machine \"{}\" (use --with-vm)",
+            vm.unwrap_or("?")
+        );
+        let r = format!(
+            "{} accessibility robot — scenario \"{}\"\nfile: {}\n\n== Summary ==\n  {why}\n",
+            app().name(),
+            scen.name,
+            path.display()
+        );
+        return Ok((r, sc::SKIPPED_CODE));
+    }
     if let (Some(vm), false, false) = (vm, a.live, a.no_vm) {
         return crate::vm_stand::run(&crate::vm_stand::VmRun {
             scenario: path,
@@ -12140,7 +12178,11 @@ mod hide_tests {
         assert_eq!(hide_programs(&path, &[], &farm).unwrap(), path);
         let got = hide_programs(&path, &["plasmashell".into()], &farm).unwrap();
         let dirs: Vec<&str> = got.split(':').collect();
-        assert_eq!(dirs[1], other.to_str().unwrap(), "a folder without it stays");
+        assert_eq!(
+            dirs[1],
+            other.to_str().unwrap(),
+            "a folder without it stays"
+        );
         let copy = std::path::Path::new(dirs[0]);
         assert!(copy.starts_with(&farm));
         assert!(!copy.join("plasmashell").exists());

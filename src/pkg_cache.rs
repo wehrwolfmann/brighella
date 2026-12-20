@@ -301,7 +301,12 @@ fn without_inherited_fds(cmd: &mut Command) -> &mut Command {
     // ENOSYS and the descriptors stay as they were.
     unsafe {
         cmd.pre_exec(|| {
-            libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, libc::c_uint::MAX, 0 as libc::c_uint);
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                0 as libc::c_uint,
+            );
             Ok(())
         })
     }
