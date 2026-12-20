@@ -13,6 +13,9 @@
 //!   fails is replayed again with a baseline midp-rt (the main branch's): one
 //!   that fails there too is an old failure (a stalled recording), only a new
 //!   one is a divergence.
+//!   `--update-recordings` records a recording that no longer replays again
+//!   (the same events, this runtime's frames), kept only when two independent
+//!   replays of it match (see `rerecord`).
 //! * **wine-media** — the Windows build under Wine (a private prefix): `media
 //!   selftest` must pass through the DLLs next to `arlecchino.exe`, and `media
 //!   convert` of every sample must give the same WAV bytes as the Linux build.
@@ -418,7 +421,12 @@ struct Row {
 
 /// Runs the suites (all, or those named); 0 — all passed, 3 — a failure,
 /// 1 — nothing ran.
-pub fn run(cfg: &Config, only: &[String], out: Option<&Path>) -> Result<i32, String> {
+pub fn run(
+    cfg: &Config,
+    only: &[String],
+    out: Option<&Path>,
+    update_recordings: bool,
+) -> Result<i32, String> {
     let suites: Vec<&Suite> = cfg
         .suites
         .iter()
@@ -447,7 +455,7 @@ pub fn run(cfg: &Config, only: &[String], out: Option<&Path>) -> Result<i32, Str
         };
         match s.kind.as_str() {
             "cargo-test" => rows.push(cargo_test(cfg, s, &r, &dir)),
-            "replay-list" => rows.extend(replay_list(cfg, s, &r, &dir)?),
+            "replay-list" => rows.extend(replay_list(cfg, s, &r, &dir, update_recordings)?),
             "command" => rows.push(command(s, &r, &dir, &vars)),
             "midp-rt-fresh" => rows.extend(midp_rt_fresh(cfg, s, &dir)),
             _ => rows.extend(wine_media(cfg, s, &r, &dir)),
@@ -469,7 +477,7 @@ pub fn run(cfg: &Config, only: &[String], out: Option<&Path>) -> Result<i32, Str
     }
     let bad = rows
         .iter()
-        .filter(|r| !matches!(r.verdict.as_str(), "OK" | "OLD" | "SKIP"))
+        .filter(|r| !matches!(r.verdict.as_str(), "OK" | "OLD" | "SKIP" | "REC"))
         .count();
     let caught = rows
         .iter()
@@ -482,6 +490,13 @@ pub fn run(cfg: &Config, only: &[String], out: Option<&Path>) -> Result<i32, Str
         bad,
         caught
     );
+    let rec: Vec<&Row> = rows.iter().filter(|r| r.verdict == "REC").collect();
+    if !rec.is_empty() {
+        let _ = writeln!(md, "\n## Re-recorded (--update-recordings)\n");
+        for r in rec {
+            let _ = writeln!(md, "- {}: {}", r.what, r.detail);
+        }
+    }
     let path = work.join("summary.md");
     std::fs::write(&path, &md).map_err(|e| format!("{}: {e}", path.display()))?;
     print!("{md}");
@@ -554,14 +569,20 @@ fn cargo_test(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Row {
     }
 }
 
-fn replay_list(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Result<Vec<Row>, String> {
+fn replay_list(
+    cfg: &Config,
+    s: &Suite,
+    r: &Runner,
+    dir: &Path,
+    update: bool,
+) -> Result<Vec<Row>, String> {
     let list = expand(s.list.as_deref().unwrap_or(""));
     let text = std::fs::read_to_string(&list).map_err(|e| format!("{}: {e}", list.display()))?;
     let arl = tool(&pick(&s.arlecchino, &cfg.tools.arlecchino), "arlecchino");
     let new_rt = tool(&pick(&s.midp_rt, &cfg.tools.midp_rt), "");
     let base = s.baseline_midp_rt.as_deref().map(expand);
     let max = s.max_ticks.unwrap_or(20_000);
-    let replay = |e: &ListEntry, rt: &str, o: &Path| -> StepEnd {
+    let replay_into = |e: &ListEntry, rt: &str, o: &Path, hashes: Option<&Path>| -> StepEnd {
         let mut argv = vec![
             arl.clone(),
             "replay".into(),
@@ -576,8 +597,12 @@ fn replay_list(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Result<Vec<Ro
         if !rt.is_empty() {
             argv.extend(["--midp-rt".to_string(), rt.to_string()]);
         }
+        if let Some(h) = hashes {
+            argv.extend(["--hashes-out".to_string(), h.to_string_lossy().into_owned()]);
+        }
         r.run(&argv, None, &[], &o.with_extension("log"))
     };
+    let replay = |e: &ListEntry, rt: &str, o: &Path| replay_into(e, rt, o, None);
     let mut rows = Vec::new();
     let mut spoiled: Option<(ListEntry, PathBuf)> = None;
     for (i, e) in parse_list(&text).iter().enumerate() {
@@ -599,6 +624,25 @@ fn replay_list(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Result<Vec<Ro
         let _ = std::fs::remove_dir_all(&o);
         let _ = std::fs::create_dir_all(&o);
         let n = replay(e, &new_rt, &o.join("new"));
+        // --update-recordings: the same events, the frames of this runtime —
+        // kept only when two independent replays of the new file match
+        let mut refused = None;
+        if update && !n.ok() {
+            match rerecord(e, &new_rt, &o, &replay_into) {
+                Ok(backup) => {
+                    rows.push(row(
+                        "REC",
+                        format!(
+                            "re-recorded ({}; MATCH ×2); the old one: {}",
+                            ended(&n),
+                            backup.display()
+                        ),
+                    ));
+                    continue;
+                }
+                Err(why) => refused = Some(why),
+            }
+        }
         let b = if n.ok() {
             None
         } else {
@@ -606,11 +650,14 @@ fn replay_list(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Result<Vec<Ro
                 .map(|b| replay(e, &b.to_string_lossy(), &o.join("baseline")).ok())
         };
         let v = replay_verdict(n.ok(), b);
-        let detail = if v == "OK" {
+        let mut detail = if v == "OK" {
             String::new()
         } else {
             format!("{}; {}", ended(&n), o.display())
         };
+        if let Some(why) = refused {
+            let _ = write!(detail, "; not re-recorded: {why}");
+        }
         if v == "OK" && spoiled.is_none() && s.spoil != Some(false) {
             spoiled = Some((e.clone(), o.clone()));
         }
@@ -657,6 +704,198 @@ fn replay_list(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Result<Vec<Ro
         }
     }
     Ok(rows)
+}
+
+/// A replay of a list entry with a runtime into a directory, with or
+/// without `--hashes-out`.
+type ReplayFn<'a> = dyn Fn(&ListEntry, &str, &Path, Option<&Path>) -> StepEnd + 'a;
+
+/// `--update-recordings` for one recording that no longer replays: the
+/// runtime under test replays its events once more and writes the frames it
+/// drew (`replay --hashes-out`); the recording with those frames (everything
+/// else kept) must then match in two independent replays — a runtime that
+/// draws differently from run to run is a defect, not a recording to
+/// replace. Only then the old file goes next to it as
+/// `<name>.before-<date>.json` and the new one takes its place. Returns the
+/// backup; an error says why the recording was left as it was.
+fn rerecord(e: &ListEntry, rt: &str, o: &Path, replay_into: &ReplayFn) -> Result<PathBuf, String> {
+    let file = expand(&e.playthrough);
+    let old = std::fs::read_to_string(&file).map_err(|x| format!("{}: {x}", file.display()))?;
+    let hashes = o.join("rerecord-hashes.json");
+    let _ = std::fs::remove_file(&hashes);
+    let t = replay_into(e, rt, &o.join("rerecord"), Some(&hashes));
+    if t.timed_out {
+        return Err(format!("taking the frames {}", ended(&t)));
+    }
+    let new = std::fs::read_to_string(&hashes)
+        .map_err(|x| format!("no frames written ({}; {x})", ended(&t)))?;
+    let today = civil_date(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() / 86_400)
+            .unwrap_or(0),
+    );
+    let text = rerecorded(
+        &old,
+        &new,
+        &format!("{today} brighella j2me-check --update-recordings"),
+    )?;
+    let cand = o.join("rerecorded.json");
+    std::fs::write(&cand, &text).map_err(|x| format!("{}: {x}", cand.display()))?;
+    let entry = ListEntry {
+        playthrough: cand.to_string_lossy().into_owned(),
+        ..e.clone()
+    };
+    for k in 1..=2 {
+        let v = replay_into(&entry, rt, &o.join(format!("verify-{k}")), None);
+        if !v.ok() {
+            return Err(format!(
+                "replay {k} of the re-recorded file does not match ({}; {}) — the runtime draws differently from run to run",
+                ended(&v),
+                o.join(format!("verify-{k}.log")).display()
+            ));
+        }
+    }
+    let backup = backup_path(&file, &today);
+    std::fs::copy(&file, &backup).map_err(|x| format!("{}: {x}", backup.display()))?;
+    std::fs::write(&file, &text).map_err(|x| format!("{}: {x}", file.display()))?;
+    Ok(backup)
+}
+
+/// The recording `old` with the frames of a replay's `--hashes-out` file
+/// `new`: its events, stores, screen, jar and the rest kept, the frame list
+/// replaced, the run's environment (the text and image decoders it drew
+/// with) laid over the recorded one, and `meta` saying so — `jvm_math:
+/// fdlibm` (Arlecchino's reference runs compute `Math.sin` & co. by fdlibm)
+/// and `rerecorded`. The replay must have covered every recorded tick.
+pub fn rerecorded(old: &str, new: &str, stamp: &str) -> Result<String, String> {
+    use serde_json::Value;
+    let mut rec: Value =
+        serde_json::from_str(old).map_err(|x| format!("the recording is not JSON: {x}"))?;
+    let run: Value =
+        serde_json::from_str(new).map_err(|x| format!("the frames are not JSON: {x}"))?;
+    let frames = run
+        .get("frames")
+        .and_then(Value::as_array)
+        .filter(|f| !f.is_empty())
+        .ok_or("the replay wrote no frames")?;
+    let (want, got) = (
+        rec.get("ticks").and_then(Value::as_u64),
+        run.get("ticks").and_then(Value::as_u64),
+    );
+    if want.is_none() || want != got {
+        return Err(format!(
+            "the replay covered {} ticks of {} (stalled?)",
+            got.unwrap_or(0),
+            want.unwrap_or(0)
+        ));
+    }
+    let obj = rec
+        .as_object_mut()
+        .ok_or("the recording is not an object")?;
+    obj.insert("frames".into(), Value::Array(frames.clone()));
+    if let Some(env) = run.get("env").and_then(Value::as_object) {
+        let e = obj
+            .entry("env")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Some(e) = e.as_object_mut() {
+            for (k, v) in env {
+                e.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let meta = obj
+        .entry("meta")
+        .or_insert_with(|| Value::Object(Default::default()));
+    let meta = meta.as_object_mut().ok_or("meta is not an object")?;
+    meta.insert("jvm_math".into(), Value::String("fdlibm".into()));
+    meta.insert("rerecorded".into(), Value::String(stamp.into()));
+    Ok(playthrough_text(&rec))
+}
+
+/// A playthrough as the runtime writes it: one field per line, one event or
+/// frame per line (the keys a runtime writes first come first).
+fn playthrough_text(v: &serde_json::Value) -> String {
+    const ORDER: [&str; 18] = [
+        "format",
+        "version",
+        "recorded_by",
+        "jar",
+        "jar_sha256",
+        "midlet",
+        "screen",
+        "key_names",
+        "scheduler",
+        "time",
+        "env",
+        "rms",
+        "idle_nudge_ms",
+        "seed",
+        "meta",
+        "ticks",
+        "events",
+        "frames",
+    ];
+    let Some(obj) = v.as_object() else {
+        return v.to_string();
+    };
+    let mut keys: Vec<&String> = obj.keys().collect();
+    let rank = |k: &str| {
+        ORDER
+            .iter()
+            .position(|o| *o == k)
+            .unwrap_or(ORDER.len() - 2)
+    };
+    keys.sort_by_key(|k| rank(k));
+    let mut out = String::from("{\n");
+    for (i, k) in keys.iter().enumerate() {
+        let val = &obj[k.as_str()];
+        let _ = write!(out, "  {}: ", serde_json::Value::String(k.to_string()));
+        match val.as_array() {
+            Some(a) if !a.is_empty() => {
+                out.push_str("[\n");
+                for (j, x) in a.iter().enumerate() {
+                    let _ = writeln!(out, "    {x}{}", if j + 1 < a.len() { "," } else { "" });
+                }
+                out.push_str("  ]");
+            }
+            _ => out.push_str(&val.to_string()),
+        }
+        out.push_str(if i + 1 < keys.len() { ",\n" } else { "\n" });
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// `<name>.before-<date>.json` next to the recording (`-2`, `-3` … when taken).
+pub fn backup_path(file: &Path, date: &str) -> PathBuf {
+    let stem = file
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = file.parent().unwrap_or(Path::new("."));
+    let mut p = dir.join(format!("{stem}.before-{date}.json"));
+    let mut n = 2;
+    while p.exists() {
+        p = dir.join(format!("{stem}.before-{date}-{n}.json"));
+        n += 1;
+    }
+    p
+}
+
+/// `YYYY-MM-DD` of a day counted from 1970-01-01 (UTC).
+pub fn civil_date(days: u64) -> String {
+    // Howard Hinnant's civil_from_days
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 fn wine_media(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Vec<Row> {
@@ -1319,5 +1558,135 @@ mod tests {
             .unwrap_err()
             .contains("no build"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `--update-recordings`: a recording that no longer replays gets the
+    /// frames of the runtime under test (its events and the rest kept, the
+    /// old file backed up) — but only when two independent replays of the new
+    /// file match; a runtime that draws differently in the second replay is
+    /// left red and its recording untouched.
+    #[test]
+    fn update_recordings_rerecords_only_what_replays_twice() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("rerecord-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("pt")).unwrap();
+        // a fake `arlecchino replay`: the runtime under test draws "fresh";
+        // the flaky game draws something else in the second verifying replay
+        let arl = root.join("arlecchino");
+        std::fs::write(
+            &arl,
+            "#!/bin/sh\nfile=$2; shift 2; hashes=; jar=; out=\n\
+             while [ $# -gt 0 ]; do case $1 in --hashes-out) hashes=$2; shift;; --jar) jar=$2; shift;; -o) out=$2; shift;; esac; shift; done\n\
+             [ -n \"$hashes\" ] && printf '{\"ticks\": 3, \"env\": {\"codec\": \"codec-1/x\"}, \"frames\": [{\"tick\": 0, \"sha256\": \"fresh\"}]}\\n' > \"$hashes\"\n\
+             case $jar$out in *flaky*verify-2*) exit 5;; esac\n\
+             grep -q '\"fresh\"' \"$file\" && exit 0\nexit 5\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&arl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old = r#"{"format":"midp-playthrough","ticks":3,"env":{"text":"t"},"meta":{"source":"tick script"},"events":[{"tick":1,"key":"FIRE","action":"press"}],"frames":[{"tick":0,"sha256":"stale"}]}"#;
+        let mut list = String::from("# name\tticks\tplaythrough\tjar\n");
+        for g in ["good", "flaky"] {
+            std::fs::write(root.join(format!("pt/{g}.json")), old).unwrap();
+            std::fs::write(root.join(format!("{g}.jar")), "PK").unwrap();
+            let _ = writeln!(
+                list,
+                "{g}\t3\t{}\t{}",
+                root.join(format!("pt/{g}.json")).display(),
+                root.join(format!("{g}.jar")).display()
+            );
+        }
+        std::fs::write(root.join("list.tsv"), list).unwrap();
+        let cfg = Config::default();
+        let s = Suite {
+            name: "game-regressions".into(),
+            kind: "replay-list".into(),
+            list: Some(root.join("list.tsv").to_string_lossy().into_owned()),
+            arlecchino: Some(arl.to_string_lossy().into_owned()),
+            spoil: Some(false),
+            ..Suite::default()
+        };
+        let dir = root.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = Runner {
+            env: quiet_env(&dir),
+            timeout: Duration::from_secs(30),
+        };
+        let v = |rows: &[Row]| -> Vec<String> { rows.iter().map(|r| r.verdict.clone()).collect() };
+        // a plain run: both stale, nothing written
+        assert_eq!(
+            v(&replay_list(&cfg, &s, &r, &dir, false).unwrap()),
+            ["NEW", "NEW"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("pt/good.json")).unwrap(),
+            old
+        );
+        // --update-recordings
+        let rows = replay_list(&cfg, &s, &r, &dir, true).unwrap();
+        assert_eq!(
+            v(&rows),
+            ["REC", "NEW"],
+            "{:?}",
+            rows.iter().map(|r| &r.detail).collect::<Vec<_>>()
+        );
+        assert!(rows[1].detail.contains("replay 2"), "{}", rows[1].detail);
+        let new: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("pt/good.json")).unwrap())
+                .unwrap();
+        assert_eq!(new["frames"][0]["sha256"], "fresh");
+        assert_eq!(new["events"][0]["key"], "FIRE", "the events are kept");
+        assert_eq!(new["meta"]["source"], "tick script");
+        assert_eq!(new["meta"]["jvm_math"], "fdlibm");
+        assert_eq!(
+            (new["env"]["text"].as_str(), new["env"]["codec"].as_str()),
+            (Some("t"), Some("codec-1/x"))
+        );
+        let backups: Vec<_> = std::fs::read_dir(root.join("pt"))
+            .unwrap()
+            .map(|d| d.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".before-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        assert!(backups[0].starts_with("good.before-"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("pt").join(&backups[0])).unwrap(),
+            old
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("pt/flaky.json")).unwrap(),
+            old,
+            "a flaky game is not re-recorded"
+        );
+        // the next plain run: the re-recorded game replays
+        assert_eq!(
+            v(&replay_list(&cfg, &s, &r, &dir, false).unwrap()),
+            ["OK", "NEW"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rerecorded_keeps_the_recording_and_refuses_a_short_run() {
+        assert_eq!(civil_date(0), "1970-01-01");
+        assert_eq!(civil_date(19_723), "2024-01-01");
+        assert_eq!(civil_date(20_807), "2026-12-20");
+        let old = r#"{"ticks":5,"events":[],"frames":[{"tick":0,"sha256":"a"}]}"#;
+        let short = r#"{"ticks":4,"frames":[{"tick":0,"sha256":"b"}]}"#;
+        assert!(rerecorded(old, short, "s")
+            .unwrap_err()
+            .contains("4 ticks of 5"));
+        assert!(rerecorded(old, r#"{"ticks":5,"frames":[]}"#, "s").is_err());
+        let t = rerecorded(
+            old,
+            r#"{"ticks":5,"frames":[{"tick":0,"sha256":"b"}]}"#,
+            "s",
+        )
+        .unwrap();
+        assert!(t.contains("\n    {\"sha256\":\"b\",\"tick\":0}\n"), "{t}");
+        assert!(t.find("\"ticks\"").unwrap() < t.find("\"frames\"").unwrap());
     }
 }

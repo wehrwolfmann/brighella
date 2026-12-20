@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `j2me-check --suite … --update-recordings`: a `replay-list` recording
+  that no longer replays is recorded again from the same events with the
+  midp-rt under test (`replay --hashes-out`); the new file replaces it only
+  when two independent replays of it match, the old one kept next to it as
+  `<name>.before-<date>.json`. A recording that does not match twice stays red
+  and untouched.
 - `j2me-check --suite`: a `midp-rt-fresh` suite checks that the reference
   midp-rt (the suite's `midp_rt`, else `[tools]`) is the build of
   Arlecchino's tree (`source`): the same bytes as
