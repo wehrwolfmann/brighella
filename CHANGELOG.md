@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `j2me-check --suite`: a `midp-rt-fresh` suite checks that the reference
+  midp-rt (the suite's `midp_rt`, else `[tools]`) is the build of
+  Arlecchino's tree (`source`): the same bytes as
+  `midp-rt/build/midp-rt.jar`, and that build no older than its sources. A
+  stale reference is red and says what to run; its built-in negative control
+  lays an outdated copy in its place and requires it to be caught.
 - Session stand: a foreground `run` waits at most its step's `timeout` (at
   least 2 minutes); a program still running then — one waiting for a
   notification's answer nobody gives — is stopped with its group and fails

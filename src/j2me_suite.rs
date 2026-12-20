@@ -22,6 +22,9 @@
 //!   and numbers read from the output with their bounds (`[[suite.metric]]`:
 //!   the share of named fields, the frames matched — a number that falls is
 //!   a regression).
+//! * **midp-rt-fresh** — the reference midp-rt is the current build of
+//!   Arlecchino's tree: the same bytes as `midp-rt/build/midp-rt.jar`, and
+//!   that build no older than its sources.
 //!
 //! **A check that cannot fail proves nothing.** Every suite can carry
 //! `[[suite.control]]`s: the same check on a spoiled input (a stale runtime, a
@@ -48,7 +51,7 @@ use crate::j2me::{expand, quiet_env, Config, Runner, StepEnd};
 #[serde(deny_unknown_fields)]
 pub struct Suite {
     pub name: String,
-    /// `cargo-test`, `replay-list` or `wine-media`.
+    /// `cargo-test`, `replay-list`, `wine-media`, `command` or `midp-rt-fresh`.
     pub kind: String,
     /// The tools of this suite, instead of `[tools]` (a checkout under test).
     #[serde(default)]
@@ -288,8 +291,9 @@ impl Suite {
                 Err(format!("suite {}: command needs argv", self.name))
             }
             "command" => Ok(()),
+            "midp-rt-fresh" => Ok(()),
             k => Err(format!(
-                "suite {}: unknown kind {k} (cargo-test, replay-list, wine-media, command)",
+                "suite {}: unknown kind {k} (cargo-test, replay-list, wine-media, command, midp-rt-fresh)",
                 self.name
             )),
         }?;
@@ -445,6 +449,7 @@ pub fn run(cfg: &Config, only: &[String], out: Option<&Path>) -> Result<i32, Str
             "cargo-test" => rows.push(cargo_test(cfg, s, &r, &dir)),
             "replay-list" => rows.extend(replay_list(cfg, s, &r, &dir)?),
             "command" => rows.push(command(s, &r, &dir, &vars)),
+            "midp-rt-fresh" => rows.extend(midp_rt_fresh(cfg, s, &dir)),
             _ => rows.extend(wine_media(cfg, s, &r, &dir)),
         }
         rows.extend(controls(s, &r, &dir, &vars));
@@ -770,6 +775,150 @@ fn wine_media(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Vec<Row> {
     rows
 }
 
+/// The newest modification time among the inputs of midp-rt's `build.sh` in
+/// Arlecchino's tree `source`: the script, `midp-rt/lib`, the `microemu-*`
+/// modules, `m3g/src` and the `jrt/data` files it copies in.
+pub fn newest_midp_rt_input(source: &Path) -> Option<std::time::SystemTime> {
+    fn walk(p: &Path, newest: &mut Option<std::time::SystemTime>) {
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            return;
+        };
+        if meta.is_dir() {
+            for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+                walk(&e.path(), newest);
+            }
+        } else if let Ok(t) = std::fs::metadata(p).and_then(|m| m.modified()) {
+            if newest.is_none_or(|n| t > n) {
+                *newest = Some(t);
+            }
+        }
+    }
+    let rt = source.join("midp-rt");
+    let mut newest = None;
+    walk(&rt.join("build.sh"), &mut newest);
+    walk(&rt.join("lib"), &mut newest);
+    for e in std::fs::read_dir(&rt).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with("microemu-") {
+            walk(&e.path(), &mut newest);
+        }
+    }
+    walk(&source.join("m3g").join("src"), &mut newest);
+    for f in ["codec-probe.bin", "midp-glyphs.bin", "OFL-Noto.txt"] {
+        walk(&source.join("jrt").join("data").join(f), &mut newest);
+    }
+    newest
+}
+
+/// Is the reference midp-rt `rt` the runtime Arlecchino's tree `source`
+/// describes: the same bytes as `source/midp-rt/build/midp-rt.jar`, and that
+/// build no older than its sources?  Ok — a short detail; Err — what is wrong
+/// and what to run.
+pub fn midp_rt_freshness(rt: &Path, source: &Path) -> Result<String, String> {
+    let build = source.join("midp-rt").join("build").join("midp-rt.jar");
+    let script = source.join("midp-rt").join("build.sh");
+    let rebuild = format!(
+        "rebuild: bash {}, then install it: cp {} {}",
+        script.display(),
+        build.display(),
+        rt.display()
+    );
+    let Ok(built) = std::fs::metadata(&build).and_then(|m| m.modified()) else {
+        return Err(format!("no build {} — {rebuild}", build.display()));
+    };
+    if let Some(src) = newest_midp_rt_input(source) {
+        if src > built {
+            let behind = src.duration_since(built).unwrap_or_default().as_secs();
+            return Err(format!(
+                "the build {} is {behind} s older than its sources — {rebuild}",
+                build.display()
+            ));
+        }
+    }
+    let (Ok(a), Ok(b)) = (std::fs::read(rt), std::fs::read(&build)) else {
+        return Err(format!("cannot read {} — {rebuild}", rt.display()));
+    };
+    if a != b {
+        return Err(format!(
+            "{} ({} bytes) is not the checkout's build {} ({} bytes): an outdated reference — \
+             install the build: cp {} {}  (or `arlecchino setup` when it is its engines root)",
+            rt.display(),
+            a.len(),
+            build.display(),
+            b.len(),
+            build.display(),
+            rt.display()
+        ));
+    }
+    Ok(format!(
+        "{} = {} ({} bytes), not older than its sources",
+        rt.display(),
+        build.display(),
+        a.len()
+    ))
+}
+
+/// midp-rt-fresh: the reference midp-rt (the suite's, else `[tools] midp_rt`)
+/// is the build of Arlecchino's tree (`source`), and that build is current.
+/// Its built-in control: a copy of the runtime with one byte more must be
+/// judged outdated.
+fn midp_rt_fresh(cfg: &Config, s: &Suite, dir: &Path) -> Vec<Row> {
+    let row = |what: &str, verdict: &str, detail: String| Row {
+        suite: s.name.clone(),
+        what: what.into(),
+        verdict: verdict.into(),
+        detail,
+    };
+    let (Some(rt), Some(src)) = (
+        pick(&s.midp_rt, &cfg.tools.midp_rt),
+        pick(&s.source, &cfg.tools.source),
+    ) else {
+        return vec![row(
+            "midp-rt is the checkout's current build",
+            "FAILED",
+            "needs midp_rt and source (the suite's or [tools])".into(),
+        )];
+    };
+    let (rt, src) = (expand(&rt), expand(&src));
+    let mut rows = vec![match midp_rt_freshness(&rt, &src) {
+        Ok(d) => row("midp-rt is the checkout's current build", "OK", d),
+        Err(e) => row("midp-rt is the checkout's current build", "FAILED", e),
+    }];
+    // the check can fail: an outdated copy (other bytes) must be caught.  The
+    // check already red proves nothing more by a control (its build is
+    // missing or stale): the control is skipped, not counted twice.
+    if rows[0].verdict != "OK" {
+        rows.push(row(
+            "can-fail: an outdated midp-rt",
+            "SKIP",
+            "the check itself is red".into(),
+        ));
+        return rows;
+    }
+    let stale = dir.join("stale-midp-rt.jar");
+    let spoiled = std::fs::read(&rt).map(|mut b| {
+        b.push(0);
+        b
+    });
+    let made = spoiled.and_then(|b| std::fs::write(&stale, b)).is_ok();
+    rows.push(match (made, midp_rt_freshness(&stale, &src)) {
+        (true, Err(e)) if e.contains("an outdated reference") => {
+            row("can-fail: an outdated midp-rt", "OK", e)
+        }
+        (true, Err(e)) => row(
+            "can-fail: an outdated midp-rt",
+            "BLIND",
+            format!("failed for another reason: {e}"),
+        ),
+        (true, Ok(d)) => row("can-fail: an outdated midp-rt", "BLIND", d),
+        (false, _) => row(
+            "can-fail: an outdated midp-rt",
+            "BLIND",
+            format!("could not write {}", stale.display()),
+        ),
+    });
+    rows
+}
+
 fn vars_of<'a>(cfg: &Config, s: &Suite, dir: &Path) -> BTreeMap<&'a str, String> {
     let mut v = BTreeMap::new();
     v.insert(
@@ -1090,5 +1239,85 @@ mod tests {
             ..Suite::default()
         };
         assert!(empty.validate().unwrap_err().contains("argv"));
+    }
+
+    /// midp-rt-fresh: the reference midp-rt must be the checkout's build, and
+    /// the build no older than its sources; a stale jar laid in its place (the
+    /// negative control) and a source newer than the build are both caught.
+    #[test]
+    fn midp_rt_fresh_catches_an_outdated_reference_and_a_stale_build() {
+        // on disk under target/, not in /tmp (RAM on the dev machine)
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("midp-rt-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let age = |p: &Path, secs: u64| {
+            let t = std::time::SystemTime::now() - Duration::from_secs(secs);
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        let src = root.join("arl");
+        let java = src.join("midp-rt/microemu-midp/src/main/java/Graphics.java");
+        std::fs::create_dir_all(java.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(src.join("midp-rt/build")).unwrap();
+        std::fs::write(src.join("midp-rt/build.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(&java, "class Graphics {}\n").unwrap();
+        age(&src.join("midp-rt/build.sh"), 600);
+        age(&java, 600);
+        let build = src.join("midp-rt/build/midp-rt.jar");
+        std::fs::write(&build, b"PK new runtime").unwrap();
+        let rt = root.join("rt/midp-rt.jar");
+        std::fs::create_dir_all(rt.parent().unwrap()).unwrap();
+        std::fs::copy(&build, &rt).unwrap();
+        // the reference is the current build
+        let ok = midp_rt_freshness(&rt, &src);
+        assert!(ok.is_ok(), "{ok:?}");
+        // a stale jar laid in its place: red, saying what to run
+        std::fs::write(&rt, b"PK old runtime, before sin/cos").unwrap();
+        let e = midp_rt_freshness(&rt, &src).unwrap_err();
+        assert!(
+            e.contains("an outdated reference") && e.contains("cp "),
+            "{e}"
+        );
+        // through the suite: the check FAILED, its built-in control caught
+        let cfg = Config {
+            tools: crate::j2me::Tools {
+                midp_rt: Some(rt.to_string_lossy().into_owned()),
+                source: Some(src.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let s = Suite {
+            name: "midp-rt-fresh".into(),
+            kind: "midp-rt-fresh".into(),
+            ..Suite::default()
+        };
+        assert!(s.validate().is_ok());
+        let dir = root.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = |rows: &[Row]| -> Vec<String> { rows.iter().map(|r| r.verdict.clone()).collect() };
+        assert_eq!(v(&midp_rt_fresh(&cfg, &s, &dir)), ["FAILED", "SKIP"]);
+        std::fs::copy(&build, &rt).unwrap();
+        assert_eq!(v(&midp_rt_fresh(&cfg, &s, &dir)), ["OK", "OK"]);
+        // a source newer than the build: red, even with the same bytes
+        std::fs::write(&java, "class Graphics { int sin; }\n").unwrap();
+        age(&build, 60);
+        let e = midp_rt_freshness(&rt, &src).unwrap_err();
+        assert!(
+            e.contains("older than its sources") && e.contains("build.sh"),
+            "{e}"
+        );
+        // no build at all
+        std::fs::remove_file(&build).unwrap();
+        assert!(midp_rt_freshness(&rt, &src)
+            .unwrap_err()
+            .contains("no build"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

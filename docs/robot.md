@@ -2431,6 +2431,17 @@ samples = ["~/…/a.mp3", "~/…/b.amr"]
   `{work}` (the suite's work folder) are filled into the arguments; `env`
   adds variables (any kind); `timeout_s` overrides the step limit.
 
+* `midp-rt-fresh`: the reference midp-rt (`midp_rt` of the suite, else
+  `[tools]`) must hold the same bytes as `midp-rt/build/midp-rt.jar` of
+  Arlecchino's tree (`source`), and that build must be no older than its
+  sources (`build.sh`, `lib/`, the `microemu-*` modules, `m3g/src`, the
+  `jrt/data` files it copies in) — a reference left behind by a fix in
+  midp-rt would otherwise judge every port silently. Red, it names the
+  command to run (`build.sh`, then the copy). Its built-in control lays an
+  outdated copy (one byte more) in its place and requires it to be caught
+  (`SKIP` when the check itself is already red).
+  `[[suite]] name = "midp-rt-fresh"  kind = "midp-rt-fresh"` turns it on.
+
 **Every check can fail.** A check that cannot fail proves nothing, so each
 suite carries negative controls — the same check on a spoiled input, which
 must come out FAILED, or the suite is `BLIND` (a failure):
