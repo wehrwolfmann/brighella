@@ -305,8 +305,9 @@ of it, default 0.9; a preview left empty, black or showing only a placeholder fa
 picture is kept as `NN-<step>-picture.png`), `full_text` (stand only: every element that matches — usually
 `role = "label"` and the `name`s of card titles — shows its whole name: each name is waited for and
 scrolled wholly into view, its rectangle is cut from the screen and read with tesseract (see "OCR"
-below) — a name in Latin letters with the English model alone (the window's own model turns "SteamOS"
-into «Зеато$»), a crop under 20 px (the 11 px text of a badge) enlarged six times, not four; while no read is the whole
+below) — a name in Latin letters with the English model alone (the Russian or Ukrainian model turns "SteamOS"
+into «Зеато$»; a window in a Latin-script language — German, French, Spanish, Italian, Polish,
+Portuguese — reads it with its own model and English, accents and all), a crop under 20 px (the 11 px text of a badge) enlarged six times, not four; while no read is the whole
 name, the crop is read again at other sizes (tesseract reads one crop as garbage at one size and right
 at the next — a text really cut is cut at every size); the read must be the name, forgiving a misread letter in eight — a trailing "…" or only the
 beginning of the name is a cut text; `min_count` — at least that many such elements; `tooltip = true` —
@@ -516,7 +517,19 @@ top-hat (light text over anything). Needs `import`/`magick` (ImageMagick) and `t
 Russian model put `rus.traineddata` with `eng.traineddata` into
 `~/.cache/rexon/tessdata` (or point `REXON_TESSDATA_DIR` at a folder) — the
 system package ships only English here, and without the window's language a
-Russian label cannot be found by name.
+Russian label cannot be found by name. The window's language picks the model:
+`ru` → `rus`, `uk` → `ukr`, `de` → `deu`, `fr` → `fra`, `es` → `spa`, `it` →
+`ita`, `pl` → `pol`, `pt` → `por`, `zh` → `chi_sim` (each with `eng`; Arch:
+`tesseract-data-<model>`). A `full_text` step in a window whose model is not
+installed is SKIPPED with the model to install: read with another language's
+model the window's own words would come out "cut" or whole by chance.
+The models are read from the application's own folder only when it holds the
+window's model; otherwise from the system folder that does (one tesseract call
+reads one folder). A name mixing Latin with another script («Шпалери HD»,
+«GTK-теми») is read three ways — with both models, with the window's model
+alone and with English alone — and is whole when every word, the last one
+included, came out in one of the reads: read with both, tesseract puts the
+other script's word in the letters of one («Обои НО» for «Обои HD»).
 
 `do = "scroll"` turns the mouse wheel over the target, `notches` down
 (negative: up) — for a list without a published scroll bar (the waywallen
@@ -629,6 +642,67 @@ xfce4-goodies group missing) run «Проверить / Восстановить
 on 0.1.3: raw table rows, "(k/N) Завершение установки…" runs, "Установка 29
 пакетов" for 2, "Проверка: 4 пакета" for 44 + 21, "4 пакетов". They turn green
 when the journal is fixed (plan 0.1.4).
+
+## A program the machine has, hidden: `[stand] hide`
+
+```toml
+[stand]
+hide = ["plasmashell"]   # the window runs as on a machine without Plasma
+```
+
+What an application says or does only where a program is installed ("in
+Plasma too", a menu entry for a tool) is checked both ways on one machine:
+every folder of the window's PATH that holds a hidden program is replaced by a
+stand folder of links to all its other programs (`<profile>/hidden-path`), so
+the window, and every program it starts, finds everything but those. Plain
+program names, no slash; nothing of the machine changes. The journal says
+`hidden from the window: plasmashell`. A program looked up by a fixed path
+(`/usr/bin/plasmashell`) is not hidden — the application should look it up in
+PATH like a shell does.
+
+## A command on the stand: `stand_run`
+
+```toml
+[[step]]
+do = "stand_run"
+command = "XDG_CURRENT_DESKTOP=GNOME xdg-mime query filetype \"$HOME/probe.rxn\""
+contains = "application/x-rexon-extension"   # every text must be in the output
+lacks = ["application/zip"]                  # and none of these
+timeout = 20
+```
+
+What a person would run in a terminal next to the application, on the stand:
+`sh -c` with the window's environment (the stand's HOME and XDG folders, its
+session bus, PATH with `hide` applied) in the window's sandbox (the live HOME
+read-only, pkexec/sudo stubs), started in the stand's HOME. It passes on exit
+0 within the step's timeout with every text of `contains` and none of `lacks`
+in stdout + stderr; a command still running then is stopped (its process
+group) and fails. The output goes to `NN-<step>-stand-run.txt`. A live run
+skips it; a VM stand uses `guest_run`.
+
+## A web page without a window: `fetch`
+
+```toml
+[[step]]
+do = "fetch"
+url = "https://wehrwolfmann.github.io/rexon/ru/"   # https://, http:// or file://
+contains = ["releases/latest", "<html lang=\"ru\""]
+lacks = ["releases/download/v0.1.3"]
+untranslated = true                 # no English nobody translated in its text
+allow_english = ["Wallpaper Engine"]  # as for `untranslated`
+timeout = 30
+```
+
+A project's site, a download page, a feed: fetched with `curl` over the
+robot's own network (the stand's `offline` is the window's), saved as
+`NN-<step>-page.html`. It passes when the page is served (HTTP 200; a
+`file://` page that exists), its HTML holds every text of `contains` and none
+of `lacks`, and with `untranslated = true` none of the texts a reader reads —
+the words between the tags, `<title>`, `alt`, `title`, `aria-label`,
+`placeholder` and the description and `og:`/`twitter:` title metas; not
+scripts, styles, `<code>`, `<pre>`, `<kbd>` or `<svg>` — looks like English
+nobody translated (the same judge as `untranslated`, with `allow_english`
+and the shared `english-allow.txt`). The window is not involved.
 
 ## Another distribution: `[stand] distro`, `[[stand.system_file]]`
 

@@ -556,6 +556,13 @@ pub struct StandConfig {
     /// folder for the Steam sections. Nothing is written through them.
     #[serde(default)]
     pub share: Vec<String>,
+    /// Programs of this machine the stand window must not find (`hide =
+    /// ["plasmashell"]`): every folder of PATH that holds one is replaced by
+    /// a stand folder of links to all its other programs, so the window runs
+    /// as on a machine without them — "Plasma is not installed" checked on a
+    /// machine with Plasma. Plain names, no slash.
+    #[serde(default)]
+    pub hide: Vec<String>,
     /// Files written into the stand profile before the window starts
     /// (`[[stand.file]]`): a widget in `~/.config/conky`, an install log.
     #[serde(default, rename = "file")]
@@ -726,6 +733,12 @@ pub struct StandConfig {
     /// `os-release`.
     #[serde(default)]
     pub vm: Option<String>,
+    /// `vm_only = true`: the scenario means something only in its machine
+    /// (it installs or removes system packages, or needs the guest's
+    /// repositories), so `--no-vm` and `--all` without `--with-vm` skip it
+    /// instead of running it on this machine's stand.
+    #[serde(default)]
+    pub vm_only: bool,
     /// What goes into the machine (`[stand.deliver]`): the application as an
     /// AppImage or a package, and the guest files brought back.
     #[serde(default)]
@@ -1246,6 +1259,11 @@ fn check_stand_system(stand: &StandConfig) -> Result<(), String> {
                 .to_string(),
         );
     }
+    if stand.vm_only && stand.vm.is_none() {
+        return Err(
+            "scenario: [stand] vm_only without [stand] vm: no machine to run in".to_string(),
+        );
+    }
     crate::vm_stand::check_stand(
         stand.vm.as_deref(),
         stand.deliver.as_ref(),
@@ -1652,6 +1670,12 @@ struct RawStep {
     /// `guest_run`: the shell command run in the VM stand's guest (`sh -c`).
     #[serde(default)]
     command: Option<String>,
+    /// `fetch`: the page (`https://…`, `http://…` or `file://…`).
+    #[serde(default)]
+    url: Option<String>,
+    /// `fetch`: judge the page's own text for English nobody translated.
+    #[serde(default)]
+    untranslated: bool,
 }
 
 /// `area = { x = 600, y = 300, w = 400, h = 200 }`: screen pixels.
@@ -2299,6 +2323,35 @@ pub enum Action {
         contains: Vec<String>,
         background: bool,
     },
+    /// A web page without a window (`url`: `https://…`, `http://…` or
+    /// `file://…`): it is served (HTTP 200; a file that exists), its HTML
+    /// holds every text of `contains` and none of `lacks`, and with
+    /// `untranslated` its text (the words between the tags, `alt`, `title`,
+    /// `aria-label`, `<title>` and `content` of description metas — not
+    /// scripts, styles or code) has no English nobody translated
+    /// ([`looks_untranslated`], `allow_english` as for `untranslated`). The
+    /// network is the robot's own (the site as people get it), the window is
+    /// not involved: a project's site, a download page, a feed.
+    Fetch {
+        url: String,
+        contains: Vec<String>,
+        lacks: Vec<String>,
+        untranslated: bool,
+        allow: Vec<String>,
+    },
+    /// A shell command on a local stand, as the window's own programs run
+    /// there: the stand's environment (its HOME, XDG folders, session bus,
+    /// PATH) and its sandbox (the live HOME read-only, pkexec/sudo stubs).
+    /// What a person runs in a terminal next to the application — `xdg-mime
+    /// query default`, `gio info` — judged by its output: it passes when `sh
+    /// -c` exits with 0 within the step's timeout, its output (stdout and
+    /// stderr) holds every text of `contains` and none of `lacks`. A live run
+    /// skips it: the command is for the stand, never the person's session.
+    StandRun {
+        command: String,
+        contains: Vec<String>,
+        lacks: Vec<String>,
+    },
     /// A `.desktop` file as a menu reads it: every match of `path` has the
     /// `keys` (and, with `language`, their translations), its `Exec` starts
     /// a program that exists, and `desktop-file-validate` (when installed)
@@ -2749,6 +2802,13 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         cache: "/k".into(),
         state: "/s".into(),
     };
+    for h in &raw.stand.hide {
+        if h.is_empty() || h.contains('/') || h == "." || h == ".." {
+            return Err(format!(
+                "[stand] hide: \"{h}\" is not a program name (no slash)"
+            ));
+        }
+    }
     for sh in &raw.stand.share {
         let (dir, _) = sh.rsplit_once('/').unwrap_or(("", sh));
         if dir.contains('*') || sh.ends_with("/*") {
@@ -3592,6 +3652,44 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     Action::DesktopEntry { path, keys, language: r.language.clone(), except: r.except.clone() }
                 }
             }
+            "fetch" => {
+                let url = r.url.clone().unwrap_or_default();
+                if !["https://", "http://", "file://"].iter().any(|s| url.starts_with(s)) {
+                    return Err(format!("step {n} (fetch): needs url (https://, http:// or file://)"));
+                }
+                if !target.name.is_empty() || !target.role.is_empty() || !target.inside.is_empty() || r.window.is_some() || r.ocr {
+                    return Err(format!("step {n} (fetch): reads a page, not the window; give url, contains, lacks, untranslated, allow_english"));
+                }
+                if r.lacks.iter().any(|l| l.trim().is_empty()) {
+                    return Err(format!("step {n} (fetch): an empty entry in lacks"));
+                }
+                if !r.untranslated && !r.allow_english.is_empty() {
+                    return Err(format!("step {n} (fetch): allow_english goes with untranslated = true"));
+                }
+                Action::Fetch {
+                    url,
+                    contains: target.contains.clone(),
+                    lacks: r.lacks.clone(),
+                    untranslated: r.untranslated,
+                    allow: r.allow_english.clone(),
+                }
+            }
+            "stand_run" => {
+                let command = r.command.clone().unwrap_or_default();
+                if command.trim().is_empty() {
+                    return Err(format!("step {n} (stand_run): needs command"));
+                }
+                if raw.stand.vm.is_some() {
+                    return Err(format!("step {n} (stand_run): a VM stand runs commands with guest_run"));
+                }
+                if !target.name.is_empty() || !target.role.is_empty() || !target.inside.is_empty() || r.window.is_some() || r.background {
+                    return Err(format!("step {n} (stand_run): runs a command; give command, contains, lacks"));
+                }
+                if r.lacks.iter().any(|l| l.trim().is_empty()) {
+                    return Err(format!("step {n} (stand_run): an empty entry in lacks"));
+                }
+                Action::StandRun { command, contains: target.contains.clone(), lacks: r.lacks.clone() }
+            }
             "guest_run" => {
                 let command = r.command.clone().unwrap_or_default();
                 if command.trim().is_empty() {
@@ -3734,7 +3832,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, own_pictures, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, own_pictures, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run, stand_run, fetch)"
                 ))
             }
         };
@@ -3775,11 +3873,11 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         }
         if !matches!(
             action,
-            Action::Untranslated { .. } | Action::Accessible { .. }
+            Action::Untranslated { .. } | Action::Accessible { .. } | Action::Fetch { .. }
         ) && !r.allow_english.is_empty()
         {
             return Err(format!(
-                "step {n} ({}): allow_english is only for untranslated and accessible",
+                "step {n} ({}): allow_english is only for untranslated, accessible and fetch",
                 r.kind
             ));
         }
@@ -3837,9 +3935,17 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         if !matches!(action, Action::Tray { .. }) && !r.menu.list().is_empty() {
             return Err(format!("step {n} ({}): menu is only for tray", r.kind));
         }
-        if !matches!(action, Action::GuestRun { .. }) && r.command.is_some() {
+        if !matches!(action, Action::Fetch { .. }) && (r.url.is_some() || r.untranslated) {
             return Err(format!(
-                "step {n} ({}): command is only for guest_run",
+                "step {n} ({}): url and untranslated are only for fetch",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::GuestRun { .. } | Action::StandRun { .. })
+            && r.command.is_some()
+        {
+            return Err(format!(
+                "step {n} ({}): command is only for guest_run and stand_run",
                 r.kind
             ));
         }
@@ -4385,6 +4491,17 @@ fn default_label(a: &Action) -> String {
                 format!("in the guest: {short}{more}")
             }
         }
+        Action::StandRun { command, .. } => {
+            let line = command.lines().next().unwrap_or_default();
+            let short: String = line.chars().take(60).collect();
+            let more = if short.len() < command.trim_end().len() {
+                "…"
+            } else {
+                ""
+            };
+            format!("on the stand: {short}{more}")
+        }
+        Action::Fetch { url, .. } => format!("the page {url}"),
         Action::DesktopEntry { path, language, .. } => format!(
             "the shortcut {path}{}",
             language
@@ -6130,6 +6247,14 @@ pub fn ink_band(pic: &crate::visual_compare::Rgba, origin: (i32, i32), l: &OcrLi
 /// of its element: see [`ink_allowance`].
 pub const INK_ALLOWANCE: f64 = 0.6;
 
+/// Is `inner` wholly within `outer`?
+fn contains_rect(outer: (i32, i32, i32, i32), inner: (i32, i32, i32, i32)) -> bool {
+    inner.0 >= outer.0
+        && inner.1 >= outer.1
+        && inner.0 + inner.2 <= outer.0 + outer.2
+        && inner.1 + inner.3 <= outer.1 + outer.3
+}
+
 /// The text the screen really shows over the `cards` (OCR `lines`; only
 /// cards wholly in view are passed) stays where the tree says it is. The
 /// tree has the rectangle a text item was GIVEN; a text squeezed by its
@@ -6185,7 +6310,23 @@ pub fn check_ink(lines: &[OcrLine], cards: &[LaidCard], slack: i32) -> (usize, V
                 .filter(|p| inside(p.rect))
                 .min_by_key(|p| p.rect.2 as i64 * p.rect.3 as i64)
                 .map(|p| (&p.name, &p.rect, TEXT_ROLES.contains(&p.role.as_str())));
+            // A badge's own words over a picture (the «Wallhaven» mark on a
+            // wallpaper): the line's ink runs on into the photo around it,
+            // which is no text drawn past its place. The line must hold the
+            // part's own words and lie wholly on a picture part (not a text)
+            // that holds the part.
+            let on_picture = |name: &str, r: &(i32, i32, i32, i32)| {
+                words_of(&l.text, name)
+                    && c.parts.iter().any(|p| {
+                        !TEXT_ROLES.contains(&p.role.as_str())
+                            && contains_rect(p.rect, *r)
+                            && contains_rect(p.rect, lr)
+                    })
+            };
             match own {
+                Some((name, r, true))
+                    if sticks_out(lr, *r, ink_allowance(lines, *r, slack))
+                        && on_picture(name, r) => {}
                 Some((name, r, _)) if sticks_out(lr, *r, ink_allowance(lines, *r, slack)) => bad
                     .push(format!(
                         "\"{}\" ({}) is drawn past its own element \"{name}\" ({}) in \"{}\"",
@@ -7024,6 +7165,14 @@ pub const ENGLISH_FUNCTION_WORDS: &[&str] = &[
     "no", "not", "of", "on", "or", "that", "the", "this", "to", "with", "your",
 ];
 
+/// English function words that are also words of other Latin-script
+/// interface languages: «in» (German, Italian, Dutch), «a» (Spanish, Italian,
+/// Portuguese, French), «no» (Spanish, Italian, Portuguese), «on» (French),
+/// «an» (German). One of them does not make a phrase English — «Der Reiter
+/// „Desktops“ in Bewegung» is German — and is counted only with an
+/// unambiguous one beside it.
+pub const SHARED_FUNCTION_WORDS: &[&str] = &["a", "an", "in", "no", "on"];
+
 /// Does the window speak a language that is not English? An English (or
 /// unset, "C") interface has nothing to translate.
 pub fn language_needs_translation(language: &str) -> bool {
@@ -7072,6 +7221,158 @@ fn non_word_token(token: &str) -> bool {
     false
 }
 
+/// The texts a reader of HTML page `html` reads: the runs of text between
+/// the tags (entities decoded, whitespace folded), the `<title>`, and the
+/// `alt`, `title`, `aria-label` and `placeholder` attributes, plus the
+/// `content` of `<meta name="description">` and `og:`/`twitter:` titles and
+/// descriptions. Scripts, styles, `<code>`, `<pre>`, `<kbd>` and `<svg>` are
+/// not read: commands and file names are not interface text.
+pub fn page_texts(html: &str) -> Vec<String> {
+    fn decode(s: &str) -> String {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(i) = rest.find('&') {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            let Some(end) = tail.find(';').filter(|e| *e <= 10) else {
+                out.push('&');
+                rest = &tail[1..];
+                continue;
+            };
+            let ent = &tail[1..end];
+            let ch = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                "mdash" => Some('—'),
+                "ndash" => Some('–'),
+                "hellip" => Some('…'),
+                "laquo" => Some('«'),
+                "raquo" => Some('»'),
+                e if e.starts_with("#x") => u32::from_str_radix(&e[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32),
+                e if e.starts_with('#') => e[1..].parse().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            match ch {
+                Some(c) => {
+                    out.push(c);
+                    rest = &tail[end + 1..];
+                }
+                None => {
+                    out.push('&');
+                    rest = &tail[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    fn attr(tag: &str, name: &str) -> Option<String> {
+        let lower = tag.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(i) = lower[from..].find(name) {
+            let at = from + i;
+            from = at + name.len();
+            let before_ok = at > 0 && lower.as_bytes()[at - 1].is_ascii_whitespace();
+            let rest = lower[at + name.len()..].trim_start();
+            if !before_ok || !rest.starts_with('=') {
+                continue;
+            }
+            let start = tag.len() - rest.len() + 1;
+            let v = tag[start..].trim_start();
+            let q = v.chars().next()?;
+            if q == '"' || q == '\'' {
+                let body = &v[1..];
+                return body.find(q).map(|e| body[..e].to_string());
+            }
+            return Some(
+                v.split(|c: char| c.is_whitespace() || c == '>')
+                    .next()?
+                    .to_string(),
+            );
+        }
+        None
+    }
+    const SKIP: &[&str] = &["script", "style", "code", "pre", "kbd", "svg", "noscript"];
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |s: String| {
+        let s = decode(&s);
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    let mut skip: Option<String> = None;
+    let mut rest = html;
+    while !rest.is_empty() {
+        let Some(lt) = rest.find('<') else {
+            if skip.is_none() {
+                push(rest.to_string());
+            }
+            break;
+        };
+        if skip.is_none() {
+            push(rest[..lt].to_string());
+        }
+        let after = &rest[lt..];
+        if after.starts_with("<!--") {
+            rest = after.find("-->").map_or("", |e| &after[e + 3..]);
+            continue;
+        }
+        let Some(gt) = after.find('>') else { break };
+        let tag = &after[1..gt];
+        rest = &after[gt + 1..];
+        let closing = tag.starts_with('/');
+        let name: String = tag
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if let Some(open) = &skip {
+            if closing && &name == open {
+                skip = None;
+            }
+            continue;
+        }
+        if closing {
+            continue;
+        }
+        if SKIP.contains(&name.as_str()) && !tag.trim_end().ends_with('/') {
+            skip = Some(name);
+            continue;
+        }
+        for a in ["alt", "title", "aria-label", "placeholder"] {
+            if let Some(v) = attr(tag, a) {
+                push(v);
+            }
+        }
+        if name == "meta" {
+            let key = attr(tag, "name")
+                .or_else(|| attr(tag, "property"))
+                .unwrap_or_default();
+            if [
+                "description",
+                "og:title",
+                "og:description",
+                "twitter:title",
+                "twitter:description",
+            ]
+            .contains(&key.as_str())
+            {
+                if let Some(v) = attr(tag, "content") {
+                    push(v);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Why `text` looks like English nobody translated, or `None`.
 ///
 /// Only Latin strings are judged: one letter of another script (Cyrillic,
@@ -7107,10 +7408,25 @@ pub fn looks_untranslated(text: &str) -> Option<&'static str> {
         .iter()
         .filter(|w| ENGLISH_UI_WORDS.contains(&w.as_str()))
         .count();
-    let function = lower
+    let function_words: Vec<&String> = lower
         .iter()
         .filter(|w| ENGLISH_FUNCTION_WORDS.contains(&w.as_str()))
-        .count();
+        .collect();
+    // Only words shared with other languages: no proof of English — unless
+    // one opens the phrase as English does («No wallpapers found»); inside a
+    // phrase («Der Reiter „Desktops“ in Bewegung») it says nothing.
+    let opens = lower
+        .first()
+        .is_some_and(|w| SHARED_FUNCTION_WORDS.contains(&w.as_str()));
+    let function = if !opens
+        && function_words
+            .iter()
+            .all(|w| SHARED_FUNCTION_WORDS.contains(&w.as_str()))
+    {
+        0
+    } else {
+        function_words.len()
+    };
     if words.len() == 1 {
         return (ui == 1 && words[0].len() >= 3).then_some("an English interface word");
     }
@@ -7644,6 +7960,43 @@ pub fn latin_only(text: &str) -> bool {
             .all(|c| !c.is_alphabetic() || (c as u32) < 0x250)
 }
 
+/// Does `text` mix Latin letters with letters of another script («Шпалери
+/// HD», «GTK-теми»)? tesseract with the window's model first reads the Latin
+/// word in that script («НО» for «HD»), with English first the other words in
+/// Latin («Wnanepu»): such a name is read both ways and judged by its words
+/// ([`whole_by_words`]).
+pub fn mixed_script(text: &str) -> bool {
+    let latin = |c: char| c.is_alphabetic() && (c as u32) < 0x250;
+    text.chars().any(latin) && text.chars().any(|c| c.is_alphabetic() && !latin(c))
+}
+
+/// Is every word of `name` (split at spaces and hyphens) read in one of
+/// `reads`, its last word included? A name cut short loses its tail; a
+/// mixed-script name is whole when each of its words came out right in the
+/// read of its own script. Words are compared as letters and digits, case
+/// ignored, one misread letter in eight allowed.
+pub fn whole_by_words(name: &str, reads: &[String]) -> bool {
+    let words: Vec<Vec<char>> = name
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .map(ocr_letters)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return true;
+    }
+    let read_words: Vec<Vec<char>> = reads
+        .iter()
+        .flat_map(|r| r.split(|c: char| c.is_whitespace() || c == '-'))
+        .filter(|w| !w.trim_end().ends_with('…'))
+        .map(ocr_letters)
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().all(|w| {
+        let tolerance = w.len() / 8;
+        read_words.iter().any(|r| edit_distance(w, r) <= tolerance)
+    })
+}
+
 /// How much a crop of `height` px is enlarged for tesseract, in the order
 /// tried: four times first, six first for the small text of a badge (a crop
 /// under 20 px: an 11 px font, which at four times is read as nothing on the
@@ -7656,7 +8009,9 @@ pub fn ocr_scales(height: i32) -> [&'static str; 3] {
     }
 }
 
-pub fn ocr_languages(language: &str, installed: &[String]) -> String {
+/// The tesseract model of a window language (`de_DE.UTF-8` → `deu`), or ""
+/// for English and the languages without one here.
+pub fn ocr_model(language: &str) -> &'static str {
     let primary = language
         .trim()
         .to_lowercase()
@@ -7664,17 +8019,39 @@ pub fn ocr_languages(language: &str, installed: &[String]) -> String {
         .next()
         .unwrap_or("")
         .to_string();
-    let own = match primary.as_str() {
+    match primary.as_str() {
         "ru" => "rus",
         "uk" => "ukr",
         "de" => "deu",
         "fr" => "fra",
         "es" => "spa",
+        "it" => "ita",
         "pl" => "pol",
         "pt" => "por",
         "zh" => "chi_sim",
         _ => "",
-    };
+    }
+}
+
+/// A model of a Latin-script language: it reads Latin names (with their
+/// accents — «Configurações», «Apparence») better than English alone, and
+/// never turns them into another script the way `rus` does («SteamOS» →
+/// «Зеато$»).
+pub fn latin_script_model(model: &str) -> bool {
+    matches!(model, "deu" | "fra" | "spa" | "ita" | "pol" | "por")
+}
+
+/// The window language has a model of its own that is not installed: the
+/// model's name. A step that judges the window's own words by OCR cannot
+/// do it honestly with another language's model — it is skipped and says
+/// which model to install, never read with English instead.
+pub fn ocr_model_missing(language: &str, installed: &[String]) -> Option<&'static str> {
+    let own = ocr_model(language);
+    (!own.is_empty() && !installed.iter().any(|l| l == own)).then_some(own)
+}
+
+pub fn ocr_languages(language: &str, installed: &[String]) -> String {
+    let own = ocr_model(language);
     if !own.is_empty() && installed.iter().any(|l| l == own) {
         format!("{own}+eng")
     } else {
@@ -10337,6 +10714,32 @@ message = "window borders are returned separately"
         }
     }
 
+    /// The «Wallhaven» mark on a wallpaper: the ink of its last letters runs
+    /// on into the photo above it (measured 19.12.2026: «en» 14x24 at
+    /// 1303,506 over a 64x16 label at 1254,517). On a picture that is no
+    /// text drawn past its place; off a picture, or with other words, it is.
+    #[test]
+    fn a_badge_over_a_picture_may_ink_into_the_photo() {
+        let items = [
+            laid(1, "list item", "3240 × 2160", (1240, 480, 324, 300)),
+            laid(2, "push button", "Open large view", (1240, 490, 324, 170)),
+            laid(2, "label", "Wallhaven", (1254, 517, 64, 16)),
+            laid(2, "label", "3240 × 2160", (1252, 670, 300, 19)),
+        ];
+        let cards = laid_cards(&items, &role("list item"), None);
+        let (_, bad) = check_ink(&[line("en", (1303, 506, 14, 24))], &cards, INK_SLACK);
+        assert!(bad.is_empty(), "{bad:?}");
+        // Without the picture around it the same ink is drawn past the label.
+        let bare: Vec<_> = items
+            .iter()
+            .filter(|i| i.name != "Open large view")
+            .cloned()
+            .collect();
+        let cards = laid_cards(&bare, &role("list item"), None);
+        let (_, bad) = check_ink(&[line("en", (1303, 506, 14, 24))], &cards, INK_SLACK);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+    }
+
     #[test]
     fn ink_finds_text_drawn_past_its_element() {
         let cards = laid_cards(&movie_cards(38, 713), &role("list item"), None);
@@ -11429,6 +11832,13 @@ except = ["Restore"]
         let more = vec!["eng".to_string(), "pol".to_string(), "por".to_string()];
         assert_eq!(ocr_languages("pl_PL.UTF-8", &more), "pol+eng");
         assert_eq!(ocr_languages("pt_BR", &more), "por+eng");
+        let six = ["eng", "deu", "spa", "fra", "ukr", "chi_sim", "ita"].map(String::from);
+        assert_eq!(ocr_languages("it_IT.UTF-8", &six), "ita+eng");
+        assert_eq!(ocr_languages("zh_CN", &six), "chi_sim+eng");
+        assert_eq!(ocr_model_missing("pt_BR", &six), Some("por"));
+        assert_eq!(ocr_model_missing("de", &six), None);
+        assert_eq!(ocr_model_missing("en", &six), None);
+        assert!(latin_script_model("ita") && !latin_script_model("ukr"));
     }
 
     #[test]
@@ -12031,6 +12441,15 @@ mod stand_system_tests {
     }
 
     #[test]
+    fn vm_only_needs_its_machine() {
+        let s = stand("vm = \"aeon\"\nvm_only = true\n").unwrap();
+        assert!(s.stand.vm_only);
+        assert!(!stand("vm = \"aeon\"\n").unwrap().stand.vm_only);
+        let e = stand("vm_only = true\n").unwrap_err();
+        assert!(e.contains("vm_only without [stand] vm"), "{e}");
+    }
+
+    #[test]
     fn a_known_distro_gives_its_os_release() {
         let s = stand("distro = \"lmde\"\n").unwrap();
         let text = s.stand.os_release_text().unwrap();
@@ -12375,6 +12794,110 @@ mod stand_system_tests {
         }
         let stray = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\npath = \"~/x\"\n";
         assert!(with_steps("", stray).unwrap_err().contains("only for file"));
+    }
+
+    #[test]
+    fn a_mixed_script_name_is_whole_word_by_word() {
+        assert!(mixed_script("Шпалери HD"));
+        assert!(mixed_script("GTK-теми"));
+        assert!(!mixed_script("Шпалери"));
+        assert!(!mixed_script("HD Wallpapers"));
+        let reads = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(whole_by_words(
+            "Шпалери HD",
+            &reads(&["Ш Шпалери НО", "Ш Wnanepu HD"])
+        ));
+        assert!(whole_by_words(
+            "GTK-теми",
+            &reads(&["® сткК-теми", "Ф GTK-Temmn"])
+        ));
+        assert!(whole_by_words(
+            "GTK-теми",
+            &reads(&["Ф GTK-Ttemmn", "Ф GTK-Ttemmn", "Ф СстТкК-теми"])
+        ));
+        // The tail is gone in every read: cut.
+        assert!(!whole_by_words(
+            "Шпалери HD",
+            &reads(&["Ш Шпалери", "Ш Wnanepu"])
+        ));
+        assert!(!whole_by_words(
+            "Шпалери HD",
+            &reads(&["Шпалери H…", "Wnanepu H…"])
+        ));
+    }
+
+    #[test]
+    fn a_word_other_languages_share_does_not_make_a_phrase_english() {
+        assert_eq!(
+            looks_untranslated("Video abspielen: Der Reiter „Desktops“ in Bewegung"),
+            None
+        );
+        assert_eq!(
+            looks_untranslated("Riproduci il video: la scheda Steam in movimento"),
+            None
+        );
+        assert!(looks_untranslated("Play the video in the Desktops tab").is_some());
+        assert!(looks_untranslated("Enable audio for this wallpaper").is_some());
+    }
+
+    #[test]
+    fn page_texts_read_what_a_reader_reads() {
+        let html = r#"<html><head><title>Rexon &mdash; themes</title>
+<meta name="description" content="Download Rexon">
+<style>.a{content:"Install now"}</style><script>let x = "Click here";</script></head>
+<body><a href="/x" title="Open the page">Скачать</a> <img alt="Main window" src="a.png">
+<pre><code>sudo pacman -U rexon.pkg</code></pre><!-- Hidden note -->
+<p>Star &laquo;Rexon&raquo;&nbsp;on GitHub</p></body></html>"#;
+        let t = page_texts(html);
+        assert!(t.contains(&"Rexon — themes".to_string()), "{t:?}");
+        assert!(t.contains(&"Download Rexon".to_string()));
+        assert!(t.contains(&"Open the page".to_string()));
+        assert!(t.contains(&"Main window".to_string()));
+        assert!(t.contains(&"Star «Rexon» on GitHub".to_string()));
+        assert!(t.contains(&"Скачать".to_string()));
+        for never in ["Install now", "Click here", "sudo", "Hidden note"] {
+            assert!(!t.iter().any(|x| x.contains(never)), "{never}: {t:?}");
+        }
+    }
+
+    #[test]
+    fn fetch_and_stand_run_are_window_free_steps() {
+        let f = "\n[[step]]\ndo = \"fetch\"\nurl = \"https://example.org/ru/\"\ncontains = \"v0.1.4\"\nlacks = [\"v0.1.3\"]\nuntranslated = true\nallow_english = [\"Rexon\"]\n";
+        let s = with_steps("", f).unwrap();
+        assert_eq!(
+            s.steps[0].action,
+            Action::Fetch {
+                url: "https://example.org/ru/".into(),
+                contains: vec!["v0.1.4".into()],
+                lacks: vec!["v0.1.3".into()],
+                untranslated: true,
+                allow: vec!["Rexon".into()],
+            }
+        );
+        assert!(with_steps("", "\n[[step]]\ndo = \"fetch\"\nurl = \"ftp://x\"\n").is_err());
+        assert!(with_steps(
+            "",
+            "\n[[step]]\ndo = \"fetch\"\nurl = \"https://x\"\nallow_english = [\"A\"]\n"
+        )
+        .unwrap_err()
+        .contains("untranslated = true"));
+        assert!(with_steps(
+            "",
+            "\n[[step]]\ndo = \"note\"\nmessage = \"m\"\nurl = \"https://x\"\n"
+        )
+        .unwrap_err()
+        .contains("only for fetch"));
+        let r = "\n[[step]]\ndo = \"stand_run\"\ncommand = \"xdg-mime query default x\"\ncontains = \"rexon\"\nlacks = [\"none\"]\n";
+        let s = with_steps("", r).unwrap();
+        assert_eq!(s.steps[0].label, "on the stand: xdg-mime query default x");
+        assert!(with_steps("vm = \"lmde\"\n", r)
+            .unwrap_err()
+            .contains("guest_run"));
+        assert!(with_steps(
+            "",
+            "\n[[step]]\ndo = \"stand_run\"\ncommand = \"x\"\nname = \"A\"\n"
+        )
+        .is_err());
     }
 
     #[test]

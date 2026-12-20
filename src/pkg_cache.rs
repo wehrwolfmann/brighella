@@ -294,9 +294,19 @@ fn expand(p: &str) -> PathBuf {
 fn without_inherited_fds(cmd: &mut Command) -> &mut Command {
     use std::os::unix::process::CommandExt;
     // SAFETY: close_range is async-signal-safe and touches no memory.
+    // The raw system call, not glibc's wrapper: that one exists only from
+    // glibc 2.34, and a robot linked against an older C library (the
+    // AppImage's glibc 2.28 sysroot) failed with "undefined reference to
+    // close_range". On a kernel without it (before 5.9) the call fails with
+    // ENOSYS and the descriptors stay as they were.
     unsafe {
         cmd.pre_exec(|| {
-            libc::close_range(3, libc::c_uint::MAX, 0);
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                0 as libc::c_uint,
+            );
             Ok(())
         })
     }
