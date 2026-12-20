@@ -2448,6 +2448,24 @@ struct XWin {
     viewable: bool,
 }
 
+/// Waits until `display` shows a viewable X window of `class` and returns its
+/// id: the sign a window without an accessibility bridge is up.
+fn wait_x_window(display: &str, class: &str, timeout: Duration) -> Result<u64, String> {
+    let t = Instant::now();
+    loop {
+        if let Some(w) = x_windows(display, class)?.into_iter().find(|w| w.viewable) {
+            return Ok(w.id);
+        }
+        if t.elapsed() >= timeout {
+            return Err(format!(
+                "no viewable X window of WM_CLASS «{class}» in {} s (see window.log)",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// The X windows of `display` whose `WM_CLASS` instance or class is
 /// `class`, anywhere in the tree (a reparenting window manager puts them
 /// into its frames).
@@ -11227,21 +11245,33 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             a.window.display(),
             language.as_deref().unwrap_or("as the session")
         ));
-        let (bus, pid, win) = find_app(&at, Some(owner), None, Duration::from_secs(60))
+        if let Some(class) = scen.stand.x_class.as_deref() {
+            // The window publishes nothing to AT-SPI: its X window is the
+            // sign it is up; the steps never read the tree.
+            let id = wait_x_window(&st.display, class, Duration::from_secs(60))?;
+            journal.line(&format!(
+                "stand: X window 0x{id:x} of WM_CLASS «{class}» (not on the accessibility bus)"
+            ));
+            stand = Some(st);
+            let none = OwnedObjectPath::try_from("/").map_err(|e| e.to_string())?;
+            Session::new(at, String::new(), owner, (String::new(), none))
+        } else {
+            let (bus, pid, win) = find_app(&at, Some(owner), None, Duration::from_secs(60))
             .ok_or_else(|| {
                 format!(
                     "the app window did not appear on the accessibility bus in 60 s (see window.log){}",
                     missing_bridge_hint(owner)
                 )
             })?;
-        if !a.keep_size {
-            journal.line(&format!(
-                "stand: {}",
-                st.resize(pid, scen.stand.window_size)
-            ));
+            if !a.keep_size {
+                journal.line(&format!(
+                    "stand: {}",
+                    st.resize(pid, scen.stand.window_size)
+                ));
+            }
+            stand = Some(st);
+            Session::new(at, bus, pid, win)
         }
-        stand = Some(st);
-        Session::new(at, bus, pid, win)
     };
     std::thread::sleep(scen.settle.max(Duration::from_secs(2)));
     // Live, the robot attaches to the window that runs: the person's own,

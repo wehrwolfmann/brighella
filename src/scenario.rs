@@ -699,6 +699,14 @@ pub struct StandConfig {
     /// (`do = "tray"`). See [`crate::tray`].
     #[serde(default)]
     pub tray: bool,
+    /// The window publishes nothing to AT-SPI (a toolkit without an
+    /// accessibility bridge yet, e.g. a Vulkan UI): the stand waits for its
+    /// X window of this `WM_CLASS` (instance or class) instead of the
+    /// accessibility tree, and the steps are only those that do not read the
+    /// tree ([`X_CLASS_STEPS`]): a property of the window is read with
+    /// `stand_run` (`xprop`).
+    #[serde(default)]
+    pub x_class: Option<String>,
     /// A compositor session INSTEAD of the application window (`session =
     /// "sway-systemd"`, [`crate::session_stand::SESSION_KINDS`]): its own
     /// `systemd --user` manager and session bus, a headless compositor started
@@ -2545,6 +2553,16 @@ pub const STAND_PROCESSES: &[&str] = &["daemon", "client"];
 
 /// `x_window`: the states of an X window judged by its `WM_STATE`.
 pub const X_WINDOW_STATES: &[&str] = &["normal", "iconic", "withdrawn"];
+/// The steps of a stand whose window is not on the accessibility bus
+/// ([`StandConfig::x_class`]): none of them reads the tree.
+pub const X_CLASS_STEPS: &[&str] = &[
+    "stand_run",
+    "fetch",
+    "file",
+    "desktop_entry",
+    "sleep",
+    "note",
+];
 
 /// How long `unchanged` watches by default, seconds.
 pub const DEFAULT_HOLD_S: f64 = 3.0;
@@ -3088,6 +3106,29 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         || !raw.stand.beacon.is_empty()
     {
         return Err("scenario: [stand] session_wait, sync_args and beacon are for a session stand (session = ...)".to_string());
+    }
+    if let Some(class) = raw.stand.x_class.as_deref() {
+        if class.trim().is_empty() {
+            return Err(
+                "scenario: [stand] x_class is empty (the WM_CLASS of the window)".to_string(),
+            );
+        }
+        if desktop.is_some() || raw.stand.session.is_some() || raw.stand.vm.is_some() {
+            return Err(
+                "scenario: [stand] x_class is for the plain stand (no desktop, session or vm)"
+                    .to_string(),
+            );
+        }
+        for (i, r) in raw.steps.iter().enumerate() {
+            if !X_CLASS_STEPS.contains(&r.kind.as_str()) {
+                return Err(format!(
+                    "step {}: do = \"{}\" reads the accessibility tree; with [stand] x_class: {}",
+                    i + 1,
+                    r.kind,
+                    X_CLASS_STEPS.join(", ")
+                ));
+            }
+        }
     }
     let with_window = desktop.is_some() && raw.stand.window;
     let default_timeout = Duration::from_secs_f64(DEFAULT_TIMEOUT_S);
@@ -12898,6 +12939,25 @@ mod stand_system_tests {
             "\n[[step]]\ndo = \"stand_run\"\ncommand = \"x\"\nname = \"A\"\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn x_class_stand_takes_only_tree_free_steps() {
+        let r = "\n[[step]]\ndo = \"stand_run\"\ncommand = \"xprop -name w _NET_WM_ICON\"\ncontains = \"Icon (16 x 16)\"\n";
+        let s = with_steps("x_class = \"org.vui.interaction\"\n", r).unwrap();
+        assert_eq!(s.stand.x_class.as_deref(), Some("org.vui.interaction"));
+        assert!(with_steps("x_class = \" \"\n", r)
+            .unwrap_err()
+            .contains("x_class is empty"));
+        assert!(with_steps(
+            "x_class = \"w\"\n",
+            "\n[[step]]\ndo = \"press\"\nname = \"Apply\"\n"
+        )
+        .unwrap_err()
+        .contains("reads the accessibility tree"));
+        assert!(with_steps("x_class = \"w\"\nvm = \"lmde\"\n", r)
+            .unwrap_err()
+            .contains("plain stand"));
     }
 
     #[test]
