@@ -134,7 +134,8 @@ pub struct Suite {
     #[serde(default)]
     pub decompile_args: Option<Vec<String>>,
     /// engine-order: a run whose log already holds a result is not repeated
-    /// (an interrupted comparison goes on where it stopped).
+    /// (an interrupted comparison goes on where it stopped) — if its inputs
+    /// are unchanged: the jar, the engine config, the options, the binary.
     #[serde(default)]
     pub resume: bool,
     /// Negative controls: the check on a spoiled input must fail.
@@ -1428,8 +1429,106 @@ fn stem_of(jar: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Decompiles every jar with one engine config; the numbers by jar and the
-/// jars that gave none.
+/// The jars' keys: the file name, and for a name that two jars share also a
+/// short hash of the path (`a/field.jar`, `b/field.jar` → `field-1a2b3c4d`,
+/// `field-5e6f7a8b`), so that each has its own output, log and row.
+pub fn jar_keys(jars: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    jars.iter()
+        .map(|jar| {
+            let stem = stem_of(jar);
+            let shared = jars.iter().filter(|j| stem_of(j) == stem).count() > 1;
+            let key = if shared {
+                let h = Fnv::of(jar.as_os_str().as_encoded_bytes()) as u32;
+                format!("{stem}-{h:08x}")
+            } else {
+                stem
+            };
+            (key, jar.clone())
+        })
+        .collect()
+}
+
+/// FNV-1a, 64 bits: a hash that stays the same from one build to the next
+/// (keys and fingerprints are written to disk), not a secure one.
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+    fn feed(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    fn of(bytes: &[u8]) -> u64 {
+        let mut h = Fnv::new();
+        h.feed(bytes);
+        h.0
+    }
+}
+
+/// The hash and size of a file's bytes ("missing" when it cannot be read).
+fn file_hash(p: &Path) -> String {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(p) else {
+        return "missing".into();
+    };
+    let (mut h, mut buf, mut size) = (Fnv::new(), vec![0u8; 1 << 16], 0u64);
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                h.feed(&buf[..n]);
+                size += n as u64;
+            }
+            Err(_) => return "unreadable".into(),
+        }
+    }
+    format!("{:016x} {size}", h.0)
+}
+
+/// The program a command name runs: a path as given, a bare name looked up
+/// in `PATH`.
+fn resolve_program(name: &str) -> PathBuf {
+    if name.contains('/') {
+        return PathBuf::from(name);
+    }
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// What a decompile run's result depends on: the jar's bytes, the engine
+/// config's bytes (the engines and their order), the options and the
+/// Arlecchino binary (its path, size and modification time). A resumed run
+/// reuses a log only when this is unchanged.
+pub fn run_inputs(arlecchino: &str, jar: &Path, config: &Path, args: &[String]) -> String {
+    let bin = resolve_program(arlecchino);
+    let stamp = std::fs::metadata(&bin).map_or("missing".to_string(), |m| {
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        format!("{} {mtime}", m.len())
+    });
+    format!(
+        "jar {}\nconfig {}\nargs {}\narlecchino {} {stamp}\n",
+        file_hash(jar),
+        file_hash(config),
+        serde_json::to_string(args).unwrap_or_default(),
+        bin.display()
+    )
+}
+
+/// Decompiles every jar with one engine config; the numbers by jar key and
+/// the jars that gave none. With `resume`, a log that holds a result is
+/// reused only if its run had the same inputs (`{key}.inputs`).
 fn decompile_all(
     s: &Suite,
     r: &Runner,
@@ -1437,19 +1536,20 @@ fn decompile_all(
     vars: &BTreeMap<&str, String>,
     label: &str,
     config: &Path,
-    jars: &[PathBuf],
+    jars: &[(String, PathBuf)],
 ) -> (BTreeMap<String, Score>, Vec<String>) {
-    let args = s
+    let args: Vec<String> = s
         .decompile_args
         .clone()
-        .unwrap_or_else(|| vec!["--no-metrics".into(), "--semdiff".into()]);
+        .unwrap_or_else(|| vec!["--no-metrics".into(), "--semdiff".into()])
+        .iter()
+        .map(|a| subst(a, vars))
+        .collect();
     let vdir = dir.join(label);
     let _ = std::fs::create_dir_all(&vdir);
     let (mut got, mut missing) = (BTreeMap::new(), Vec::new());
-    for jar in jars {
-        let stem = stem_of(jar);
-        let out = vdir.join(&stem);
-        let _ = std::fs::remove_dir_all(&out);
+    for (key, jar) in jars {
+        let out = vdir.join(key);
         let mut argv = vec![
             vars["arlecchino"].clone(),
             "decompile".into(),
@@ -1459,22 +1559,27 @@ fn decompile_all(
             "--config".into(),
             config.to_string_lossy().into_owned(),
         ];
-        argv.extend(args.iter().map(|a| subst(a, vars)));
-        let log = vdir.join(format!("{stem}.log"));
-        if s.resume {
+        argv.extend(args.iter().cloned());
+        let log = vdir.join(format!("{key}.log"));
+        let stamp = vdir.join(format!("{key}.inputs"));
+        let inputs = run_inputs(&vars["arlecchino"], jar, config, &args);
+        if s.resume && std::fs::read_to_string(&stamp).is_ok_and(|t| t == inputs) {
             if let Some(sc) = parse_decompile(&std::fs::read_to_string(&log).unwrap_or_default()) {
-                got.insert(stem, sc);
+                got.insert(key.clone(), sc);
                 continue;
             }
         }
+        let _ = std::fs::remove_file(&stamp);
+        let _ = std::fs::remove_dir_all(&out);
         let e = r.run(&argv, None, &[], &log);
         // the trees are large and only the numbers are kept
         let _ = std::fs::remove_dir_all(&out);
         match parse_decompile(&std::fs::read_to_string(&log).unwrap_or_default()) {
             Some(sc) if !e.timed_out => {
-                got.insert(stem, sc);
+                let _ = std::fs::write(&stamp, &inputs);
+                got.insert(key.clone(), sc);
             }
-            _ => missing.push(format!("{stem} ({})", ended(&e))),
+            _ => missing.push(format!("{key} ({})", ended(&e))),
         }
     }
     (got, missing)
@@ -1494,6 +1599,7 @@ fn engine_order(s: &Suite, r: &Runner, dir: &Path, vars: &BTreeMap<&str, String>
     if jars.is_empty() {
         return vec![row("jars".into(), "FAILED", "no jar found".into())];
     }
+    let jars = jar_keys(&jars);
     let ref_name = s
         .reference
         .clone()
@@ -1522,11 +1628,16 @@ fn engine_order(s: &Suite, r: &Runner, dir: &Path, vars: &BTreeMap<&str, String>
     md.push_str("\n|---|");
     md.push_str(&"---:|".repeat(results.len()));
     md.push('\n');
-    for jar in &jars {
-        let stem = stem_of(jar);
-        let _ = write!(md, "| {stem} |");
+    for (key, jar) in &jars {
+        // a key that is not the file name: a name two jars share, told apart
+        // by their paths
+        if *key == stem_of(jar) {
+            let _ = write!(md, "| {key} |");
+        } else {
+            let _ = write!(md, "| {key} ({}) |", jar.display());
+        }
         for (_, g, _) in &results {
-            let _ = write!(md, " {} |", g.get(&stem).map_or("—".into(), Score::show));
+            let _ = write!(md, " {} |", g.get(key).map_or("—".into(), Score::show));
         }
         md.push('\n');
     }
@@ -2268,5 +2379,135 @@ mod tests {
         );
         assert!(!t.contains("cfr"), "{t}");
         assert_eq!(spoil_engines("[[engine]]\nname = \"one\"\n"), None);
+    }
+
+    /// A scratch folder with a fake `arlecchino decompile`: its isolated sum
+    /// is the `n=` of the config plus the number in the jar, and each run
+    /// is counted in `runs`.
+    fn fake_decompile(name: &str) -> (PathBuf, PathBuf, Runner) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        let arl = root.join("arlecchino");
+        std::fs::write(
+            &arl,
+            "#!/bin/sh\necho run >> \"$(dirname \"$0\")/runs\"\n\
+             n=$(sed -n 's/^n=//p' \"$6\"); j=$(cat \"$2\")\n\
+             echo \"RESULT merged: isolated-sum=$((n + j)), whole-tree errors=0 (classes still failing: 0)\"\n\
+             echo '  no semantic drift flagged.'\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&arl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = Runner {
+            env: quiet_env(&root.join("work")),
+            timeout: Duration::from_secs(30),
+        };
+        (root, arl, r)
+    }
+
+    fn runs(root: &Path) -> usize {
+        std::fs::read_to_string(root.join("runs"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    /// A resumed comparison reuses a log only when its run had the same
+    /// inputs: a changed engine config, jar, option or Arlecchino binary is
+    /// decompiled again, not judged by the old numbers.
+    #[test]
+    fn resume_reuses_a_log_only_for_the_same_inputs() {
+        let (root, arl, r) = fake_decompile("resume");
+        let (jar, cfg) = (root.join("game.jar"), root.join("engines.toml"));
+        std::fs::write(&jar, "0").unwrap();
+        std::fs::write(&cfg, "n=5\n").unwrap();
+        let mut s = Suite {
+            resume: true,
+            ..Suite::default()
+        };
+        let mut vars = BTreeMap::new();
+        vars.insert("arlecchino", arl.to_string_lossy().into_owned());
+        let dir = root.join("work");
+        let jars = jar_keys(std::slice::from_ref(&jar));
+        let isolated = |s: &Suite| {
+            let (got, missing) = decompile_all(s, &r, &dir, &vars, "v", &cfg, &jars);
+            assert!(missing.is_empty(), "{missing:?}");
+            got["game"].isolated
+        };
+        assert_eq!((isolated(&s), runs(&root)), (5, 1));
+        assert_eq!((isolated(&s), runs(&root)), (5, 1), "same inputs: reused");
+        std::fs::write(&cfg, "n=7\n").unwrap();
+        assert_eq!((isolated(&s), runs(&root)), (7, 2), "another engine list");
+        std::fs::write(&jar, "1").unwrap();
+        assert_eq!((isolated(&s), runs(&root)), (8, 3), "another jar");
+        s.decompile_args = Some(vec!["--no-metrics".into()]);
+        assert_eq!((isolated(&s), runs(&root)), (8, 4), "other options");
+        let mut script = std::fs::read_to_string(&arl).unwrap();
+        script.push_str("# rebuilt\n");
+        std::fs::write(&arl, script).unwrap();
+        assert_eq!((isolated(&s), runs(&root)), (8, 5), "another binary");
+        assert_eq!((isolated(&s), runs(&root)), (8, 5), "and reused again");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two jars with one file name in different folders each get their own
+    /// key, log and numbers, and the report tells them apart by path.
+    #[test]
+    fn jars_with_one_name_in_two_folders_are_kept_apart() {
+        let (root, arl, r) = fake_decompile("same-name");
+        for (d, n) in [("a", "1"), ("b", "2")] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::write(root.join(d).join("field.jar"), n).unwrap();
+        }
+        std::fs::write(root.join("a").join("other.jar"), "3").unwrap();
+        for (c, n) in [("ref.toml", "0"), ("alt.toml", "0")] {
+            std::fs::write(root.join(c), format!("n={n}\n")).unwrap();
+        }
+        let s = Suite {
+            name: "order".into(),
+            kind: "engine-order".into(),
+            jars: vec![
+                root.join("a").to_string_lossy().into_owned(),
+                root.join("b").to_string_lossy().into_owned(),
+            ],
+            variants: ["ref", "alt"]
+                .iter()
+                .map(|v| Variant {
+                    name: (*v).into(),
+                    config: root
+                        .join(format!("{v}.toml"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    claim: None,
+                })
+                .collect(),
+            ..Suite::default()
+        };
+        let mut vars = BTreeMap::new();
+        vars.insert("arlecchino", arl.to_string_lossy().into_owned());
+        let dir = root.join("work");
+        let keys = jar_keys(&jars_of(&s, &vars));
+        let names: Vec<&str> = keys.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names.len(), 3);
+        assert_eq!(names[1], "other", "a name of its own stays as it is");
+        assert!(names[0].starts_with("field-") && names[2].starts_with("field-"));
+        assert_ne!(names[0], names[2]);
+        let (got, missing) =
+            decompile_all(&s, &r, &dir, &vars, "ref", &root.join("ref.toml"), &keys);
+        assert!(missing.is_empty(), "{missing:?}");
+        let sums: Vec<u64> = names.iter().map(|k| got[*k].isolated).collect();
+        assert_eq!(sums, [1, 3, 2], "each jar keeps its own numbers");
+        engine_order(&s, &r, &dir, &vars);
+        let md = std::fs::read_to_string(dir.join("engine-order.md")).unwrap();
+        for d in ["a", "b"] {
+            let p = root.join(d).join("field.jar");
+            assert!(md.contains(&format!("({}) |", p.display())), "{md}");
+        }
+        assert!(md.contains("| other |"), "{md}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
