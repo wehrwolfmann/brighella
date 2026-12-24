@@ -31,6 +31,14 @@
 //! * **tool-parity** — a rewritten tool against what the old one gave on the
 //!   same real inputs (`golden`, a folder per `[[suite.case]]`): every output
 //!   file byte for byte or by numbers (see [`crate::j2me_parity`]).
+//! * **engine-order** — the same jars decompiled (`arlecchino decompile`)
+//!   with several engine lists (`[[suite.variant]]`, each an engine config:
+//!   another order, an engine more or less) and compared with the reference
+//!   variant on the gate's numbers: the isolated error sum, the whole-tree
+//!   errors, the classes still failing and, with `--semdiff`, the drifted
+//!   methods. A variant may carry a claim (`not-worse`, `better`) that the
+//!   numbers must bear out. Its built-in control: the reference cut down to
+//!   its first engine must be judged worse.
 //!
 //! **A check that cannot fail proves nothing.** Every suite can carry
 //! `[[suite.control]]`s: the same check on a spoiled input (a stale runtime, a
@@ -58,7 +66,7 @@ use crate::j2me::{expand, quiet_env, Config, Runner, StepEnd};
 pub struct Suite {
     pub name: String,
     /// `cargo-test`, `replay-list`, `wine-media`, `command`, `midp-rt-fresh`
-    /// or `tool-parity`.
+    /// `tool-parity` or `engine-order`.
     pub kind: String,
     /// The tools of this suite, instead of `[tools]` (a checkout under test).
     #[serde(default)]
@@ -114,6 +122,21 @@ pub struct Suite {
     /// replay-list: spoil a recording to prove the replay can fail (default on).
     #[serde(default)]
     pub spoil: Option<bool>,
+    /// engine-order: the jars (a folder stands for its `*.jar`), the engine
+    /// lists compared, the one they are compared with (default: the first),
+    /// the options of `decompile` (default `--no-metrics --semdiff`).
+    #[serde(default)]
+    pub jars: Vec<String>,
+    #[serde(default, rename = "variant")]
+    pub variants: Vec<Variant>,
+    #[serde(default)]
+    pub reference: Option<String>,
+    #[serde(default)]
+    pub decompile_args: Option<Vec<String>>,
+    /// engine-order: a run whose log already holds a result is not repeated
+    /// (an interrupted comparison goes on where it stopped).
+    #[serde(default)]
+    pub resume: bool,
     /// Negative controls: the check on a spoiled input must fail.
     #[serde(default, rename = "control")]
     pub controls: Vec<Control>,
@@ -136,6 +159,18 @@ pub struct Metric {
     pub min: Option<f64>,
     #[serde(default)]
     pub max: Option<f64>,
+}
+
+/// An engine list of an `engine-order` suite: an Arlecchino engine config and
+/// what it claims against the reference (`not-worse`, `better`; none: the
+/// numbers are only reported).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Variant {
+    pub name: String,
+    pub config: String,
+    #[serde(default)]
+    pub claim: Option<String>,
 }
 
 /// A negative control of a suite: the check's own judgement on a spoiled
@@ -306,8 +341,9 @@ impl Suite {
             "command" => Ok(()),
             "midp-rt-fresh" => Ok(()),
             "tool-parity" => crate::j2me_parity::validate(&self.name, &self.golden, &self.cases),
+            "engine-order" => self.validate_engine_order(),
             k => Err(format!(
-                "suite {}: unknown kind {k} (cargo-test, replay-list, wine-media, command, midp-rt-fresh, tool-parity)",
+                "suite {}: unknown kind {k} (cargo-test, replay-list, wine-media, command, midp-rt-fresh, tool-parity, engine-order)",
                 self.name
             )),
         }?;
@@ -486,6 +522,7 @@ pub fn run(
                     detail,
                 }),
             ),
+            "engine-order" => rows.extend(engine_order(s, &r, &dir, &vars)),
             _ => rows.extend(wine_media(cfg, s, &r, &dir)),
         }
         rows.extend(controls(s, &r, &dir, &vars));
@@ -1186,6 +1223,413 @@ fn midp_rt_fresh(cfg: &Config, s: &Suite, dir: &Path) -> Vec<Row> {
     rows
 }
 
+impl Suite {
+    fn validate_engine_order(&self) -> Result<(), String> {
+        let bad = |w: String| Err(format!("suite {}: engine-order {w}", self.name));
+        if self.jars.is_empty() {
+            return bad("needs jars".into());
+        }
+        if self.variants.len() < 2 {
+            return bad("needs two [[suite.variant]] at least".into());
+        }
+        for (i, v) in self.variants.iter().enumerate() {
+            if v.name.is_empty() || v.config.is_empty() {
+                return bad(format!("variant {}: needs name and config", i + 1));
+            }
+            if self.variants[..i].iter().any(|w| w.name == v.name) {
+                return bad(format!("variant {}: twice", v.name));
+            }
+            if let Some(c) = &v.claim {
+                if !matches!(c.as_str(), "not-worse" | "better") {
+                    return bad(format!("variant {}: claim {c} (not-worse, better)", v.name));
+                }
+            }
+        }
+        if let Some(r) = &self.reference {
+            if !self.variants.iter().any(|v| &v.name == r) {
+                return bad(format!("reference {r} is no variant"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The gate's numbers of one `arlecchino decompile` run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Score {
+    pub isolated: u64,
+    /// javac stops at 100: 100 means "100 or more".
+    pub tree: u64,
+    pub failing: u64,
+    /// Methods flagged by `--semdiff` (None: not measured).
+    pub semdiff: Option<u64>,
+}
+
+impl Score {
+    fn add(&mut self, o: &Score) {
+        self.isolated += o.isolated;
+        self.tree += o.tree;
+        self.failing += o.failing;
+        self.semdiff = match (self.semdiff, o.semdiff) {
+            (Some(a), Some(b)) => Some(a + b),
+            _ => None,
+        };
+    }
+
+    /// `isolated / tree / failing / semdiff`, as the reports write it.
+    pub fn show(&self) -> String {
+        format!(
+            "{}/{}/{}/{}",
+            self.isolated,
+            self.tree,
+            self.failing,
+            self.semdiff.map_or("-".into(), |n| n.to_string())
+        )
+    }
+
+    fn parts(&self) -> [Option<u64>; 4] {
+        [
+            Some(self.isolated),
+            Some(self.tree),
+            Some(self.failing),
+            self.semdiff,
+        ]
+    }
+}
+
+/// The numbers of a `decompile` log: the last `RESULT merged:` line (the
+/// isolated sum, the whole-tree errors, the classes still failing) and the
+/// semdiff verdict. None: the run gave no result.
+pub fn parse_decompile(log: &str) -> Option<Score> {
+    let line = log
+        .lines()
+        .rev()
+        .find(|l| l.contains("RESULT merged: isolated-sum="))?;
+    let num = |key: &str| -> Option<u64> {
+        let i = line.find(key)? + key.len();
+        let n: String = line[i..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        n.parse().ok()
+    };
+    let semdiff = if log.contains("no semantic drift flagged") {
+        Some(0)
+    } else {
+        log.lines().rev().find_map(|l| {
+            let rest = l.trim_start().strip_prefix("FLAGGED ")?;
+            rest.split_whitespace().next()?.parse().ok()
+        })
+    };
+    Some(Score {
+        isolated: num("isolated-sum=")?,
+        tree: num("whole-tree errors=")?,
+        failing: num("classes still failing: ").unwrap_or(0),
+        semdiff,
+    })
+}
+
+/// How a variant stands to the reference, over the jars both have.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cmp {
+    pub reference: Score,
+    pub variant: Score,
+    /// `better`, `equal`, `worse` or `mixed` (better in one number, worse in
+    /// another).
+    pub verdict: &'static str,
+    /// The jars whose numbers differ: `jar ref→variant`.
+    pub differs: Vec<String>,
+}
+
+/// Compares the totals number by number (semdiff only when both measured it).
+pub fn compare(reference: &BTreeMap<String, Score>, variant: &BTreeMap<String, Score>) -> Cmp {
+    let (mut r, mut v) = (Score::default(), Score::default());
+    r.semdiff = Some(0);
+    v.semdiff = Some(0);
+    let mut differs = Vec::new();
+    for (jar, a) in reference {
+        let Some(b) = variant.get(jar) else { continue };
+        r.add(a);
+        v.add(b);
+        if a != b {
+            differs.push(format!("{jar} {}→{}", a.show(), b.show()));
+        }
+    }
+    let (mut less, mut more) = (false, false);
+    for (a, b) in r.parts().iter().zip(v.parts().iter()) {
+        if let (Some(a), Some(b)) = (a, b) {
+            less |= b < a;
+            more |= b > a;
+        }
+    }
+    let verdict = match (less, more) {
+        (true, true) => "mixed",
+        (true, false) => "better",
+        (false, true) => "worse",
+        (false, false) => "equal",
+    };
+    Cmp {
+        reference: r,
+        variant: v,
+        verdict,
+        differs,
+    }
+}
+
+/// Whether a claim holds for a comparison's verdict.
+pub fn claim_holds(claim: &str, verdict: &str) -> bool {
+    match claim {
+        "better" => verdict == "better",
+        _ => matches!(verdict, "better" | "equal"),
+    }
+}
+
+/// The control's spoiled engine list: the config cut down to its first
+/// `[[engine]]` (what comes before it — `engines_root` — kept). None: a
+/// config with fewer than two engines, which cannot be cut down.
+pub fn spoil_engines(config: &str) -> Option<String> {
+    let starts: Vec<usize> = config
+        .match_indices("[[engine]]")
+        .map(|(i, _)| i)
+        .filter(|&i| i == 0 || config[..i].ends_with('\n'))
+        .collect();
+    if starts.len() < 2 {
+        return None;
+    }
+    Some(config[..starts[1]].to_string())
+}
+
+/// The jars of the suite: files as given, a folder's `*.jar` / `*.JAR`
+/// (sorted).
+fn jars_of(s: &Suite, vars: &BTreeMap<&str, String>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for j in &s.jars {
+        let p = expand(&subst(j, vars));
+        if p.is_dir() {
+            let mut v: Vec<PathBuf> = std::fs::read_dir(&p)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("jar")))
+                .collect();
+            v.sort();
+            out.extend(v);
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn stem_of(jar: &Path) -> String {
+    jar.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Decompiles every jar with one engine config; the numbers by jar and the
+/// jars that gave none.
+fn decompile_all(
+    s: &Suite,
+    r: &Runner,
+    dir: &Path,
+    vars: &BTreeMap<&str, String>,
+    label: &str,
+    config: &Path,
+    jars: &[PathBuf],
+) -> (BTreeMap<String, Score>, Vec<String>) {
+    let args = s
+        .decompile_args
+        .clone()
+        .unwrap_or_else(|| vec!["--no-metrics".into(), "--semdiff".into()]);
+    let vdir = dir.join(label);
+    let _ = std::fs::create_dir_all(&vdir);
+    let (mut got, mut missing) = (BTreeMap::new(), Vec::new());
+    for jar in jars {
+        let stem = stem_of(jar);
+        let out = vdir.join(&stem);
+        let _ = std::fs::remove_dir_all(&out);
+        let mut argv = vec![
+            vars["arlecchino"].clone(),
+            "decompile".into(),
+            jar.to_string_lossy().into_owned(),
+            "-o".into(),
+            out.to_string_lossy().into_owned(),
+            "--config".into(),
+            config.to_string_lossy().into_owned(),
+        ];
+        argv.extend(args.iter().map(|a| subst(a, vars)));
+        let log = vdir.join(format!("{stem}.log"));
+        if s.resume {
+            if let Some(sc) = parse_decompile(&std::fs::read_to_string(&log).unwrap_or_default()) {
+                got.insert(stem, sc);
+                continue;
+            }
+        }
+        let e = r.run(&argv, None, &[], &log);
+        // the trees are large and only the numbers are kept
+        let _ = std::fs::remove_dir_all(&out);
+        match parse_decompile(&std::fs::read_to_string(&log).unwrap_or_default()) {
+            Some(sc) if !e.timed_out => {
+                got.insert(stem, sc);
+            }
+            _ => missing.push(format!("{stem} ({})", ended(&e))),
+        }
+    }
+    (got, missing)
+}
+
+/// engine-order: every variant over every jar, compared with the reference;
+/// a table of all the numbers (`engine-order.md`), a row per variant and the
+/// built-in control (the reference cut down to one engine must be worse).
+fn engine_order(s: &Suite, r: &Runner, dir: &Path, vars: &BTreeMap<&str, String>) -> Vec<Row> {
+    let row = |what: String, verdict: &str, detail: String| Row {
+        suite: s.name.clone(),
+        what,
+        verdict: verdict.into(),
+        detail,
+    };
+    let jars = jars_of(s, vars);
+    if jars.is_empty() {
+        return vec![row("jars".into(), "FAILED", "no jar found".into())];
+    }
+    let ref_name = s
+        .reference
+        .clone()
+        .unwrap_or_else(|| s.variants[0].name.clone());
+    let mut results: Vec<(&Variant, BTreeMap<String, Score>, Vec<String>)> = Vec::new();
+    for v in &s.variants {
+        let cfg = expand(&subst(&v.config, vars));
+        let (got, missing) = decompile_all(s, r, dir, vars, &v.name, &cfg, &jars);
+        results.push((v, got, missing));
+    }
+    let reference = results
+        .iter()
+        .find(|(v, _, _)| v.name == ref_name)
+        .map(|(_, g, _)| g.clone())
+        .unwrap_or_default();
+    let table = dir.join("engine-order.md");
+    let mut rows = Vec::new();
+    let mut md = format!(
+        "# engine-order: {}\n\nisolated / whole-tree (javac stops at 100) / still failing / semdiff; \
+         reference: {ref_name}\n\n| jar |",
+        s.name
+    );
+    for (v, _, _) in &results {
+        let _ = write!(md, " {} |", v.name);
+    }
+    md.push_str("\n|---|");
+    md.push_str(&"---:|".repeat(results.len()));
+    md.push('\n');
+    for jar in &jars {
+        let stem = stem_of(jar);
+        let _ = write!(md, "| {stem} |");
+        for (_, g, _) in &results {
+            let _ = write!(md, " {} |", g.get(&stem).map_or("—".into(), Score::show));
+        }
+        md.push('\n');
+    }
+    md.push_str("| **total vs reference** |");
+    for (v, g, missing) in &results {
+        let c = compare(&reference, g);
+        let _ = write!(md, " **{}** ({}) |", c.variant.show(), c.verdict);
+        let what = match &v.claim {
+            Some(cl) => format!("variant {}: {cl} than {ref_name}", v.name),
+            None => format!("variant {}", v.name),
+        };
+        let detail = format!(
+            "{} {} vs {} ({}); differs: {}{}; {}",
+            c.verdict,
+            c.variant.show(),
+            c.reference.show(),
+            ref_name,
+            if c.differs.is_empty() {
+                "none".to_string()
+            } else {
+                c.differs.join(", ")
+            },
+            if missing.is_empty() {
+                String::new()
+            } else {
+                format!("; NO RESULT: {}", missing.join(", "))
+            },
+            table.display()
+        );
+        let ok = missing.is_empty()
+            && v.claim
+                .as_deref()
+                .is_none_or(|cl| claim_holds(cl, c.verdict));
+        rows.push(row(what, if ok { "OK" } else { "FAIL" }, detail));
+    }
+    md.push('\n');
+    // the comparison can fail: the reference with one engine left must come
+    // out worse (a judge that calls it not-worse is blind)
+    let what = "can-fail: the reference cut down to its first engine".to_string();
+    let ref_cfg = s
+        .variants
+        .iter()
+        .find(|v| v.name == ref_name)
+        .map(|v| expand(&subst(&v.config, vars)));
+    let ref_bad = results
+        .iter()
+        .any(|(v, g, m)| v.name == ref_name && (g.is_empty() || !m.is_empty()));
+    let control = if ref_bad {
+        row(what, "SKIP", "the reference itself gave no result".into())
+    } else {
+        let spoiled = ref_cfg
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| spoil_engines(&t));
+        let path = dir.join("control-one-engine.toml");
+        match spoiled.map(|t| std::fs::write(&path, t)) {
+            Some(Ok(())) => {
+                let (g, missing) =
+                    decompile_all(s, r, dir, vars, "control-one-engine", &path, &jars);
+                let c = compare(&reference, &g);
+                let _ = writeln!(
+                    md,
+                    "control (first engine only): **{}** ({})",
+                    c.variant.show(),
+                    c.verdict
+                );
+                if !missing.is_empty() {
+                    row(what, "BLIND", format!("no result: {}", missing.join(", ")))
+                } else if claim_holds("not-worse", c.verdict) {
+                    row(
+                        what,
+                        "BLIND",
+                        format!(
+                            "judged {} ({} vs {})",
+                            c.verdict,
+                            c.variant.show(),
+                            c.reference.show()
+                        ),
+                    )
+                } else {
+                    row(
+                        what,
+                        "OK",
+                        format!(
+                            "caught — {} {} vs {}",
+                            c.verdict,
+                            c.variant.show(),
+                            c.reference.show()
+                        ),
+                    )
+                }
+            }
+            _ => row(
+                what,
+                "BLIND",
+                "the reference config has fewer than two [[engine]] to cut down".into(),
+            ),
+        }
+    };
+    rows.push(control);
+    let _ = std::fs::write(&table, &md);
+    rows
+}
+
 fn vars_of<'a>(cfg: &Config, s: &Suite, dir: &Path) -> BTreeMap<&'a str, String> {
     let mut v = BTreeMap::new();
     v.insert(
@@ -1716,5 +2160,113 @@ mod tests {
         .unwrap();
         assert!(t.contains("\n    {\"sha256\":\"b\",\"tick\":0}\n"), "{t}");
         assert!(t.find("\"ticks\"").unwrap() < t.find("\"frames\"").unwrap());
+    }
+
+    /// engine-order: the variants are read, a suite without two of them, with
+    /// an unknown claim or a reference that is no variant is refused.
+    #[test]
+    fn engine_order_suites_are_read_and_checked() {
+        let s = suites_of(
+            "[[suite]]\nname = \"order\"\nkind = \"engine-order\"\njars = [\"~/j2me\"]\n\
+             reference = \"now\"\n\
+             [[suite.variant]]\nname = \"now\"\nconfig = \"a.toml\"\n\
+             [[suite.variant]]\nname = \"sf-first\"\nconfig = \"b.toml\"\nclaim = \"not-worse\"\n",
+        )
+        .unwrap();
+        assert_eq!(s[0].variants.len(), 2);
+        assert!(!s[0].resume);
+        assert_eq!(s[0].variants[1].claim.as_deref(), Some("not-worse"));
+        assert_eq!(s[0].validate(), Ok(()));
+        let mut one = s[0].clone();
+        one.variants.truncate(1);
+        assert!(one.validate().unwrap_err().contains("two"));
+        let mut claim = s[0].clone();
+        claim.variants[1].claim = Some("faster".into());
+        assert!(claim.validate().unwrap_err().contains("faster"));
+        let mut r = s[0].clone();
+        r.reference = Some("nope".into());
+        assert!(r.validate().unwrap_err().contains("nope"));
+        let mut nojar = s[0].clone();
+        nojar.jars.clear();
+        assert!(nojar.validate().unwrap_err().contains("jars"));
+    }
+
+    /// The numbers of a decompile log: the last RESULT line, semdiff flagged
+    /// or clean, and no result at all.
+    #[test]
+    fn decompile_numbers_are_read() {
+        let log = "RESULT merged: isolated-sum=9, whole-tree errors=9 (classes still failing: 3)\n\
+                   …\nRESULT merged: isolated-sum=3, whole-tree errors=100 (classes still failing: 2)\n\
+                   == semdiff ==\n  FLAGGED 4 method(s) across 2 class(es):\n";
+        assert_eq!(
+            parse_decompile(log),
+            Some(Score {
+                isolated: 3,
+                tree: 100,
+                failing: 2,
+                semdiff: Some(4)
+            })
+        );
+        let clean = "RESULT merged: isolated-sum=0, whole-tree errors=0 (classes still failing: 0)\n  no semantic drift flagged.\n";
+        assert_eq!(parse_decompile(clean).unwrap().semdiff, Some(0));
+        let nosem =
+            "RESULT merged: isolated-sum=1, whole-tree errors=2 (classes still failing: 1)\n";
+        assert_eq!(parse_decompile(nosem).unwrap().semdiff, None);
+        assert_eq!(parse_decompile("error: no java\n"), None);
+    }
+
+    /// Totals decide: lower in one number and no higher in any is better, the
+    /// other way round worse, both ways mixed; a claim holds only as stated.
+    #[test]
+    fn variants_compare_by_their_totals() {
+        let sc = |i, t, f, s| Score {
+            isolated: i,
+            tree: t,
+            failing: f,
+            semdiff: Some(s),
+        };
+        let m = |v: &[(&str, Score)]| -> BTreeMap<String, Score> {
+            v.iter().map(|(k, s)| (k.to_string(), *s)).collect()
+        };
+        let r = m(&[("a", sc(5, 5, 2, 0)), ("b", sc(1, 1, 1, 0))]);
+        assert_eq!(compare(&r, &r).verdict, "equal");
+        assert!(compare(&r, &r).differs.is_empty());
+        let better = m(&[("a", sc(3, 3, 2, 0)), ("b", sc(1, 1, 1, 0))]);
+        let c = compare(&r, &better);
+        assert_eq!(c.verdict, "better");
+        assert_eq!(c.differs, vec!["a 5/5/2/0→3/3/2/0".to_string()]);
+        assert_eq!(c.variant.show(), "4/4/3/0");
+        let worse = m(&[("a", sc(5, 5, 2, 0)), ("b", sc(1, 1, 1, 2))]);
+        assert_eq!(compare(&r, &worse).verdict, "worse");
+        let mixed = m(&[("a", sc(3, 3, 2, 0)), ("b", sc(1, 1, 1, 2))]);
+        assert_eq!(compare(&r, &mixed).verdict, "mixed");
+        assert!(claim_holds("not-worse", "equal") && claim_holds("not-worse", "better"));
+        assert!(!claim_holds("not-worse", "mixed") && !claim_holds("not-worse", "worse"));
+        assert!(!claim_holds("better", "equal") && claim_holds("better", "better"));
+        // semdiff unmeasured on one side: compared without it
+        let nos = m(&[
+            (
+                "a",
+                Score {
+                    semdiff: None,
+                    ..sc(5, 5, 2, 0)
+                },
+            ),
+            ("b", sc(1, 1, 1, 9)),
+        ]);
+        assert_eq!(compare(&r, &nos).verdict, "equal");
+    }
+
+    /// The control's engine list: the header and the first engine only.
+    #[test]
+    fn the_spoiled_engine_list_keeps_one_engine() {
+        let cfg = "engines_root = \"~/e\"\n\n[[engine]]\nname = \"vineflower\"\n# [[engine]] in a comment\n\n[[engine]]\nname = \"cfr\"\n";
+        let t = spoil_engines(cfg).unwrap();
+        assert!(
+            t.contains("engines_root") && t.contains("vineflower"),
+            "{t}"
+        );
+        assert!(!t.contains("cfr"), "{t}");
+        assert_eq!(spoil_engines("[[engine]]\nname = \"one\"\n"), None);
     }
 }
