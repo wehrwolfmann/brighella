@@ -158,7 +158,6 @@ pub fn lookup(program: &str, attrs: &Attributes, timeout: Duration) -> Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     fn fake(name: &str, body: &str) -> String {
@@ -167,8 +166,7 @@ mod tests {
             .join(format!("{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("secret-tool");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
         p.to_string_lossy().into_owned()
     }
 
