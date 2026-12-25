@@ -92,6 +92,20 @@
   needed — one function shared with the session stand — so a scenario starts
   the same application again (`{app} --page settings`) without a hard-coded
   path.
+- `package-watch`: re-checks the cases that wait for a package. A TOML file
+  lists `[[watch]]`es (pacman packages, a command run through `heavy-run`
+  with a time limit, `expect_exit`/`expect_output`/`expect_no_output` as
+  substrings or regexes, `on_pass`, `min_version`); a watch runs when
+  `pacman -Q` shows its versions moved since the last run (state in
+  `~/.local/state/brighella/package-watch.json`) or with `--force`, and says
+  `PASS`, `still failing` or `error` (did not start, exit 126/127, time
+  limit); the others say `unchanged` with their last result. Two controls of
+  the judge run first: an impossible expectation must stay failing (exit 4
+  otherwise). `--init` records a baseline, `--dry-run` shows what would run,
+  `--json`. `--updates FILE|-` lists the pending updates (`checkupdates`,
+  `pacman -Qu`, `yay -Qu`) that concern us, with the notes of the watches
+  and of `[[relevant]]` entries. Versions compare as pacman's `vercmp`.
+  Examples of a pacman hook and a systemd user timer: docs/package-watch.md.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
   that no longer replays is recorded again from the same events with the
   midp-rt under test (`replay --hashes-out`); the new file replaces it only

@@ -43,6 +43,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("upstream-main") {
         std::process::exit(brighella::upstream_main::main(&args[1..]));
     }
+    // Re-checks of the cases that wait for a package, when it changes.
+    if args.first().map(String::as_str) == Some("package-watch") {
+        std::process::exit(brighella::package_watch::main(&args[1..]));
+    }
     let window = args
         .iter()
         .enumerate()
@@ -68,6 +72,7 @@ fn main() {
         eprintln!("       brighella upstream-status [--config FILE] [--since-state FILE] [--json] [--all]");
         eprintln!("       brighella upstream-main --config FILE [--only NAME] [--build] [--json]");
         eprintln!("       brighella jar-info [--reindex] [--json] [--summary] NAME_OR_PATH… (see docs/jar-info.md)");
+        eprintln!("       brighella package-watch [--config FILE] [--force NAME] [--updates FILE|-] [--json] (see docs/package-watch.md)");
         std::process::exit(2);
     };
     let exe = Path::new(&window)
