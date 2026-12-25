@@ -1833,7 +1833,7 @@ building. Each check says `ok`, `warn` or `fail`, what it found and what to do:
 | `cpu-temp`       | warn ≥ 85 °C, fail ≥ 95 °C (`--temp-warn`, `--temp-fail`); k10temp Tctl, zenpower Tdie, coretemp Package id 0, as `brighella agents` reads them; no sensor: not checked |
 | `load`           | 1-minute load per core: warn ≥ 1.5, fail ≥ 3 (`--load-warn`, `--load-fail`) |
 | `memory`         | MemAvailable: warn < 4 GiB, fail < 1 GiB (`--mem-warn`, `--mem-fail`) |
-| `disk <path>`    | free space of `~/build` and `/tmp` (or each `--disk PATH`): warn < 20 GB, fail < 5 GB (`--disk-warn`, `--disk-fail`); a path not made yet counts as its nearest parent |
+| `disk <path>`    | free space of `~/build` and `/tmp` (or each `--disk PATH`): warn < 20 GB, fail < 5 GB (`--disk-warn`, `--disk-fail`); on a tmpfs (`statfs` type `TMPFS_MAGIC`, sized as a part of RAM, so 20 GB free is never there) by its size instead: warn below 10 %, fail below 2 % or below 1 GB; a path not made yet counts as its nearest parent |
 
 Exit code: 0 — no failure (warnings only count with `--strict`, then 1); 2 — a
 check failed (also for a bad argument).

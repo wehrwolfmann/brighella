@@ -30,7 +30,8 @@
   reboot is pending (a newer kernel of the same flavour installed, or the
   running systemd not the installed one), kernel-modules-hook is
   installed with `linux-modules-cleanup.service` enabled, CPU temperature,
-  load per core, MemAvailable, free space of `~/build` and `/tmp`; each check
+  load per core, MemAvailable, free space of `~/build` and `/tmp` (on a
+  tmpfs by its size: warn below 10 %, fail below 2 % or 1 GB); each check
   `ok`/`warn`/`fail` with what to do, limits on the command line. Exit code
   0, 1 (a warning, with `--strict`), 2 (a failure). `--all` and `--scenario`
   run the checks first: a failure stops the run with its reasons before any

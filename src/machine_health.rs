@@ -19,7 +19,7 @@
 //! | `cpu-temp`         | warn ≥ 85 °C, fail ≥ 95 °C (k10temp Tctl, coretemp Package) |
 //! | `load`             | warn ≥ 1.5, fail ≥ 3 per core (1-minute load average)    |
 //! | `memory`           | warn < 4 GiB, fail < 1 GiB MemAvailable                  |
-//! | `disk <path>`      | warn < 20 GB, fail < 5 GB free (`~/build`, `/tmp`)       |
+//! | `disk <path>`      | warn < 20 GB, fail < 5 GB free (`~/build`, `/tmp`); on a tmpfs warn < 10 %, fail < 2 % of its size or < 1 GB |
 //!
 //! Exit code: 0 all ok (or only warnings without `--strict`), 1 a warning
 //! with `--strict`, 2 a failure. The robot runs the same checks before
@@ -112,8 +112,19 @@ impl Report {
 /// standard output; `None` when it could not be started.
 pub type Runner<'a> = &'a dyn Fn(&[&str]) -> Option<(bool, String)>;
 
-/// Free bytes for an unprivileged user on the file system of a path.
-pub type FreeSpace<'a> = &'a dyn Fn(&Path) -> Option<u64>;
+/// The space of a path's file system.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Space {
+    /// Bytes an unprivileged user can still write.
+    pub free: u64,
+    /// Bytes of the whole file system.
+    pub total: u64,
+    /// A tmpfs (in memory, usually sized as a part of RAM).
+    pub tmpfs: bool,
+}
+
+/// The space of the file system of a path.
+pub type FreeSpace<'a> = &'a dyn Fn(&Path) -> Option<Space>;
 
 pub struct Env<'a> {
     /// `/proc` (the running kernel's release is `<proc>/sys/kernel/osrelease`)
@@ -170,16 +181,25 @@ pub fn run_command(argv: &[&str]) -> Option<(bool, String)> {
     ))
 }
 
-/// The real free space (`statvfs`, the blocks available to a user).
-pub fn free_space(p: &Path) -> Option<u64> {
+/// `f_type` of a tmpfs (`linux/magic.h`).
+const TMPFS_MAGIC: i64 = 0x0102_1994;
+
+/// The real space (`statfs`: the blocks available to a user, the size, the
+/// file system's type).
+pub fn free_space(p: &Path) -> Option<Space> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: a valid NUL-terminated path and a struct to fill.
-    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+    if unsafe { libc::statfs(c.as_ptr(), &mut s) } != 0 {
         return None;
     }
-    Some(s.f_bavail as u64 * s.f_frsize as u64)
+    let block = s.f_bsize as u64;
+    Some(Space {
+        free: s.f_bavail as u64 * block,
+        total: s.f_blocks as u64 * block,
+        tmpfs: s.f_type as i64 == TMPFS_MAGIC,
+    })
 }
 
 /// `~/build` and `/tmp`.
@@ -499,15 +519,22 @@ pub fn heat_load_memory(env: &Env, l: &Limits) -> Vec<Check> {
     out
 }
 
+/// On a tmpfs: warn below this part of its size, fail below that one, and
+/// fail below `TMPFS_FAIL_FLOOR_GB` whatever its size. A tmpfs is sized as a
+/// part of RAM (16 GB on a 32 GB machine), so 20 GB free is never there.
+const TMPFS_WARN_SHARE: f64 = 0.10;
+const TMPFS_FAIL_SHARE: f64 = 0.02;
+const TMPFS_FAIL_FLOOR_GB: f64 = 1.0;
+
 /// The free space of each path (the nearest existing folder above it when
-/// it does not exist yet).
+/// it does not exist yet): in GB on a disk, in parts of its size on a tmpfs.
 pub fn disks(env: &Env, l: &Limits) -> Vec<Check> {
     env.disks
         .iter()
         .map(|p| {
             let name = format!("disk {}", p.display());
             let at = p.ancestors().find(|a| a.exists()).unwrap_or(p);
-            let Some(free) = (env.free)(at) else {
+            let Some(space) = (env.free)(at) else {
                 return check(
                     &name,
                     Status::Warn,
@@ -515,21 +542,34 @@ pub fn disks(env: &Env, l: &Limits) -> Vec<Check> {
                     "check that the path is mounted",
                 );
             };
-            let gb = free as f64 / 1e9;
-            let st = level(gb, l.disk_warn_gb, l.disk_fail_gb, false);
-            check(
-                &name,
-                st,
-                format!(
-                    "{gb:.1} GB free (warn below {}, fail below {})",
-                    l.disk_warn_gb, l.disk_fail_gb
-                ),
-                if st == Status::Ok {
-                    ""
-                } else {
-                    "free some space (old builds, target folders of finished worktrees)"
-                },
-            )
+            let gb = space.free as f64 / 1e9;
+            let (st, message) = if space.tmpfs && space.total > 0 {
+                let total_gb = space.total as f64 / 1e9;
+                let warn = total_gb * TMPFS_WARN_SHARE;
+                let fail = (total_gb * TMPFS_FAIL_SHARE).max(TMPFS_FAIL_FLOOR_GB);
+                (
+                    level(gb, warn, fail, false),
+                    format!(
+                        "{gb:.1} GB of {total_gb:.1} GB free on tmpfs (warn below {:.0} %, fail below {:.0} % or {TMPFS_FAIL_FLOOR_GB} GB)",
+                        TMPFS_WARN_SHARE * 100.0,
+                        TMPFS_FAIL_SHARE * 100.0
+                    ),
+                )
+            } else {
+                (
+                    level(gb, l.disk_warn_gb, l.disk_fail_gb, false),
+                    format!(
+                        "{gb:.1} GB free (warn below {}, fail below {})",
+                        l.disk_warn_gb, l.disk_fail_gb
+                    ),
+                )
+            };
+            let advice = match (st, space.tmpfs) {
+                (Status::Ok, _) => "",
+                (_, true) => "free some memory-backed space (old files in it, a test's leftovers); it is RAM",
+                (_, false) => "free some space (old builds, target folders of finished worktrees)",
+            };
+            check(&name, st, message, advice)
         })
         .collect()
 }
@@ -788,9 +828,18 @@ mod tests {
         }
     }
 
+    /// A disk with this much free of this size, in GB.
+    fn disk(free_gb: f64, total_gb: f64) -> Space {
+        Space {
+            free: (free_gb * 1e9) as u64,
+            total: (total_gb * 1e9) as u64,
+            tmpfs: false,
+        }
+    }
+
     fn report(f: &Fake, c: &Commands, free_gb: f64) -> Report {
         let run = |a: &[&str]| c.run(a);
-        let free = |_: &Path| Some((free_gb * 1e9) as u64);
+        let free = |_: &Path| Some(disk(free_gb, 2000.0));
         let env = Env {
             roots: f.roots(),
             modules: f.modules(),
@@ -982,7 +1031,7 @@ mod tests {
         // The limits are the caller's.
         f.temp(80.0);
         let run = |a: &[&str]| c.run(a);
-        let free = |_: &Path| Some(100_000_000_000);
+        let free = |_: &Path| Some(disk(100.0, 2000.0));
         let env = Env {
             roots: f.roots(),
             modules: f.modules(),
@@ -1032,6 +1081,56 @@ mod tests {
         let r = collect(&env, &Limits::default());
         assert_eq!(seen.borrow().as_slice(), std::slice::from_ref(&f.root));
         assert_eq!(get(&r, &name).status, Status::Warn);
+    }
+
+    /// A tmpfs is judged by its size: 16 GB of RAM with 15.9 GB free is fine,
+    /// though under the 20 GB a disk needs.
+    #[test]
+    fn free_space_on_a_tmpfs_by_its_size() {
+        let f = Fake::new("tmpfs");
+        let c = Commands::healthy();
+        let run = |a: &[&str]| c.run(a);
+        let judge = |free_gb: f64, total_gb: f64, tmpfs: bool| {
+            let free = move |_: &Path| {
+                Some(Space {
+                    tmpfs,
+                    ..disk(free_gb, total_gb)
+                })
+            };
+            let env = Env {
+                roots: f.roots(),
+                modules: f.modules(),
+                run: &run,
+                free: &free,
+                disks: vec![PathBuf::from("/tmp")],
+            };
+            get(&collect(&env, &Limits::default()), "disk /tmp").clone()
+        };
+        // 10 % of 16 GB is 1.6 GB, 2 % is 0.32 GB, under the floor of 1 GB.
+        for (free, want) in [
+            (15.9, Status::Ok),
+            (1.6, Status::Ok),
+            (1.59, Status::Warn),
+            (1.0, Status::Warn),
+            (0.99, Status::Fail),
+        ] {
+            let ch = judge(free, 16.0, true);
+            assert_eq!(ch.status, want, "{free} GB of a 16 GB tmpfs");
+        }
+        // A big tmpfs: 2 % of 200 GB is 4 GB, above the floor.
+        assert_eq!(judge(4.1, 200.0, true).status, Status::Warn);
+        assert_eq!(judge(3.9, 200.0, true).status, Status::Fail);
+        let ch = judge(15.9, 16.0, true);
+        assert!(
+            ch.message.contains("of 16.0 GB free on tmpfs"),
+            "{}",
+            ch.message
+        );
+        // The same numbers on a disk keep the absolute limits.
+        let ch = judge(15.9, 16.0, false);
+        assert_eq!(ch.status, Status::Warn);
+        assert!(ch.message.contains("warn below 20, fail below 5"));
+        assert_eq!(judge(4.9, 16.0, false).status, Status::Fail);
     }
 
     #[test]
