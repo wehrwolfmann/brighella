@@ -29,6 +29,7 @@
 //! Apart from all that, `<robot> upstream-status` sums up our pull
 //! requests and bugs in other projects ([`upstream_status`]).
 
+pub mod agents;
 pub mod app;
 pub mod autoplay;
 pub mod desktop_entry;

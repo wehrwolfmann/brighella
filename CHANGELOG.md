@@ -61,6 +61,15 @@
   proved nothing (only a skipped build) is `unverified`, exit 5. The build
   is pinned to the commit the light checks read. `--only`, `--json`;
   docs/upstream-main.md and a working example with real merges.
+- `agents`: what the background agents on a machine are busy with, in one
+  table (docs/agents.md). Every worktree of the configured repositories
+  (`agents.toml`): branch, commits on top of its base, changed and untracked
+  files, minutes since the newest file or commit, pushed or not; the heavy-run
+  jobs (running and queued), cargo, rustc, linkers, podman, qemu and test
+  binaries, each tied to the copy it runs in by its working directory; load
+  per core, `Tctl` and available memory. A state from honest signs only
+  (`testing`, `building`, `queued`, `committed`, `editing`, `idle`,
+  `unknown-base`, `clean`…), `--json` for programs.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
   that no longer replays is recorded again from the same events with the
   midp-rt under test (`replay --hashes-out`); the new file replaces it only
