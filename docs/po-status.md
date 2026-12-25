@@ -40,7 +40,8 @@ exit code is 1 when anything is suspicious or msgfmt fails, 0 when not.
 ## On Rexon (25.12.2026, integrate/0.1.5)
 
 All nine languages 6480 of 6480 translated, nothing fuzzy, msgfmt clean, the
-template and the files in step. 16 suspicious: «Switch to SDDM…» translated
-in de, es and fr with the sentence about store themes (`length` and
-`punctuation`), the button «Add to Group» gaining an ellipsis in seven
-languages, and a few other endings.
+template and the files in step. The first run found 16 suspicious entries,
+among them «Switch to SDDM…» translated in de, es and fr with the sentence
+about store themes (`length` and `punctuation`), fixed the same day; 9 are
+left, all endings: the button «Add to Group» gaining an ellipsis in seven
+languages and two in zh_CN.

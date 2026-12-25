@@ -83,8 +83,10 @@
   entry far from its old source, a neighbour's translation copied, the
   English of another string as in «Allow» → «yellow»). Our own .po parser; a
   control catalog makes a check that misses its case BLIND
-  (docs/po-status.md). On Rexon: 9 languages complete, 16 suspicious, among
-  them «Switch to SDDM…» translated with another sentence in de, es, fr.
+  (docs/po-status.md). On Rexon: 9 languages complete; it found «Switch to
+  SDDM…» translated with another sentence in de, es, fr (fixed since).
+  Plural forms are checked one by one against their source; CJK is told by
+  the header or by all translations.
 - Codex review notes on #34–#54 checked on main and the real ones fixed:
   `notifications` reads a PR's review comments always (a reply in an old
   thread was missed); `machine-health` and `load-watch` take an unread

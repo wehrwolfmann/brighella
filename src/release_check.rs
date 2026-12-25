@@ -478,11 +478,16 @@ pub fn check_tree(p: &Plan) -> Row {
     }
     if !p.must_merge.is_empty() {
         let into = p.branch.clone().unwrap_or_else(|| "HEAD".into());
-        let locals = git(
+        let locals = match git(
             r,
             &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
-        )
-        .unwrap_or_default();
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                problems.push(e);
+                String::new()
+            }
+        };
         let locals: Vec<&str> = locals.lines().collect();
         let mut unmerged = Vec::new();
         for pat in &p.must_merge {
@@ -494,26 +499,33 @@ pub fn check_tree(p: &Plan) -> Row {
                 if **h == into {
                     continue;
                 }
-                let merged = Command::new("git")
+                // 0: merged, 1: not merged, anything else: git could not tell.
+                match Command::new("git")
                     .arg("-C")
                     .arg(r)
                     .args(["merge-base", "--is-ancestor", h, &into])
                     .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if !merged {
-                    unmerged.push(h.to_string());
+                    .map(|s| s.code())
+                {
+                    Ok(Some(0)) => {}
+                    Ok(Some(1)) => unmerged.push(h.to_string()),
+                    Ok(c) => problems.push(format!(
+                        "git merge-base --is-ancestor {h} {into}: exit {}",
+                        c.map(|c| c.to_string())
+                            .unwrap_or_else(|| "by a signal".into())
+                    )),
+                    Err(e) => problems.push(format!("git: {e}")),
                 }
             }
         }
-        if unmerged.is_empty() {
-            fine.push("must_merge merged".into());
-        } else {
+        if !unmerged.is_empty() {
             problems.push(format!(
                 "{} branch(es) not merged into {into}: {}",
                 unmerged.len(),
                 first_few(&unmerged)
             ));
+        } else if !problems.iter().any(|p| p.contains("merge-base")) {
+            fine.push("must_merge merged".into());
         }
     }
     verdict("tree", problems, fine.join(", "))
@@ -652,7 +664,11 @@ pub fn pkgbuild_version(text: &str) -> Option<String> {
 
 /// The version of the first (newest) `<release>` of a metainfo file.
 pub fn metainfo_version(text: &str) -> Option<String> {
-    let at = text.find("<release ")?;
+    // `<release` followed by blank space (a newline too), not `<releases>`
+    let at = text
+        .match_indices("<release")
+        .map(|(i, _)| i)
+        .find(|&i| text[i + 8..].starts_with(char::is_whitespace))?;
     let tag = &text[at..at + text[at..].find('>')?];
     let v = tag.find("version=")?;
     let rest = &tag[v + 8..];
@@ -798,6 +814,10 @@ pub fn changelog_check(text: &str, version: &str) -> Result<String, Vec<String>>
         }
     }
     let mine = heads.iter().position(|(_, h)| names_version(h, version));
+    let all_mine = heads
+        .iter()
+        .filter(|(_, h)| names_version(h, version))
+        .count();
     let unreleased = heads
         .iter()
         .position(|(_, h)| h.to_lowercase().contains("unreleased"));
@@ -827,13 +847,16 @@ pub fn changelog_check(text: &str, version: &str) -> Result<String, Vec<String>>
         }
         Some(k) => {
             let h = heads[k].1;
+            if all_mine > 1 {
+                problems.push(format!("{all_mine} headings name {version}"));
+            }
             if h.to_lowercase().contains("unreleased") {
                 problems.push(format!("{h:?} still says Unreleased"));
             }
             if !has_date(h) {
                 problems.push(format!("{h:?} has no date (YYYY-MM-DD)"));
             }
-            if let Some(u) = unreleased.filter(|&u| u < k) {
+            for u in (0..k).filter(|&u| heads[u].1.to_lowercase().contains("unreleased")) {
                 let n = entries(u);
                 if n > 0 {
                     problems.push(format!(
@@ -879,81 +902,162 @@ pub fn check_changelog(p: &Plan) -> Row {
 // tag
 // ---------------------------------------------------------------------------
 
+/// A tag as `git ls-remote` shows it: the object the ref names and, for an
+/// annotated tag, the commit it peels to (`^{}`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RemoteTag {
+    pub object: Option<String>,
+    pub peeled: Option<String>,
+}
+
+/// The lines of `git ls-remote` for `refs/tags/<tag>` and its `^{}`.
+pub fn parse_ls_remote(out: &str, tag: &str) -> RemoteTag {
+    let name = format!("refs/tags/{tag}");
+    let peeled = format!("{name}^{{}}");
+    let mut r = RemoteTag::default();
+    for l in out.lines() {
+        let mut it = l.split_whitespace();
+        let (Some(oid), Some(refname)) = (it.next(), it.next()) else {
+            continue;
+        };
+        if refname == name {
+            r.object = Some(oid.to_string());
+        } else if refname == peeled {
+            r.peeled = Some(oid.to_string());
+        }
+    }
+    r
+}
+
 pub fn check_tag(p: &Plan) -> Row {
     let r = &p.repo;
     let t = &p.tag;
-    let local = git(
-        r,
-        &["rev-parse", "-q", "--verify", &format!("refs/tags/{t}")],
-    )
-    .is_ok();
-    let remote = p.remote.as_ref().map(|rm| {
-        git(r, &["ls-remote", "--tags", rm, &format!("refs/tags/{t}")])
-            .map(|out| !out.trim().is_empty())
+    let tag_ref = format!("refs/tags/{t}");
+    // `rev-parse --verify -q` prints nothing and fails for a missing ref;
+    // any other failure (no repository, no git) is an error, not "missing".
+    let local: Result<Option<String>, String> = match Command::new("git")
+        .arg("-C")
+        .arg(r)
+        .args(["rev-parse", "-q", "--verify", &tag_ref])
+        .output()
+    {
+        Err(e) => Err(format!("git: {e}")),
+        Ok(o) if o.status.success() => {
+            Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_string()))
+        }
+        Ok(o) if o.status.code() == Some(1) && o.stderr.is_empty() => Ok(None),
+        Ok(o) => Err(format!(
+            "git rev-parse {tag_ref}: {}",
+            String::from_utf8_lossy(&o.stderr)
+                .lines()
+                .last()
+                .unwrap_or("failed")
+                .trim()
+        )),
+    };
+    let rm_name = p.remote.clone().unwrap_or_default();
+    let remote: Option<Result<RemoteTag, String>> = p.remote.as_ref().map(|rm| {
+        git(
+            r,
+            &[
+                "ls-remote",
+                "--tags",
+                rm,
+                &tag_ref,
+                &format!("{tag_ref}^{{}}"),
+            ],
+        )
+        .map(|out| parse_ls_remote(&out, t))
     });
     let mut problems = Vec::new();
     let mut fine = Vec::new();
+    let local = match local {
+        Ok(l) => l,
+        Err(e) => {
+            problems.push(e);
+            None
+        }
+    };
+    if let Some(Err(e)) = &remote {
+        problems.push(format!("cannot ask {rm_name}: {e}"));
+    }
+    let on_remote = matches!(&remote, Some(Ok(rt)) if rt.object.is_some());
     if !p.after {
-        if local {
+        if local.is_some() {
             problems.push(format!("{t} already exists here"));
         }
-        match &remote {
-            Some(Ok(true)) => problems.push(format!(
-                "{t} already exists on {}",
-                p.remote.as_deref().unwrap_or("")
-            )),
-            Some(Err(e)) => problems.push(format!("cannot ask the remote: {e}")),
-            _ => {}
+        if on_remote {
+            problems.push(format!("{t} already exists on {rm_name}"));
         }
         let where_ = match &p.remote {
             Some(rm) => format!("here nor on {rm}"),
             None => "here".into(),
         };
-        fine.push(format!("{t} does not exist yet ({where_})"));
-        return verdict("tag", problems, fine.join(""));
+        return verdict(
+            "tag",
+            problems,
+            format!("{t} does not exist yet ({where_})"),
+        );
     }
-    if !local {
-        problems.push(format!("{t} does not exist here"));
-    } else {
-        let kind = git(r, &["cat-file", "-t", &format!("refs/tags/{t}")]).unwrap_or_default();
-        if kind != "tag" {
-            problems.push(format!(
-                "{t} is a lightweight tag: no message, no signature"
-            ));
-        } else {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(r)
-                .args(["tag", "-v", t])
-                .output();
-            match out {
-                Ok(o) if o.status.success() => fine.push(format!("{t} signed, signature good")),
-                Ok(o) => {
-                    let err = String::from_utf8_lossy(&o.stderr);
-                    problems.push(format!(
-                        "{t}: signature does not check: {}",
-                        err.lines().last().unwrap_or("").trim()
-                    ));
+    match &local {
+        None => problems.push(format!("{t} does not exist here")),
+        Some(_) => {
+            match git(r, &["cat-file", "-t", &tag_ref]) {
+                Err(e) => problems.push(e),
+                Ok(kind) if kind != "tag" => problems.push(format!(
+                    "{t} is a lightweight tag: no message, no signature"
+                )),
+                Ok(_) => {
+                    let out = Command::new("git")
+                        .arg("-C")
+                        .arg(r)
+                        .args(["tag", "-v", t])
+                        .output();
+                    match out {
+                        Ok(o) if o.status.success() => {
+                            fine.push(format!("{t} signed, signature good"))
+                        }
+                        Ok(o) => {
+                            let err = String::from_utf8_lossy(&o.stderr);
+                            problems.push(format!(
+                                "{t}: signature does not check: {}",
+                                err.lines().last().unwrap_or("").trim()
+                            ));
+                        }
+                        Err(e) => problems.push(format!("git tag -v: {e}")),
+                    }
                 }
-                Err(e) => problems.push(format!("git tag -v: {e}")),
             }
-        }
-        if let Some(b) = &p.branch {
-            let tc = git(r, &["rev-parse", &format!("{t}^{{commit}}")]).unwrap_or_default();
-            let bc = git(r, &["rev-parse", b]).unwrap_or_default();
-            if !tc.is_empty() && tc != bc {
-                fine.push(format!("note: {b} has moved past {t}"));
+            if let Some(b) = &p.branch {
+                match (
+                    git(r, &["rev-parse", &format!("{tag_ref}^{{commit}}")]),
+                    git(r, &["rev-parse", b]),
+                ) {
+                    (Ok(tc), Ok(bc)) if tc != bc => {
+                        fine.push(format!("note: {b} has moved past {t}"))
+                    }
+                    (Ok(_), Ok(_)) => {}
+                    (Err(e), _) | (_, Err(e)) => problems.push(e),
+                }
             }
         }
     }
-    match &remote {
-        Some(Ok(false)) => problems.push(format!(
-            "{t} is not on {}",
-            p.remote.as_deref().unwrap_or("")
-        )),
-        Some(Err(e)) => problems.push(format!("cannot ask the remote: {e}")),
-        Some(Ok(true)) => fine.push(format!("on {}", p.remote.as_deref().unwrap_or(""))),
-        None => {}
+    // The remote's tag must be the same object as ours: an annotated tag
+    // (it peels to a commit), not another tag of the same name.
+    if let Some(Ok(rt)) = &remote {
+        match (&rt.object, &local) {
+            (None, _) => problems.push(format!("{t} is not on {rm_name}")),
+            (Some(_), _) if rt.peeled.is_none() => {
+                problems.push(format!("{t} on {rm_name} is a lightweight tag"))
+            }
+            (Some(ro), Some(lo)) if ro != lo => problems.push(format!(
+                "{t} on {rm_name} is another tag ({}) than here ({})",
+                &ro[..ro.len().min(12)],
+                &lo[..lo.len().min(12)]
+            )),
+            (Some(_), Some(_)) => fine.push(format!("the same tag on {rm_name}")),
+            (Some(_), None) => {}
+        }
     }
     verdict("tag", problems, fine.join(", "))
 }
@@ -1457,6 +1561,19 @@ mod tests {
         assert!(changelog_check("## 12.1.0 2026-01-01\n## 2.1.01 2026-01-01\n", "2.1.0").is_err());
         assert!(changelog_check("```\n## 2.1.0 2026-01-01\n```\n", "2.1.0").is_err());
         assert!(changelog_check("## v2.1.0 — 2026-01-01\n", "2.1.0").is_ok());
+        let e = changelog_check(
+            "## 2.1.0 — 2026-01-02\n- a\n## 2.1.0 — 2026-01-01\n- b\n",
+            "2.1.0",
+        )
+        .unwrap_err();
+        assert!(e[0].contains("2 headings"), "{e:?}");
+        // Entries under a second Unreleased section above count too.
+        let e = changelog_check(
+            "## Unreleased\n## Unreleased (next)\n- late\n## 2.1.0 2026-01-01\n",
+            "2.1.0",
+        )
+        .unwrap_err();
+        assert!(e[0].contains("1 entries left"), "{e:?}");
     }
 
     #[test]
@@ -1471,6 +1588,22 @@ mod tests {
   </releases>"#;
         assert_eq!(metainfo_version(m).as_deref(), Some("0.1.5"));
         assert_eq!(metainfo_version("<releases/>"), None);
+        assert_eq!(
+            metainfo_version("<releases>\n<release\n  version=\"2.0\"/>").as_deref(),
+            Some("2.0")
+        );
+    }
+
+    #[test]
+    fn ls_remote_lines() {
+        let out = "aaa\trefs/tags/v1.0\nbbb\trefs/tags/v1.0^{}\nccc\trefs/tags/v1.0.1\n";
+        let r = parse_ls_remote(out, "v1.0");
+        assert_eq!(r.object.as_deref(), Some("aaa"));
+        assert_eq!(r.peeled.as_deref(), Some("bbb"));
+        assert_eq!(
+            parse_ls_remote("ccc\trefs/tags/v1.0.1\n", "v1.0"),
+            RemoteTag::default()
+        );
     }
 
     #[test]
@@ -1606,6 +1739,30 @@ mod tests {
         let t = check_tag(&after);
         assert_eq!(t.status, Status::Failed);
         assert!(t.detail.contains("lightweight"), "{}", t.detail);
+        assert!(
+            t.detail.contains("on origin is a lightweight tag"),
+            "{}",
+            t.detail
+        );
+        // Annotated here and there, but another tag of the same name on the remote.
+        sh(&repo, "git tag -d v1.1.0 >/dev/null && git tag -a v1.1.0 -m first && git push -q -f origin v1.1.0 && git tag -d v1.1.0 >/dev/null && git tag -a v1.1.0 -m second");
+        let t = check_tag(&after);
+        assert_eq!(t.status, Status::Failed);
+        assert!(
+            t.detail.contains("on origin is another tag"),
+            "{}",
+            t.detail
+        );
+        assert!(!t.detail.contains("lightweight"), "{}", t.detail);
+        // The same annotated tag pushed: only the missing signature is left.
+        sh(&repo, "git push -q -f origin v1.1.0");
+        let t = check_tag(&after);
+        assert!(!t.detail.contains("another tag"), "{}", t.detail);
+        assert!(
+            t.detail.contains("signature does not check"),
+            "{}",
+            t.detail
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

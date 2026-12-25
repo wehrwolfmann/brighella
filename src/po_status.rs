@@ -612,6 +612,40 @@ fn latin_word_chars(s: &str) -> (usize, usize) {
     (latin, other)
 }
 
+/// Whether the catalog is Chinese, Japanese or Korean: by the header's
+/// `Language:`, else by the letters of all its translations (most of them
+/// CJK).
+pub fn is_cjk(entries: &[Entry]) -> bool {
+    if let Some(h) = entries.iter().find(|e| e.is_header()) {
+        let header = h.strs.first().map(String::as_str).unwrap_or("");
+        if let Some(l) = header.lines().find_map(|l| l.strip_prefix("Language:")) {
+            let l = l.trim().to_lowercase();
+            if !l.is_empty() {
+                return ["zh", "ja", "ko"].iter().any(|c| {
+                    l == *c || l.starts_with(&format!("{c}_")) || l.starts_with(&format!("{c}-"))
+                });
+            }
+        }
+    }
+    let (mut cjk, mut other) = (0usize, 0usize);
+    for e in entries.iter().filter(|e| !e.is_header() && !e.obsolete) {
+        for c in e
+            .strs
+            .iter()
+            .flat_map(|s| s.chars())
+            .filter(|c| c.is_alphabetic())
+        {
+            if matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}')
+            {
+                cjk += 1;
+            } else {
+                other += 1;
+            }
+        }
+    }
+    cjk > other
+}
+
 /// Whether the language of these entries is written in other letters than
 /// Latin (most letters of its translations).
 pub fn non_latin(entries: &[Entry]) -> bool {
@@ -642,6 +676,17 @@ fn short(s: &str) -> String {
     }
 }
 
+fn issue(e: &Entry, kind: &'static str, why: String, msgid: &str, msgstr: &str) -> Issue {
+    Issue {
+        line: e.line,
+        kind,
+        why,
+        msgid: short(msgid),
+        msgstr: short(msgstr),
+        fuzzy: e.fuzzy(),
+    }
+}
+
 /// Every suspicious entry of a catalog.
 pub fn judge(entries: &[Entry]) -> Vec<Issue> {
     let live: Vec<&Entry> = entries
@@ -649,11 +694,7 @@ pub fn judge(entries: &[Entry]) -> Vec<Issue> {
         .filter(|e| !e.is_header() && !e.obsolete)
         .collect();
     let nl = non_latin(entries);
-    let cjk = entries.iter().filter(|e| !e.is_header()).take(200).any(|e| {
-        e.strs
-            .iter()
-            .any(|s| s.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}')))
-    });
+    let cjk = is_cjk(entries);
     // English sources (lowercased) → their entry; translations of settled
     // entries → their source.
     let mut sources: HashMap<String, &str> = HashMap::new();
@@ -679,15 +720,8 @@ pub fn judge(entries: &[Entry]) -> Vec<Issue> {
             .find(|s| !s.is_empty())
             .cloned()
             .unwrap_or_default();
-        let mut push = |kind: &'static str, why: String| {
-            out.push(Issue {
-                line: e.line,
-                kind,
-                why,
-                msgid: short(&e.id),
-                msgstr: short(&first),
-                fuzzy: e.fuzzy(),
-            })
+        let push = |out: &mut Vec<Issue>, kind: &'static str, why: String| {
+            out.push(issue(e, kind, why, &e.id, &first))
         };
         // placeholders
         let pid = once_each(placeholders(&e.id));
@@ -704,7 +738,7 @@ pub fn judge(entries: &[Entry]) -> Vec<Issue> {
                     if !extra.is_empty() {
                         w.push(format!("extra {}", extra.join(" ")));
                     }
-                    push("placeholder", w.join(", "));
+                    push(&mut out, "placeholder", w.join(", "));
                 }
             }
             Some(pl) => {
@@ -720,6 +754,7 @@ pub fn judge(entries: &[Entry]) -> Vec<Issue> {
                         .collect();
                     if !extra.is_empty() {
                         push(
+                            &mut out,
                             "placeholder",
                             format!("msgstr[{i}]: extra {}", extra.join(" ")),
                         );
@@ -732,6 +767,7 @@ pub fn judge(entries: &[Entry]) -> Vec<Issue> {
                     let missing = minus(&need, &ps);
                     if !missing.is_empty() {
                         push(
+                            &mut out,
                             "placeholder",
                             format!("msgstr[{i}]: missing {}", missing.join(" ")),
                         );
@@ -748,62 +784,120 @@ pub fn judge(entries: &[Entry]) -> Vec<Issue> {
                 if !lost.is_empty() && e.complete() {
                     let mut lost = lost;
                     lost.sort();
-                    push("placeholder", format!("no form has {}", lost.join(" ")));
+                    push(
+                        &mut out,
+                        "placeholder",
+                        format!("no form has {}", lost.join(" ")),
+                    );
                 }
             }
         }
-        // tags
-        let tid = tags(&e.id);
-        let ts = tags(&first);
-        if tid != ts {
-            let missing = minus(&tid, &ts);
-            let extra = minus(&ts, &tid);
-            let mut w = Vec::new();
-            if !missing.is_empty() {
-                w.push(format!("missing {}", missing.join(" ")));
+        // Every nonempty form against its source: msgstr[0] against msgid,
+        // the other forms against msgid_plural.
+        let plural = e.id_plural.is_some();
+        for (i, s) in e.strs.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
+            let src: &str = match &e.id_plural {
+                Some(pl) if i > 0 => pl,
+                _ => &e.id,
+            };
+            let at = if plural {
+                format!("msgstr[{i}]: ")
+            } else {
+                String::new()
+            };
+            let push_form = |out: &mut Vec<Issue>, kind: &'static str, why: String| {
+                out.push(issue(e, kind, format!("{at}{why}"), src, s))
+            };
+            // tags
+            let tid = tags(src);
+            let ts = tags(s);
+            if tid != ts {
+                let missing = minus(&tid, &ts);
+                let extra = minus(&ts, &tid);
+                let mut w = Vec::new();
+                if !missing.is_empty() {
+                    w.push(format!("missing {}", missing.join(" ")));
+                }
+                if !extra.is_empty() {
+                    w.push(format!("extra {}", extra.join(" ")));
+                }
+                push_form(&mut out, "tag", w.join(", "));
             }
-            if !extra.is_empty() {
-                w.push(format!("extra {}", extra.join(" ")));
-            }
-            push("tag", w.join(", "));
-        }
-        // punctuation and newlines
-        let src = e
-            .id_plural
-            .as_deref()
-            .filter(|_| e.strs.len() > 1)
-            .unwrap_or(&e.id);
-        let tr = e.strs.last().filter(|s| !s.is_empty()).unwrap_or(&first);
-        if src.ends_with('\n') != tr.ends_with('\n')
-            || src.starts_with('\n') != tr.starts_with('\n')
-        {
-            push(
-                "punctuation",
-                "a leading or trailing newline differs".into(),
-            );
-        } else {
-            let (a, b) = (ending(src), ending(tr));
-            let wordy = src.chars().any(char::is_alphanumeric);
-            let abbreviation =
-                (a == Some(End::Stop) && b.is_none() && ends_english_abbreviation(src))
-                    || (b == Some(End::Stop) && a.is_none() && ends_abbreviated(tr));
-            if a != b && (a.is_some() || b.is_some()) && wordy && !abbreviation {
-                push(
+            // punctuation and newlines
+            if src.ends_with('\n') != s.ends_with('\n')
+                || src.starts_with('\n') != s.starts_with('\n')
+            {
+                push_form(
+                    &mut out,
                     "punctuation",
-                    format!(
-                        "source ends with {}, translation with {}",
-                        end_word(a),
-                        end_word(b)
-                    ),
+                    "a leading or trailing newline differs".into(),
+                );
+            } else {
+                let (a, b) = (ending(src), ending(s));
+                let wordy = src.chars().any(char::is_alphanumeric);
+                let abbreviation =
+                    (a == Some(End::Stop) && b.is_none() && ends_english_abbreviation(src))
+                        || (b == Some(End::Stop) && a.is_none() && ends_abbreviated(s));
+                if a != b && (a.is_some() || b.is_some()) && wordy && !abbreviation {
+                    push_form(
+                        &mut out,
+                        "punctuation",
+                        format!(
+                            "source ends with {}, translation with {}",
+                            end_word(a),
+                            end_word(b)
+                        ),
+                    );
+                }
+            }
+            // length: a translation several times the source (another string's
+            // text, 25.12.2026: «Switch to SDDM…» → a whole sentence), or a
+            // small part of it (cut off; not judged for CJK, written densely)
+            let (ls, lt) = (src.chars().count(), s.chars().count());
+            if lt > 3 * ls + 25 || (!cjk && 4 * lt + 25 < ls) {
+                push_form(
+                    &mut out,
+                    "length",
+                    format!("{lt} characters for a source of {ls}"),
                 );
             }
-        }
-        // length: a translation several times the source (another string's
-        // text, 25.12.2026: «Switch to SDDM…» → a whole sentence), or a
-        // small part of it (cut off; not judged for CJK, written densely)
-        let (ls, lt) = (e.id.chars().count(), first.chars().count());
-        if lt > 3 * ls + 25 || (!cjk && 4 * lt + 25 < ls) {
-            push("length", format!("{lt} characters for a source of {ls}"));
+            // nonsense: the English of another string, or Latin words not in
+            // the source
+            if e.fuzzy() || nl {
+                let t = s.trim().to_lowercase();
+                let other = (t != src.trim().to_lowercase())
+                    .then(|| sources.get(&t))
+                    .flatten();
+                if let Some(other) = other {
+                    push_form(
+                        &mut out,
+                        "nonsense",
+                        format!("the translation is the English source «{}»", short(other)),
+                    );
+                } else if nl {
+                    let (latin, other) = latin_word_chars(s);
+                    if latin > 0 && other == 0 {
+                        let src_words: HashSet<String> = words(src).into_iter().collect();
+                        let strange: Vec<String> = words(s)
+                            .into_iter()
+                            .filter(|w| {
+                                w.chars().count() >= 3 && w.chars().any(|c| c.is_alphabetic())
+                            })
+                            .filter(|w| !src_words.contains(w))
+                            .collect();
+                        if !strange.is_empty() {
+                            push_form(
+                                &mut out,
+                                "nonsense",
+                                format!(
+                                    "Latin letters only, words not in the source: {}",
+                                    strange.join(" ")
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
         }
         // msgmerge's guesses
         if e.fuzzy() {
@@ -811,6 +905,7 @@ pub fn judge(entries: &[Entry]) -> Vec<Issue> {
                 let sim = similarity(&e.id, prev);
                 if sim < 0.5 {
                     push(
+                        &mut out,
                         "guess-far",
                         format!("translated for «{}» (similarity {sim:.2})", short(prev)),
                     );
@@ -819,42 +914,10 @@ pub fn judge(entries: &[Entry]) -> Vec<Issue> {
             if let Some(other) = translations.get(first.as_str()) {
                 if *other != e.id {
                     push(
+                        &mut out,
                         "guess-copied",
                         format!("the same as the translation of «{}»", short(other)),
                     );
-                }
-            }
-        }
-        // nonsense: the English of another string, or Latin words not in the source
-        if e.fuzzy() || nl {
-            let t = first.trim().to_lowercase();
-            if t != e.id.trim().to_lowercase() {
-                if let Some(other) = sources.get(&t) {
-                    push(
-                        "nonsense",
-                        format!("the translation is the English source «{}»", short(other)),
-                    );
-                    continue;
-                }
-            }
-            if nl {
-                let (latin, other) = latin_word_chars(&first);
-                if latin > 0 && other == 0 {
-                    let src_words: HashSet<String> = words(&e.id).into_iter().collect();
-                    let strange: Vec<String> = words(&first)
-                        .into_iter()
-                        .filter(|w| w.chars().count() >= 3 && w.chars().any(|c| c.is_alphabetic()))
-                        .filter(|w| !src_words.contains(w))
-                        .collect();
-                    if !strange.is_empty() {
-                        push(
-                            "nonsense",
-                            format!(
-                                "Latin letters only, words not in the source: {}",
-                                strange.join(" ")
-                            ),
-                        );
-                    }
                 }
             }
         }
@@ -1444,6 +1507,48 @@ msgstr[2] "%n файлов"
         let i = one(latin);
         assert_eq!(i.len(), 1, "{i:?}");
         assert!(i[0].why.contains("window manager"), "{i:?}");
+    }
+
+    #[test]
+    fn every_plural_form_is_checked() {
+        // msgstr[1] loses the tag; msgstr[0] keeps it.
+        let po = "msgid \"<b>%n</b> file\"\nmsgid_plural \"<b>%n</b> files\"\nmsgstr[0] \"<b>%n</b> файл\"\nmsgstr[1] \"%n файла\"\nmsgstr[2] \"<b>%n</b> файлов\"\n";
+        let i = one(po);
+        assert_eq!(i.len(), 1, "{i:?}");
+        assert_eq!(i[0].kind, "tag");
+        assert_eq!(i[0].why, "msgstr[1]: missing </b> <b>");
+        // The ending of a middle form, too.
+        let po = "msgid \"%n file:\"\nmsgid_plural \"%n files:\"\nmsgstr[0] \"%n файл:\"\nmsgstr[1] \"%n файла\"\nmsgstr[2] \"%n файлов:\"\n";
+        let i = one(po);
+        assert!(
+            i.iter()
+                .any(|i| i.kind == "punctuation" && i.why.starts_with("msgstr[1]:")),
+            "{i:?}"
+        );
+    }
+
+    #[test]
+    fn cjk_is_seen_past_the_first_entries() {
+        // 250 untranslated entries, then Chinese: short translations are
+        // not \"cut off\".
+        let mut po =
+            String::from("msgid \"\"\nmsgstr \"Content-Type: text/plain; charset=UTF-8\\n\"\n\n");
+        for k in 0..250 {
+            po.push_str(&format!(
+                "msgid \"Untranslated string number {k}\"\nmsgstr \"\"\n\n"
+            ));
+        }
+        po.push_str("msgid \"The password was not accepted, nothing was changed on this computer, please try again later\"\nmsgstr \"密码未被接受，未作更改\"\n\nmsgid \"Open the folder with the downloaded wallpapers\"\nmsgstr \"打开壁纸文件夹\"\n");
+        let e = parse(&po).unwrap();
+        assert!(is_cjk(&e));
+        assert!(judge(&e).is_empty(), "{:?}", judge(&e));
+        // The header's Language decides when it is there.
+        let e =
+            parse("msgid \"\"\nmsgstr \"Language: ja\\n\"\n\nmsgid \"A\"\nmsgstr \"B\"\n").unwrap();
+        assert!(is_cjk(&e));
+        let e = parse("msgid \"\"\nmsgstr \"Language: de\\n\"\n\nmsgid \"A\"\nmsgstr \"漢字\"\n")
+            .unwrap();
+        assert!(!is_cjk(&e));
     }
 
     #[test]
