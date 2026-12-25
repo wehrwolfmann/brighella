@@ -613,6 +613,16 @@ mod tests {
     use super::*;
     use crate::test_support::write_script;
 
+    /// A path quoted for sh, whatever folder the tests run in (a quote too).
+    fn sq(p: &Path) -> String {
+        format!("'{}'", p.display().to_string().replace('\'', "'\\''"))
+    }
+
+    /// A path as a TOML basic string.
+    fn tq(p: &Path) -> String {
+        format!("{:?}", p.display().to_string())
+    }
+
     struct Fixture {
         root: PathBuf,
         src: PathBuf,
@@ -655,17 +665,17 @@ mod tests {
         write_script(
             &root.join("heavy"),
             &format!(
-                "#!/bin/sh\necho \"heavy $*\" >> '{}'\nexec \"$@\"\n",
-                calls.display()
+                "#!/bin/sh\necho \"heavy $*\" >> {}\nexec \"$@\"\n",
+                sq(&calls)
             ),
         );
         write_script(
             &root.join("brighella"),
             &format!(
-                "#!/bin/sh\necho \"brighella $*\" >> '{}'\nc=$(cat '{}/suite-exit' 2>/dev/null || echo 0)\n\
+                "#!/bin/sh\necho \"brighella $*\" >> {}\nc=$(cat {} 2>/dev/null || echo 0)\n\
                  [ \"$c\" = 0 ] || echo 'game-regressions  liftboy  FAILED  frame 12 differs'\nexit $c\n",
-                calls.display(),
-                root.display()
+                sq(&calls),
+                sq(&root.join("suite-exit"))
             ),
         );
         let dest = root.join("bin/tool");
@@ -681,13 +691,16 @@ mod tests {
 
     fn config(f: &Fixture) -> Config {
         Config::parse(&format!(
-            "source = '{src}'\nheavy = ['{root}/heavy']\nlog_dir = '{root}/logs'\n\
-             [[tool]]\nname = 'tool'\nbuild = ['sh', 'build.sh']\nbuilt = 'out/tool'\ninstall = ['{dest}']\n\
-             [after]\nconfig = '{root}/corpus.toml'\nsuites = ['midp-rt-fresh-installed', 'game-regressions']\n\
-             brighella = '{root}/brighella'\n",
-            src = f.src.display(),
-            root = f.root.display(),
-            dest = f.dest.display()
+            "source = {src}\nheavy = [{heavy}]\nlog_dir = {logs}\n\
+             [[tool]]\nname = 'tool'\nbuild = ['sh', 'build.sh']\nbuilt = 'out/tool'\ninstall = [{dest}]\n\
+             [after]\nconfig = {corpus}\nsuites = ['midp-rt-fresh-installed', 'game-regressions']\n\
+             brighella = {brighella}\n",
+            src = tq(&f.src),
+            heavy = tq(&f.root.join("heavy")),
+            logs = tq(&f.root.join("logs")),
+            dest = tq(&f.dest),
+            corpus = tq(&f.root.join("corpus.toml")),
+            brighella = tq(&f.root.join("brighella")),
         ))
         .unwrap()
     }

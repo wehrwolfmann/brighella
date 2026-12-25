@@ -38,7 +38,8 @@ brighella path-robust --repo . --keep --work ~/build/pr-check     # keep the cop
 
 A check that cannot fail proves nothing. Before the project, the same
 comparison runs on a fixture crate written into `WORK/control`: a test that
-asserts its `CARGO_MANIFEST_DIR` is ASCII without spaces and without `flaky`,
+asserts its `CARGO_MANIFEST_DIR` ends in `/fixture` (the name of the plain
+copy; every awkward copy is named after its awkward folder, whatever it is),
 and one that does not look at the path. The first must come out
 path-dependent and the second must not; otherwise the run stops as BLIND.
 `--no-control` skips it (for example with a command that is not cargo test

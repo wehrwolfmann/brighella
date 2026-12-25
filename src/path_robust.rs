@@ -285,7 +285,8 @@ pub fn write_control_crate(dir: &Path) -> Result<(), String> {
         "src/lib.rs",
         "#[cfg(test)]\nmod tests {\n    #[test]\n    fn keeps_to_itself() {\n        assert_eq!(1 + 1, 2);\n    }\n\n\
          \x20   #[test]\n    fn depends_on_path() {\n        let here = env!(\"CARGO_MANIFEST_DIR\");\n\
-         \x20       assert!(here.is_ascii() && !here.contains(' ') && !here.contains(\"flaky\"), \"{here}\");\n    }\n}\n",
+         \x20       // cloned as `fixture` into the plain folder, under the awkward name otherwise\n\
+         \x20       assert!(here.ends_with(\"/fixture\"), \"{here}\");\n    }\n}\n",
     )?;
     w(".gitignore", "/target\n")?;
     let git = |args: &[&str]| {
@@ -596,8 +597,10 @@ test src/lib.rs - f (line 3) ... ok
         d
     }
 
-    /// The case of 25.12: a fake tool that matches `*flaky*` against the
-    /// whole folder. The comparison must name exactly that test.
+    /// The case of 25.12: a fake tool that matches `*flaky*` against its
+    /// folder. The comparison must name exactly that test. (The fake looks at
+    /// the last folder only, so this test itself passes in any folder, an
+    /// awkward one too: `path-robust` on Brighella must not find it.)
     #[test]
     fn a_test_that_depends_on_the_folder_is_caught() {
         let root = scratch("fixture");
@@ -608,7 +611,7 @@ test src/lib.rs - f (line 3) ... ok
             &fake,
             "#!/bin/sh\necho '     Running unittests src/lib.rs (target/debug/deps/p-1)'\n\
              echo 'test keeps_to_itself ... ok'\n\
-             case \"$PWD\" in *flaky*) echo 'test update_recordings ... FAILED';; \
+             case \"$(basename \"$PWD\")\" in *flaky*) echo 'test update_recordings ... FAILED';; \
              *) echo 'test update_recordings ... ok';; esac\n\
              [ -f Cargo.toml ] || echo 'test in_the_clone ... FAILED'\n",
         );
@@ -643,7 +646,7 @@ test src/lib.rs - f (line 3) ... ok
         let fake = root.join("fake");
         crate::test_support::write_script(
             &fake,
-            "#!/bin/sh\ncase \"$PWD\" in *\\'*) echo 'error: could not compile'; exit 101;; esac\n\
+            "#!/bin/sh\ncase \"$(basename \"$PWD\")\" in *\\'*) echo 'error: could not compile'; exit 101;; esac\n\
              echo 'test t ... ok'\n",
         );
         let plan = Plan {
