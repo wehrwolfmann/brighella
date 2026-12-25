@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::secret::{self, Attributes, Lookup, Secret};
+
 // ---------------------------------------------------------------- config
 
 /// Logins of review bots and CI robots that are not persons. A login ending
@@ -97,6 +99,9 @@ pub struct Tools {
     pub gh: String,
     pub glab: String,
     pub curl: String,
+    /// Looks keys up in the keyring (see `secret` in `[gitlab]` and
+    /// `[[bugzilla]]`).
+    pub secret_tool: String,
 }
 
 impl Default for Tools {
@@ -105,6 +110,7 @@ impl Default for Tools {
             gh: "gh".into(),
             glab: "glab".into(),
             curl: "curl".into(),
+            secret_tool: "secret-tool".into(),
         }
     }
 }
@@ -137,6 +143,10 @@ pub struct GitLab {
     pub hosts: Vec<String>,
     /// Single merge requests by URL (`https://HOST/GROUP/PROJECT/-/merge_requests/N`).
     pub merge_requests: Vec<String>,
+    /// Per host, the keyring attributes of a GitLab token
+    /// (`[gitlab.secret."invent.kde.org"] service = "…"`): `glab` gets it as
+    /// `GITLAB_TOKEN` in its own environment instead of its own login.
+    pub secret: BTreeMap<String, Attributes>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,7 +154,27 @@ pub struct GitLab {
 pub struct Bugzilla {
     /// The Bugzilla's address, e.g. `https://bugs.winehq.org`.
     pub url: String,
+    /// Bugs always read, found by a search or not.
+    #[serde(default)]
     pub bugs: Vec<u64>,
+    /// The keyring attributes of an API key (`{ service = "bugs.winehq.org" }`).
+    /// With it the bugs where we are the reporter, in CC or commented are
+    /// found by themselves; without it (or when the keyring has none) only
+    /// `bugs` are read, anonymously.
+    #[serde(default)]
+    pub secret: Option<Attributes>,
+    /// Our login there (an e-mail address). When empty it is asked:
+    /// `/rest/whoami`, else a user search by the key's `user` attribute.
+    /// Never printed.
+    #[serde(default)]
+    pub login: String,
+    /// Search our bugs when there is a key (default true).
+    #[serde(default = "yes")]
+    pub search: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Config {
@@ -181,12 +211,26 @@ impl ItemState {
 /// A comment, a review or a note.
 #[derive(Debug, Clone, Serialize)]
 pub struct Activity {
+    /// An e-mail address (Bugzilla) is shown as its name part only.
+    #[serde(serialize_with = "ser_masked")]
     pub who: String,
     /// The site itself says it is a bot account.
     #[serde(skip)]
     pub bot: bool,
     pub at: String,
     pub text: String,
+}
+
+/// `name@example.org` → `name@…`: reports do not carry e-mail addresses.
+pub fn mask(who: &str) -> String {
+    match who.split_once('@') {
+        Some((name, _)) => format!("{name}@…"),
+        None => who.to_string(),
+    }
+}
+
+fn ser_masked<S: serde::Serializer>(who: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&mask(who))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -202,7 +246,17 @@ pub struct Item {
     pub state: ItemState,
     /// `CLOSED` items: why (`FIXED`, `NOT_PLANNED`, …), when known.
     pub resolution: String,
+    /// Our login there (the author of what we searched by): not in reports.
+    #[serde(skip)]
     pub author: String,
+    /// More of our own logins on this item's site (Bugzilla: the login the
+    /// key belongs to). Not in reports.
+    #[serde(skip)]
+    pub me_here: Vec<String>,
+    /// Found because we watch it (in CC), not because we wrote it: on the
+    /// first look nothing older counts as an answer to us.
+    #[serde(skip)]
+    pub quiet_first_look: bool,
     pub updated_at: String,
     pub closed_at: String,
     pub comments: u64,
@@ -263,6 +317,8 @@ impl Item {
             state: ItemState::Open,
             resolution: String::new(),
             author: String::new(),
+            me_here: Vec::new(),
+            quiet_first_look: false,
             updated_at: String::new(),
             closed_at: String::new(),
             comments: 0,
@@ -417,7 +473,9 @@ impl Judge {
 
     fn is_me(&self, a: &Activity, item: &Item) -> bool {
         let l = a.who.to_lowercase();
-        self.me.contains(&l) || (!item.author.is_empty() && l == item.author.to_lowercase())
+        self.me.contains(&l)
+            || (!item.author.is_empty() && l == item.author.to_lowercase())
+            || item.me_here.iter().any(|m| m.to_lowercase() == l)
     }
 
     /// The group of one item, or `None` when it is not worth a line (a
@@ -493,7 +551,14 @@ impl Judge {
                 .iter()
                 .filter(|a| self.is_me(a, item))
                 .map(|a| ts(&a.at).to_string())
-                .max(),
+                .max()
+                // Only watched, never written to: nothing so far was an
+                // answer to us.
+                .or_else(|| {
+                    item.quiet_first_look
+                        .then(|| item.activity.iter().map(|a| ts(&a.at).to_string()).max())
+                        .flatten()
+                }),
         };
         let new: Vec<&Activity> = item
             .activity
@@ -514,7 +579,7 @@ impl Judge {
             if named.insert(a.who.to_lowercase()) {
                 look.push(format!(
                     "new comment by {} (named like a bot, not on the bot list): «{}»",
-                    a.who,
+                    mask(&a.who),
                     snippet(&a.text, 120)
                 ));
             }
@@ -630,28 +695,53 @@ struct Runner {
     retry_delay: Duration,
 }
 
+/// What a child gets besides its arguments: text on its stdin, variables in
+/// its own environment (keys go only these two ways), and the values to
+/// scrub from any error that comes back.
+#[derive(Default)]
+struct Hand<'a> {
+    input: Option<String>,
+    env: Vec<(&'static str, &'a Secret)>,
+    hide: Vec<&'a Secret>,
+}
+
 impl Runner {
     /// One call with a timeout; a failed call is tried once more.
     fn run(&self, prog: &str, args: &[String]) -> Result<String, String> {
-        match run_once(prog, args, self.timeout) {
+        self.run_with(prog, args, &Hand::default())
+    }
+
+    fn run_with(&self, prog: &str, args: &[String], hand: &Hand) -> Result<String, String> {
+        let scrub = |e: String| {
+            hand.hide
+                .iter()
+                .chain(hand.env.iter().map(|(_, s)| s))
+                .fold(e, |e, s| s.redact(&e))
+        };
+        match run_once(prog, args, self.timeout, hand) {
             Ok(s) => Ok(s),
             Err(first) => {
                 std::thread::sleep(self.retry_delay);
-                run_once(prog, args, self.timeout).map_err(|_| first)
+                run_once(prog, args, self.timeout, hand).map_err(|_| scrub(first))
             }
         }
     }
 
     fn json(&self, prog: &str, args: &[String]) -> Result<Value, String> {
-        let out = self.run(prog, args)?;
+        self.json_with(prog, args, &Hand::default())
+    }
+
+    fn json_with(&self, prog: &str, args: &[String], hand: &Hand) -> Result<Value, String> {
+        let out = self.run_with(prog, args, hand)?;
         serde_json::from_str(&out).map_err(|e| {
             let head: String = out.chars().take(80).collect();
+            let head = hand.hide.iter().fold(head, |h, s| s.redact(&h));
             format!("{prog}: not JSON ({e}): {}", head.replace('\n', " "))
         })
     }
 }
 
-fn run_once(prog: &str, args: &[String], timeout: Duration) -> Result<String, String> {
+fn run_once(prog: &str, args: &[String], timeout: Duration, hand: &Hand) -> Result<String, String> {
     let what = || {
         let mut w = prog.to_string();
         for a in args.iter().take(2) {
@@ -660,13 +750,27 @@ fn run_once(prog: &str, args: &[String], timeout: Duration) -> Result<String, St
         }
         w
     };
-    let mut child = Command::new(prog)
-        .args(args)
-        .stdin(Stdio::null())
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .stdin(if hand.input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{}: {e}", what()))?;
+        .stderr(Stdio::piped());
+    for (k, v) in &hand.env {
+        cmd.env(k, v.expose());
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", what()))?;
+    if let Some(input) = &hand.input {
+        let mut si = child.stdin.take().expect("piped stdin");
+        let input = input.clone();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = si.write_all(input.as_bytes());
+        });
+    }
     let mut so = child.stdout.take().expect("piped stdout");
     let mut se = child.stderr.take().expect("piped stderr");
     let to = std::thread::spawn(move || {
@@ -1093,10 +1197,34 @@ fn fetch_gitlab_host(
 ) -> Source {
     let prefix = format!("gitlab:{host}/");
     let mut src = Source::new(&format!("GitLab {host}"), &prefix);
+    // A token from the keyring goes to glab in its own environment only.
+    let mut token: Option<Secret> = None;
+    if let Some(attrs) = cfg.gitlab.secret.get(host) {
+        let timeout = Duration::from_secs(cfg.timeout_s.clamp(1, 30));
+        match secret::lookup(&cfg.tools.secret_tool, attrs, timeout) {
+            Lookup::Found(t) => token = Some(t),
+            Lookup::Missing => {
+                src.errors.push(format!(
+                    "no token in the keyring ({})",
+                    secret::describe(attrs)
+                ));
+                return src;
+            }
+            Lookup::Unavailable(why) => {
+                src.errors.push(format!("no token: {why}"));
+                return src;
+            }
+        }
+    }
+    let hand = Hand {
+        env: token.iter().map(|t| ("GITLAB_TOKEN", t)).collect(),
+        ..Hand::default()
+    };
     let glab = |endpoint: String| -> Result<Value, String> {
-        r.json(
+        r.json_with(
             &cfg.tools.glab,
             &["api".into(), "--hostname".into(), host.into(), endpoint],
+            &hand,
         )
     };
     let mut raw: Vec<(Value, bool)> = Vec::new();
@@ -1220,53 +1348,262 @@ fn bz_host(url: &str) -> String {
         .to_string()
 }
 
-fn fetch_bugzilla(cfg: &Config, r: &Runner, bz: &Bugzilla) -> Source {
-    let host = bz_host(&bz.url);
-    let base = bz.url.trim_end_matches('/');
-    let mut src = Source::new(&format!("Bugzilla {host}"), &format!("bugzilla:{host}#"));
-    if bz.bugs.is_empty() {
-        return src;
-    }
-    let curl = |url: String| -> Result<Value, String> {
-        r.json(
-            &cfg.tools.curl,
-            &[
-                "-sS".into(),
-                "-f".into(),
-                "--max-time".into(),
-                cfg.timeout_s.to_string(),
-                url,
-            ],
-        )
-    };
-    let ids: Vec<String> = bz.bugs.iter().map(u64::to_string).collect();
-    let list = match curl(format!(
-        "{base}/rest/bug?id={}&include_fields=id,summary,status,resolution,last_change_time,creator",
-        ids.join(",")
-    )) {
-        Ok(v) => v,
-        Err(e) => {
-            src.errors.push(e);
-            return src;
+/// Bugs per search page, and at most how many pages.
+pub const BUGZILLA_PER_PAGE: usize = 200;
+pub const BUGZILLA_MAX_PAGES: usize = 10;
+/// Bugs whose comments are asked in one call.
+const BUGZILLA_COMMENT_BATCH: usize = 20;
+const BUG_FIELDS: &str = "id,summary,status,resolution,last_change_time,creator";
+
+/// A value in a curl config file (`--config -`): quoted, `\` and `"` escaped.
+fn curl_quote(v: &str) -> String {
+    let mut q = String::from("\"");
+    for c in v.chars() {
+        match c {
+            '\\' => q.push_str("\\\\"),
+            '"' => q.push_str("\\\""),
+            '\n' | '\r' => {}
+            c => q.push(c),
         }
+    }
+    q.push('"');
+    q
+}
+
+/// Talks to one Bugzilla through curl. With a key, the key (and our login,
+/// when a query needs it) go to curl on its stdin as a config file — a
+/// header and the `api_key` parameter, as some front proxies drop the
+/// header — never in its arguments.
+struct Bz<'a> {
+    cfg: &'a Config,
+    r: &'a Runner,
+    base: String,
+    key: Option<Secret>,
+    /// Our login: kept as a secret too, so no error or report shows it.
+    login: Option<Secret>,
+}
+
+impl Bz<'_> {
+    /// `path` holds the plain query; `private` are parameters that must not
+    /// be seen in curl's arguments (our login).
+    fn get(&self, path: &str, private: &[(&str, &Secret)]) -> Result<Value, String> {
+        let mut args: Vec<String> = vec![
+            "-sS".into(),
+            "-f".into(),
+            "--max-time".into(),
+            self.cfg.timeout_s.to_string(),
+        ];
+        let mut hand = Hand::default();
+        if self.key.is_some() || !private.is_empty() {
+            let mut conf = String::new();
+            if let Some(k) = &self.key {
+                conf.push_str(&format!(
+                    "header = {}\n",
+                    curl_quote(&format!("X-BUGZILLA-API-KEY: {}", k.expose()))
+                ));
+                conf.push_str(&format!(
+                    "data-urlencode = {}\n",
+                    curl_quote(&format!("api_key={}", k.expose()))
+                ));
+                hand.hide.push(k);
+            }
+            for (name, v) in private {
+                conf.push_str(&format!(
+                    "data-urlencode = {}\n",
+                    curl_quote(&format!("{name}={}", v.expose()))
+                ));
+                hand.hide.push(v);
+            }
+            hand.input = Some(conf);
+            args.extend(["--get".into(), "--config".into(), "-".into()]);
+        }
+        if let Some(l) = &self.login {
+            hand.hide.push(l);
+        }
+        args.push(format!("{}/{path}", self.base));
+        let v = self.r.json_with(&self.cfg.tools.curl, &args, &hand)?;
+        // Bugzilla answers some errors with 200 and an error object.
+        if v["error"].as_bool() == Some(true) {
+            let msg = hand
+                .hide
+                .iter()
+                .fold(s(&v, &["message"]), |m, sec| sec.redact(&m));
+            return Err(format!("{path}: {msg}"));
+        }
+        Ok(v)
+    }
+
+    /// Our login: from the config, `/rest/whoami`, or a user search by the
+    /// key's `user` attribute (exactly one match).
+    fn find_login(&self, bz: &Bugzilla) -> Result<Secret, String> {
+        if !bz.login.is_empty() {
+            return Ok(Secret::new(bz.login.clone()));
+        }
+        if let Ok(v) = self.get("rest/whoami", &[]) {
+            if let Some(n) = v["name"].as_str().filter(|n| !n.is_empty()) {
+                return Ok(Secret::new(n));
+            }
+        }
+        let user = bz
+            .secret
+            .as_ref()
+            .and_then(|a| a.get("user"))
+            .filter(|u| !u.is_empty());
+        if let Some(u) = user {
+            let v = self.get(
+                &format!("rest/user?match={}&include_fields=name", query_enc(u)),
+                &[],
+            )?;
+            let names: Vec<&str> = v["users"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x["name"].as_str())
+                .collect();
+            if let [one] = names.as_slice() {
+                return Ok(Secret::new(*one));
+            }
+        }
+        Err("cannot tell our login there: set `login` in [[bugzilla]], or a `user` attribute in its `secret`".into())
+    }
+
+    /// Every page of a bug search with our login.
+    fn search(&self, query: &str, login: &Secret) -> Result<Vec<Value>, (Vec<Value>, String)> {
+        let mut all = Vec::new();
+        for page in 0..BUGZILLA_MAX_PAGES {
+            let path = format!(
+                "rest/bug?{query}&include_fields={BUG_FIELDS}&limit={BUGZILLA_PER_PAGE}&offset={}",
+                page * BUGZILLA_PER_PAGE
+            );
+            let v = match self.get(&path, &[("email1", login)]) {
+                Ok(v) => v,
+                Err(e) => return Err((all, e)),
+            };
+            let bugs = v["bugs"].as_array().cloned().unwrap_or_default();
+            let full = bugs.len() >= BUGZILLA_PER_PAGE;
+            all.extend(bugs);
+            if !full {
+                return Ok(all);
+            }
+        }
+        Err((
+            all,
+            format!("more than {BUGZILLA_MAX_PAGES} pages of {BUGZILLA_PER_PAGE} bugs; the rest is not read"),
+        ))
+    }
+}
+
+/// A query value with what a URL cannot hold as is percent-encoded.
+fn query_enc(v: &str) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn fetch_bugzilla(cfg: &Config, r: &Runner, state: &State, bz: &Bugzilla) -> Source {
+    let host = bz_host(&bz.url);
+    let prefix = format!("bugzilla:{host}#");
+    let mut src = Source::new(&format!("Bugzilla {host}"), &prefix);
+    let mut api = Bz {
+        cfg,
+        r,
+        base: bz.url.trim_end_matches('/').to_string(),
+        key: None,
+        login: None,
     };
-    let mut answered = HashSet::new();
-    for b in list["bugs"].as_array().into_iter().flatten() {
+    if let Some(attrs) = &bz.secret {
+        let timeout = Duration::from_secs(cfg.timeout_s.clamp(1, 30));
+        match secret::lookup(&cfg.tools.secret_tool, attrs, timeout) {
+            Lookup::Found(k) => api.key = Some(k),
+            Lookup::Missing => src.notes.push(format!(
+                "no key in the keyring ({}), reading anonymously",
+                secret::describe(attrs)
+            )),
+            Lookup::Unavailable(why) => src
+                .notes
+                .push(format!("no key ({why}), reading anonymously")),
+        }
+    }
+    // Bug JSON, and whether it was listed by hand.
+    let mut raw: Vec<(Value, bool)> = Vec::new();
+    if api.key.is_some() && bz.search {
+        match api.find_login(bz) {
+            Ok(login) => {
+                api.login = Some(login.clone());
+                let mine = "emailreporter1=1&emailcc1=1&emaillongdesc1=1&emailtype1=exact";
+                match api.search(&format!("{mine}&resolution=---"), &login) {
+                    Ok(b) => raw.extend(b.into_iter().map(|b| (b, false))),
+                    Err((b, e)) => {
+                        raw.extend(b.into_iter().map(|b| (b, false)));
+                        src.errors.push(e);
+                    }
+                }
+                if let Some(since) = state.since(&prefix) {
+                    let q = format!("{mine}&last_change_time={}", query_enc(&since));
+                    match api.search(&q, &login) {
+                        Ok(b) => raw.extend(b.into_iter().map(|b| (b, false))),
+                        Err((b, e)) => {
+                            raw.extend(b.into_iter().map(|b| (b, false)));
+                            src.errors.push(e);
+                        }
+                    }
+                }
+            }
+            Err(e) => src.errors.push(e),
+        }
+    }
+    let mut listed_read = false;
+    if !bz.bugs.is_empty() {
+        let ids: Vec<String> = bz.bugs.iter().map(u64::to_string).collect();
+        match api.get(
+            &format!("rest/bug?id={}&include_fields={BUG_FIELDS}", ids.join(",")),
+            &[],
+        ) {
+            Ok(v) => {
+                listed_read = true;
+                raw.extend(
+                    v["bugs"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|b| (b, true)),
+                );
+            }
+            Err(e) => src.errors.push(e),
+        }
+    }
+    let base = api.base.clone();
+    let login = api.login.as_ref().map(|l| l.expose().to_string());
+    let mut items: Vec<Item> = Vec::new();
+    let mut by_id: BTreeMap<u64, usize> = BTreeMap::new();
+    for (b, listed) in raw {
         let Some(id) = b["id"].as_u64() else {
-            src.unreadable.push(format!(
-                "a bug without an id: {}",
-                short(&b.to_string(), 120)
-            ));
+            src.unreadable
+                .push("a bug without an id in the answer".to_string());
             continue;
         };
-        answered.insert(id);
+        if let Some(&i) = by_id.get(&id) {
+            items[i].explicit |= listed;
+            continue;
+        }
         let reference = format!("{host}#{id}");
         let mut it = Item::blank(format!("bugzilla:{reference}"), "bug", reference);
-        it.explicit = true;
-        it.title = s(b, &["summary"]);
+        it.explicit = listed;
+        it.title = s(&b, &["summary"]);
         it.url = format!("{base}/show_bug.cgi?id={id}");
-        it.author = s(b, &["creator"]);
-        it.updated_at = s(b, &["last_change_time"]);
+        it.author = s(&b, &["creator"]);
+        if let Some(l) = &login {
+            it.me_here.push(l.clone());
+            // Found as a watcher (CC): older talk was not to us.
+            it.quiet_first_look = !listed && it.author.to_lowercase() != l.to_lowercase();
+        }
+        it.updated_at = s(&b, &["last_change_time"]);
         let status = b["status"].as_str().unwrap_or("");
         if !matches!(
             status,
@@ -1283,37 +1620,63 @@ fn fetch_bugzilla(cfg: &Config, r: &Runner, bz: &Bugzilla) -> Source {
         }
         if matches!(status, "RESOLVED" | "VERIFIED" | "CLOSED") {
             it.state = ItemState::Closed;
-            it.resolution = s(b, &["resolution"]);
+            it.resolution = s(&b, &["resolution"]);
             it.closed_at = it.updated_at.clone();
         }
-        match curl(format!("{base}/rest/bug/{id}/comment")) {
-            Ok(c) => {
-                let list = c["bugs"][id.to_string()]["comments"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                // Comment 0 is the description.
-                it.comments = list.len().saturating_sub(1) as u64;
-                it.activity = list
-                    .iter()
-                    .filter(|c| c["count"].as_u64() != Some(0))
-                    .map(|c| Activity {
-                        who: s(c, &["creator"]),
-                        bot: false,
-                        at: s(c, &["time"]),
-                        text: s(c, &["text"]),
-                    })
-                    .collect();
-            }
-            Err(e) => it.odd.push(format!("its comments unreadable: {e}")),
-        }
-        src.items.push(it);
+        by_id.insert(id, items.len());
+        items.push(it);
     }
-    for id in bz.bugs.iter().filter(|id| !answered.contains(id)) {
+    for id in bz
+        .bugs
+        .iter()
+        .filter(|id| listed_read && !by_id.contains_key(id))
+    {
         src.unreadable.push(format!(
             "bug {id}: not in the answer (no such bug, or not public)"
         ));
     }
+    // Comments, a batch of bugs per call (`/rest/bug/N/comment?ids=…`).
+    let ids: Vec<u64> = by_id.keys().copied().collect();
+    for chunk in ids.chunks(BUGZILLA_COMMENT_BATCH) {
+        let mut path = format!(
+            "rest/bug/{}/comment?include_fields=count,creator,time,text",
+            chunk[0]
+        );
+        for id in &chunk[1..] {
+            path.push_str(&format!("&ids={id}"));
+        }
+        match api.get(&path, &[]) {
+            Ok(c) => {
+                for id in chunk {
+                    let it = &mut items[by_id[id]];
+                    let Some(list) = c["bugs"][id.to_string()]["comments"].as_array() else {
+                        it.odd.push("its comments are not in the answer".into());
+                        continue;
+                    };
+                    // Comment 0 is the description.
+                    it.comments = list.len().saturating_sub(1) as u64;
+                    it.activity = list
+                        .iter()
+                        .filter(|c| c["count"].as_u64() != Some(0))
+                        .map(|c| Activity {
+                            who: s(c, &["creator"]),
+                            bot: false,
+                            at: s(c, &["time"]),
+                            text: s(c, &["text"]),
+                        })
+                        .collect();
+                }
+            }
+            Err(e) => {
+                for id in chunk {
+                    items[by_id[id]]
+                        .odd
+                        .push(format!("its comments unreadable: {e}"));
+                }
+            }
+        }
+    }
+    src.items = items;
     src
 }
 
@@ -1327,6 +1690,8 @@ pub struct Source {
     pub errors: Vec<String>,
     /// Items that could not be read at all (each counts as failed to load).
     pub unreadable: Vec<String>,
+    /// Worth knowing, not a failure ("no key, reading anonymously").
+    pub notes: Vec<String>,
 }
 
 impl Source {
@@ -1337,6 +1702,7 @@ impl Source {
             items: Vec::new(),
             errors: Vec::new(),
             unreadable: Vec::new(),
+            notes: Vec::new(),
         }
     }
 }
@@ -1355,6 +1721,7 @@ pub struct SourceReport {
     pub items: usize,
     pub errors: Vec<String>,
     pub unreadable: Vec<String>,
+    pub notes: Vec<String>,
 }
 
 /// How the checked items were split: every one is in exactly one count.
@@ -1452,6 +1819,7 @@ pub fn summarize(
             items: src.items.len(),
             errors: src.errors,
             unreadable: src.unreadable,
+            notes: src.notes,
         });
     }
     for e in &entries {
@@ -1564,7 +1932,7 @@ pub fn render_text(r: &Report, all: bool) -> String {
                         .map(|h| {
                             format!(
                                 "{} {}: «{}»",
-                                h.who,
+                                mask(&h.who),
                                 &ts(&h.at)[..ts(&h.at).len().min(10)],
                                 snippet(&h.text, 200)
                             )
@@ -1602,6 +1970,9 @@ pub fn render_text(r: &Report, all: bool) -> String {
     }
     let mut failed_sources = 0;
     for s in &r.sources {
+        for n in &s.notes {
+            o.push_str(&format!("· {}: {n}\n", s.name));
+        }
         for e in &s.unreadable {
             o.push_str(&format!("? {}: could not read {e}\n", s.name));
         }
@@ -1702,7 +2073,7 @@ pub fn fetch_all(cfg: &Config, state: &State) -> (String, Vec<Source>) {
             rest.push(sc.spawn(move || fetch_gitlab_host(cfg, r, state, h, &ex, list)));
         }
         for bz in &cfg.bugzilla {
-            rest.push(sc.spawn(move || fetch_bugzilla(cfg, r, bz)));
+            rest.push(sc.spawn(move || fetch_bugzilla(cfg, r, state, bz)));
         }
         let mut out = Vec::new();
         if let Some(g) = github {
@@ -2296,8 +2667,9 @@ mod tests {
                 gh: gh.into(),
                 glab: glab.into(),
                 curl: curl.into(),
+                secret_tool: "/nonexistent/secret-tool".into(),
             };
-            c.timeout_s = 2;
+            c.timeout_s = 5;
             c.retry_delay_s = 0;
             c
         }
@@ -2357,7 +2729,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("! Bugzilla bugs.winehq.org: ") && text.contains("no answer within 2 s"),
+            text.contains("! Bugzilla bugs.winehq.org: ") && text.contains("no answer within 5 s"),
             "{text}"
         );
         assert!(
@@ -2454,7 +2826,7 @@ mod tests {
         );
         let curl = f.script(
             "curl",
-            &format!("for a; do last=$a; done\ncase \"$last\" in\n  */comment) cat '{comments}' ;;\n  *) cat '{bugs}' ;;\nesac"),
+            &format!("for a; do last=$a; done\ncase \"$last\" in\n  */comment*) cat '{comments}' ;;\n  *) cat '{bugs}' ;;\nesac"),
         );
         let cfg = f.config(
             "false",
@@ -2477,5 +2849,175 @@ mod tests {
         );
         assert!(text.contains("closed (fixed)"), "{text}");
         assert!(!text.contains("! "), "{text}");
+    }
+
+    /// A Bugzilla behind a fake curl that writes down its arguments and, when
+    /// it gets a config on stdin, that too.
+    fn fake_bugzilla(f: &Fake) -> (String, PathBuf, PathBuf) {
+        let args = f.dir.join("curl-args.txt");
+        let stdin = f.dir.join("curl-stdin.txt");
+        let open = f.file(
+            "open.json",
+            r#"{"bugs":[
+              {"id":100,"summary":"Game crashes on start","status":"NEW","resolution":"","last_change_time":"2026-12-22T10:00:00Z","creator":"me@example.org"},
+              {"id":101,"summary":"Watched bug","status":"NEW","resolution":"","last_change_time":"2026-12-21T10:00:00Z","creator":"other@example.org"}]}"#,
+        );
+        let listed = f.file(
+            "listed.json",
+            r#"{"bugs":[{"id":102,"summary":"Old crash","status":"RESOLVED","resolution":"FIXED","last_change_time":"2026-12-23T00:00:00Z","creator":"me@example.org"}]}"#,
+        );
+        let comments = f.file(
+            "comments.json",
+            r#"{"bugs":{
+              "100":{"comments":[{"count":0,"creator":"me@example.org","time":"2026-12-01T00:00:00Z","text":"desc"},
+                                 {"count":1,"creator":"me@example.org","time":"2026-12-20T00:00:00Z","text":"Still there"},
+                                 {"count":2,"creator":"dev@winehq.org","time":"2026-12-22T00:00:00Z","text":"Please retest with wine-11.0"}]},
+              "101":{"comments":[{"count":0,"creator":"other@example.org","time":"2026-12-01T00:00:00Z","text":"desc"},
+                                 {"count":1,"creator":"third@example.org","time":"2026-12-21T00:00:00Z","text":"Same here"}]},
+              "102":{"comments":[{"count":0,"creator":"me@example.org","time":"2026-12-01T00:00:00Z","text":"desc"}]}}}"#,
+        );
+        let curl = f.script(
+            "curl",
+            &format!(
+                "printf '%s\\n' \"$@\" >> '{a}'\ncase \" $* \" in *' --config - '*) cat >> '{i}' ;; esac\nfor x; do last=$x; done\ncase \"$last\" in\n  */rest/whoami) echo '{{\"id\":7,\"name\":\"me@example.org\"}}' ;;\n  */comment*) cat '{comments}' ;;\n  *resolution=---*) cat '{open}' ;;\n  *rest/bug?id=*) cat '{listed}' ;;\n  *) echo '{{\"bugs\":[]}}' ;;\nesac",
+                a = args.display(),
+                i = stdin.display()
+            ),
+        );
+        (curl, args, stdin)
+    }
+
+    const BZ_CONFIG: &str = "[github]\nenabled = false\n[[bugzilla]]\nurl = \"https://bugs.example\"\nbugs = [102]\nsecret = { service = \"bugs.example\" }\n";
+
+    #[test]
+    fn a_bugzilla_key_finds_our_bugs_and_is_never_shown() {
+        let f = Fake::new("bz-key");
+        let (curl, args, stdin) = fake_bugzilla(&f);
+        let st = f.script(
+            "secret-tool",
+            "[ \"$*\" = 'lookup service bugs.example' ] && printf 'SEKRET-123' && exit 0\nexit 1",
+        );
+        let mut cfg = f.config("false", "false", &curl, BZ_CONFIG);
+        cfg.tools.secret_tool = st;
+        let (r, _, text) = run(&cfg, &State::default());
+        assert_eq!(
+            group_of(&r, "bugs.example#100"),
+            Some(Group::Human),
+            "{text}"
+        );
+        assert_eq!(
+            group_of(&r, "bugs.example#101"),
+            Some(Group::Unchanged),
+            "a watched bug's old talk is not an answer to us: {text}"
+        );
+        assert_eq!(
+            group_of(&r, "bugs.example#102"),
+            Some(Group::Done),
+            "{text}"
+        );
+        assert!(
+            text.contains("dev@… 2026-12-22: «Please retest with wine-11.0»"),
+            "{text}"
+        );
+        let argv = std::fs::read_to_string(&args).unwrap();
+        let input = std::fs::read_to_string(&stdin).unwrap();
+        assert!(
+            !argv.contains("SEKRET"),
+            "the key in curl's arguments:\n{argv}"
+        );
+        assert!(
+            !argv.contains("me@example.org"),
+            "our login in curl's arguments:\n{argv}"
+        );
+        assert!(
+            input.contains("header = \"X-BUGZILLA-API-KEY: SEKRET-123\""),
+            "{input}"
+        );
+        assert!(
+            input.contains("data-urlencode = \"api_key=SEKRET-123\""),
+            "{input}"
+        );
+        assert!(
+            input.contains("data-urlencode = \"email1=me@example.org\""),
+            "{input}"
+        );
+        let json = serde_json::to_string(&r).unwrap();
+        for out in [&text, &json] {
+            assert!(!out.contains("SEKRET"), "the key in the report:\n{out}");
+            assert!(
+                !out.contains("me@example.org"),
+                "our login in the report:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_key_in_the_keyring_reads_anonymously() {
+        let f = Fake::new("bz-nokey");
+        let (curl, args, _) = fake_bugzilla(&f);
+        let st = f.script("secret-tool", "exit 1");
+        let mut cfg = f.config("false", "false", &curl, BZ_CONFIG);
+        cfg.tools.secret_tool = st;
+        let (r, _, text) = run(&cfg, &State::default());
+        assert!(
+            text.contains("· Bugzilla bugs.example: no key in the keyring (service=bugs.example), reading anonymously"),
+            "{text}"
+        );
+        assert_eq!(
+            group_of(&r, "bugs.example#102"),
+            Some(Group::Done),
+            "{text}"
+        );
+        assert_eq!(
+            group_of(&r, "bugs.example#100"),
+            None,
+            "no search without a key"
+        );
+        assert!(!std::fs::read_to_string(&args).unwrap().contains("--config"));
+        assert!(!text.contains("! "), "{text}");
+        // No secret-tool at all: the same, with the reason.
+        cfg.tools.secret_tool = "/nonexistent/secret-tool".into();
+        let (_, _, text) = run(&cfg, &State::default());
+        assert!(
+            text.contains("not installed), reading anonymously"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_gitlab_token_goes_to_glab_in_its_environment_only() {
+        let f = Fake::new("gl-key");
+        let tok = f.dir.join("token.txt");
+        let args = f.dir.join("glab-args.txt");
+        let glab = f.script(
+            "glab",
+            &format!(
+                "printf '%s' \"$GITLAB_TOKEN\" > '{}'\nprintf '%s\\n' \"$@\" >> '{}'\necho '[]'",
+                tok.display(),
+                args.display()
+            ),
+        );
+        let st = f.script(
+            "secret-tool",
+            "[ \"$*\" = 'lookup service gitlab.example' ] && printf 'GLTOKEN-9' && exit 0\nexit 1",
+        );
+        let toml = "[github]\nenabled = false\n[gitlab]\nhosts = [\"gitlab.example\"]\n[gitlab.secret.\"gitlab.example\"]\nservice = \"gitlab.example\"\n";
+        let mut cfg = f.config("false", &glab, "false", toml);
+        cfg.tools.secret_tool = st.clone();
+        let (_, _, text) = run(&cfg, &State::default());
+        assert!(!text.contains("! "), "{text}");
+        assert_eq!(std::fs::read_to_string(&tok).unwrap(), "GLTOKEN-9");
+        assert!(!std::fs::read_to_string(&args).unwrap().contains("GLTOKEN"));
+        assert!(std::env::var("GITLAB_TOKEN").map_or(true, |v| v != "GLTOKEN-9"));
+        // The key is configured but the keyring has none: a source error.
+        let toml = toml.replace("service = \"gitlab.example\"", "service = \"other\"");
+        let mut cfg = f.config("false", &glab, "false", &toml);
+        cfg.tools.secret_tool = st;
+        let (_, _, text) = run(&cfg, &State::default());
+        assert!(
+            text.contains("! GitLab gitlab.example: no token in the keyring (service=other)"),
+            "{text}"
+        );
+        assert!(!text.contains("GLTOKEN"));
     }
 }

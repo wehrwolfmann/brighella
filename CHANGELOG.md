@@ -37,7 +37,10 @@
   is red too), needs a look (whatever the rules cannot settle: a bot-like
   login not on the bot list, changes requested, closed without a merge, a
   changed title, an unknown state, a part that could not be read),
-  unchanged. The last line accounts for every item checked. A state file
+  unchanged. The last line accounts for every item checked. Keys come
+  from the keyring (`secret = { service = "…" }`, `src/secret.rs`): with
+  one, Bugzilla finds our bugs by itself (reporter, CC, commented); the key
+  and our login never reach a child's arguments, the report or an error. A state file
   remembers the last look; a failing or hanging source is named and the
   others still report. `--json` for scripts.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording

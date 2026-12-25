@@ -43,6 +43,7 @@ pub mod pkg_cache;
 pub mod playthrough;
 mod robot;
 pub mod scenario;
+pub mod secret;
 pub mod session_stand;
 pub mod stand_network;
 pub mod stand_system;

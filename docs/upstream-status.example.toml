@@ -19,6 +19,7 @@ retry_delay_s = 3
 gh = "gh"
 glab = "glab"
 curl = "curl"
+secret_tool = "secret-tool"
 
 [github]
 enabled = true
@@ -33,7 +34,17 @@ hosts = ["invent.kde.org", "gitlab.com"]
 merge_requests = [
   "https://gitlab.archlinux.org/archlinux/packaging/packages/po4a/-/merge_requests/1",
 ]
+# A token from the keyring for a host, given to glab as GITLAB_TOKEN in its
+# own environment (instead of glab's own login there).
+# [gitlab.secret."invent.kde.org"]
+# service = "invent.kde.org"
 
 [[bugzilla]]
 url = "https://bugs.winehq.org"
+# With an API key from the keyring (`secret-tool store --label=... service
+# bugs.winehq.org user <nick>`), the bugs where we are the reporter, in CC or
+# commented are found by themselves. `user` also finds our login when the
+# Bugzilla has no /rest/whoami; else set `login = "you@example.org"`.
+secret = { service = "bugs.winehq.org", user = "you" }
+# More bugs by hand (read anonymously when there is no key).
 bugs = [50000]

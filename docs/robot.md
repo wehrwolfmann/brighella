@@ -2665,7 +2665,9 @@ the others still report:
   (`merge_requests`) — conflicts, the head pipeline (and their base
   branch's last pipeline when ours is red), the notes.
 * **Bugzilla** through `curl` and its REST API (`/rest/bug`,
-  `/rest/bug/N/comment`): the bugs listed in `[[bugzilla]]`.
+  `/rest/bug/N/comment`): with an API key from the keyring, every bug
+  where we are the reporter, in CC or commented; without one, the bugs
+  listed in `[[bugzilla]]` (see "Keys from the keyring" below).
 
 Lists are read page by page (GitHub search up to its 1000 results, GitLab
 up to 20 pages of 100); a list with pages left over counts as a failed
@@ -2713,6 +2715,50 @@ line. The last line accounts for every item checked:
 ```text
 checked 98 items: 9 need action, 3 need a look, 81 unchanged, 0 failed to load, 2 merged/closed, 3 red only as their base
 ```
+
+### Keys from the keyring: `secret = { … }`
+
+A source that needs a key takes it from the desktop keyring (the Secret
+Service) by the attributes it was stored under — the same pairs as
+`secret-tool store`:
+
+```bash
+secret-tool store --label='WineHQ Bugzilla API key' service bugs.winehq.org user mynick
+```
+
+```toml
+[[bugzilla]]
+url = "https://bugs.winehq.org"
+secret = { service = "bugs.winehq.org", user = "mynick" }
+
+[gitlab.secret."invent.kde.org"]
+service = "invent.kde.org"
+```
+
+The value never shows up in a child's arguments (anyone on the machine reads
+those in `/proc`), in the summary, the JSON, the state file or an error: curl
+gets it in a config on its stdin (`--config -`), glab as `GITLAB_TOKEN` in
+its own environment, and any text that comes back is scrubbed of it. The
+same goes for our Bugzilla login (an e-mail address); other people's
+addresses are shown as `name@…`. The mechanism lives in `src/secret.rs`
+(`secret::lookup`, a `Secret` that prints as `***`) for any part of
+Brighella that needs a key; `[tools] secret_tool` names the program.
+
+* **Bugzilla with a key**: the key goes as the `X-BUGZILLA-API-KEY` header
+  and the `api_key` parameter (some front proxies, WineHQ's among them, drop
+  the header). Our login comes from `login`, else `/rest/whoami`, else a
+  user search by the key's `user` attribute (exactly one match). Then every
+  bug where we are the reporter, in CC or commented is found by itself
+  (`email1=…&emailreporter1=1&emailcc1=1&emaillongdesc1=1`): the open ones,
+  and the ones changed since the last look; `bugs` are added to them. A bug
+  we only watch (in CC, never wrote to) does not count its older talk as an
+  answer on the first look. Comments are read 20 bugs a call.
+* **No key** in the keyring, or no keyring: a `·` line says so ("no key in
+  the keyring (service=…), reading anonymously") and only `bugs` are read,
+  anonymously.
+* **GitLab**: a configured token that the keyring does not have is an
+  error of that host (a `!` line); hosts without `secret` use glab's own
+  login.
 
 The state file (`--since-state`, default
 `~/.local/state/brighella/upstream-status.json`) keeps per item its state,
