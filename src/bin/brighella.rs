@@ -35,6 +35,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("load-watch") {
         std::process::exit(brighella::load_watch::main(&args[1..]));
     }
+    // Strings still waiting in our translations on Weblate (read only).
+    if args.first().map(String::as_str) == Some("weblate-watch") {
+        std::process::exit(brighella::weblate_watch::main(&args[1..]));
+    }
     // What the background agents on this machine are busy with.
     if args.first().map(String::as_str) == Some("agents") {
         std::process::exit(brighella::agents::main(&args[1..]));
@@ -96,6 +100,9 @@ fn main() {
         eprintln!("       brighella j2me-check [--config FILE] [--scout JAR…] (see docs/robot.md)");
         eprintln!("       brighella upstream-status [--config FILE] [--since-state FILE] [--json] [--all]");
         eprintln!("       brighella upstream-dupes (--where SPEC)… [--json] \"QUERY\"");
+        eprintln!(
+            "       brighella weblate-watch [--config FILE] [--json] [--since-last] [--tsv FILE]"
+        );
         eprintln!("       brighella upstream-main --config FILE [--only NAME] [--build] [--json]");
         eprintln!("       brighella jar-info [--reindex] [--json] [--summary] NAME_OR_PATH… (see docs/jar-info.md)");
         eprintln!("       brighella package-watch [--config FILE] [--force NAME] [--updates FILE|-] [--json] (see docs/package-watch.md)");

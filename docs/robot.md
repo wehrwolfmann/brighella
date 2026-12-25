@@ -3262,3 +3262,87 @@ status, searches asked and answered, errors and notes, and every candidate.
 Exit codes: 0 — every tracker answered in full; 3 — the result is
 incomplete (some tracker failed, answered in part, or is not supported); 1 —
 no tracker answered; 2 — bad arguments or config.
+## Strings waiting on Weblate: `weblate-watch`
+
+The strings still waiting in our translations on a Weblate (Hosted Weblate
+by default): what is untranslated and what needs editing (fuzzy), with
+`--since-last` only what was not shown before — for a daily look instead of
+pulling the units by hand. **Read only**: every call is a `GET` of the REST
+API; nothing is ever uploaded or changed.
+
+```text
+<robot> weblate-watch [--config FILE] [--json] [--since-last] [--tsv FILE] [--state FILE] [--no-save]
+```
+
+The config (`--config`, else `~/.config/brighella/weblate.toml`) lists the
+translations:
+
+```toml
+# host = "hosted.weblate.org"        # the default of components that name none
+# timeout_s = 60  attempts = 4  retry_delay_s = 5  max_pages = 50
+
+[[component]]
+project = "faugus-launcher"
+component = "faugus-launcher"
+lang = "ru"
+# host = "translate.example.org"     # another Weblate
+# secret = { service = "translate.example.org" }   # default: { service = HOST }
+```
+
+For each translation two things are read:
+
+* the statistics (`/api/translations/P/C/L/statistics/`): strings in all,
+  per cent translated, fuzzy, failing checks;
+* every unit with `state:<translated` (`/api/translations/P/C/L/units/`,
+  page by page through `next`): its id, `untranslated` or `needs-editing`,
+  context, source and current target (cut to 120 characters in the text
+  report; plural forms joined with ` | `), and where it is in the code
+  (`location`).
+
+```text
+== hosted.weblate.org/faugus-launcher/faugus-launcher/pl
+   437 strings, 82.1% translated, 39 fuzzy, 13 failing checks
+   waiting: 39 untranslated, 39 needs editing — 78 new since the last run
+   #233611915 needs-editing  at faugus/launcher.py:9403
+      source: Sign in to GOG
+      target: Zaloguj się do Epic Games
+   …
+   https://hosted.weblate.org/translate/faugus-launcher/faugus-launcher/pl/?q=state%3A%3Ctranslated
+2 translations: 324 strings waiting, 78 new, 0 incomplete
+```
+
+* `--since-last` remembers in `~/.cache/brighella/weblate-state.json`
+  (`--state FILE`) the ids waiting at the last complete run of each
+  translation, and lists only the others. A unit translated since drops out
+  of the memory; if it comes back (a changed source makes it fuzzy again),
+  it is new again. The counts always cover every unit waiting. `--no-save`
+  leaves the file alone; a run without `--since-last` neither reads nor
+  writes it.
+* `--tsv FILE` writes `id<TAB>source<TAB>target` for every unit listed
+  (only the new ones with `--since-last`), in full; tabs, newlines and
+  backslashes as `\t`, `\n`, `\\`.
+* `--json` prints the same with every field (`web_url`, `note`, `new`).
+
+The API key comes from the keyring (see "Keys from the keyring" above;
+attributes `service = HOST` unless `secret` says otherwise):
+
+```bash
+secret-tool store --label='Weblate API key' service hosted.weblate.org
+```
+
+No key, or no keyring, stops the run before any call with a message saying
+how to store one. The key goes to curl as an `Authorization: Token` header
+in a config on its stdin, never in its arguments; every output (the report,
+the JSON, the TSV, errors) is scrubbed of it, and a `next` page on another
+host than the translation's is not followed.
+
+A call that fails in a way worth trying again — the network, a timeout, 429,
+5xx, an answer cut off — is tried `attempts` times, `retry_delay_s` apart;
+401, 403 and 404 are not. A translation whose statistics or pages could not
+all be read, or whose pages held fewer units than the first one promised
+(`count`), is `[incomplete]` with the reason: what was read is shown, and
+its `--since-last` memory does not move, so nothing is lost for the next
+run.
+
+Exit codes: 0 — every translation read whole; 1 — one or more incomplete;
+2 — bad arguments or config, no key, the state file not writable.
