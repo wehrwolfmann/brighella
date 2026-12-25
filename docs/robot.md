@@ -3125,6 +3125,12 @@ rebase of B on main replays them on top of their squash and conflicts.
   same commit, or the same commit rebased — the same headline and author
   date, which a rebase keeps (`land` itself rebases A before merging it).
   The candidates are our PRs merged into B's base (`--state merged --base`).
+  A headline and date alike under another id is only a hint: it counts
+  when `git patch-id --stable` of the two commits is equal (A's commit is
+  fetched by id or from `refs/pull/<A>/head` into `refs/land/` if it is not
+  here). Two different changes that look alike, or a hint that cannot be
+  checked, stop — otherwise a commit of B's own could be taken for the old
+  base and dropped by the rebase without a word.
 
 The last of B's commits that is A's is the old base; `git rebase --onto
 origin/main <old base>` replays only B's own commits. When B's list leaves
@@ -3158,9 +3164,18 @@ page of the PR's comments and takes the state edited last:
 
 - **running** (or anything not finished): wait, looking every `--poll`,
   at most `--codex-wait`; still running then is a stop;
-- **completed**: the decision is the inline notes' — an unanswered one newer
-  than the last commit stops, otherwise it goes on (with or without
-  findings, as the plan shows);
+- **completed** for the head: the decision is the inline notes' — an
+  unanswered one newer than the last commit stops, otherwise it goes on
+  (with or without findings, as the plan shows);
+- **completed for another commit** than the head (a push since; Codex
+  reviews by itself only when a PR is opened, after that only when asked):
+  if the whole PR is the same change at both — equal `git patch-id
+  --stable` of each against where it left the base, as after `land`'s own
+  rebase — the review stands and the log says so. Otherwise `--apply`
+  comments ` review` once (only on a PR whose author is the `gh`
+  user) and waits for a review of the head, at most `--codex-wait`; none by
+  then, or "usage limits" in answer, stops. `--plan` asks nothing, it says
+  "review is for <commit>, head is <commit>" and whether it stands;
 - **usage limits** (Codex's comment "You have reached your Codex usage
   limits…" after the last commit, or a failed state with such a comment):
   said as it is and a stop — no review is no clean review;

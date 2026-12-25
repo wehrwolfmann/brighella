@@ -68,6 +68,17 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
+/// Whether Codex said "usage limits" in a comment made after `since`
+/// (UTC, ISO 8601): the answer to a review asked for at `since`.
+pub fn limit_since(comments: &[Value], since: &str) -> bool {
+    comments.iter().any(|c| {
+        is_codex(c)
+            && s(c, "body").contains(LIMIT)
+            && state_of(s(c, "body")).is_none()
+            && s(c, "created_at") > since
+    })
+}
+
 /// The JSON of the state marker in a comment body.
 pub fn state_of(body: &str) -> Option<Value> {
     let start = body.find(MARK)? + MARK.len();

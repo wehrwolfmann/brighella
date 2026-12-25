@@ -41,7 +41,7 @@ pub const CHANGELOG: &str = "CHANGELOG.md";
 const FORK: &str = "from a fork: land works only on branches of the repository itself";
 
 const PR_FIELDS: &str = "number,title,state,isDraft,headRefName,baseRefName,headRefOid,\
-mergeable,mergeStateStatus,statusCheckRollup,files,commits,isCrossRepository";
+mergeable,mergeStateStatus,statusCheckRollup,files,commits,isCrossRepository,author";
 
 const THREADS_QUERY: &str =
     "query($owner: String!, $name: String!, $number: Int!, $after: String) {
@@ -291,6 +291,8 @@ pub struct Pr {
     pub fork: bool,
     /// Its commits as GitHub lists them (base...head), oldest first.
     pub commits: Vec<CommitInfo>,
+    /// The login of its author.
+    pub author: String,
 }
 
 /// One commit of a PR: besides its id, what survives a rebase (the headline
@@ -361,6 +363,11 @@ pub fn parse_pr(v: &Value) -> Pr {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         commits: commits_of(v),
+        author: v
+            .pointer("/author/login")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
     }
 }
 
@@ -587,16 +594,14 @@ fn review_verdict(o: &Opts, r: &Review) -> Result<String, String> {
     }
 }
 
-/// Waits while Codex's review runs (at most `codex_wait`), then decides:
-/// usage limits, a failed review or one still running stop unless
-/// `no_codex_ok`; an unanswered inline note newer than `cutoff` stops.
-fn codex_gate(o: &Opts, repo: &str, n: u64, cutoff: &str) -> Result<String, String> {
+/// Waits while Codex's review runs (at most `codex_wait`); the state then.
+fn wait_review(o: &Opts, repo: &str, n: u64, cutoff: &str) -> Result<Review, String> {
     let start = Instant::now();
     let mut said = false;
-    let review = loop {
+    loop {
         let r = review::review_of(&issue_comments(o, repo, n)?, cutoff);
         if !matches!(r, Review::Running { .. }) || start.elapsed() >= o.codex_wait {
-            break r;
+            return Ok(r);
         }
         if !said {
             log(&format!(
@@ -607,9 +612,127 @@ fn codex_gate(o: &Opts, repo: &str, n: u64, cutoff: &str) -> Result<String, Stri
             said = true;
         }
         std::thread::sleep(o.poll);
+    }
+}
+
+fn short(s: &str) -> String {
+    s.chars().take(10).collect()
+}
+
+/// Whether the whole PR at `reviewed` and at `head` is the same change:
+/// equal patch-ids of each against where it left `onto`. A head that moved
+/// only by our own rebase keeps the review made before it.
+fn same_pr_change(o: &Opts, n: u64, onto: &str, reviewed: &str, head: &str) -> bool {
+    if !have_commit(o, Some(n), reviewed) || !have_commit(o, None, head) {
+        return false;
+    }
+    let pid = |c: &str| -> Option<String> {
+        let mb = o.git_ok(&o.checkout, &["merge-base", onto, c]).ok()?;
+        patch_id(o, &["diff", mb.trim(), c]).ok().flatten()
     };
-    let word = review_verdict(o, &review)?;
-    if let Some(s) = codex_stop(&codex_notes(o, repo, n, cutoff)?) {
+    let a = pid(reviewed);
+    a.is_some() && a == pid(head)
+}
+
+/// What a finished review of another commit than `head` means for it:
+/// `None` when the review is of `head` (or not finished); else whether it
+/// stands (the same change) or is stale, in words.
+fn stale_review(o: &Opts, pr: &Pr, onto: &str, r: &Review, head: &str) -> Option<String> {
+    let Review::Done { commit, .. } = r else {
+        return None;
+    };
+    if commit.is_empty() || commit == head {
+        return None;
+    }
+    let onto = format!("refs/remotes/origin/{onto}");
+    if same_pr_change(o, pr.number, &onto, commit, head) {
+        Some(format!(
+            "review is for {}, head is {}: the same change (patch-id of the whole PR equal), the review stands",
+            short(commit),
+            short(head)
+        ))
+    } else {
+        Some(format!(
+            "review is for {}, head is {}: another change, the review is stale",
+            short(commit),
+            short(head)
+        ))
+    }
+}
+
+/// Asks Codex once (`@codex review`, only in a PR of ours) and waits for
+/// its review of `head`, at most `codex_wait`.
+fn ask_review(o: &Opts, repo: &str, pr: &Pr, head: &str) -> Result<String, String> {
+    let n = pr.number;
+    let me = o.gh(&["api", "user", "--jq", ".login"])?.trim().to_string();
+    if me.is_empty() || pr.author != me {
+        return Err(format!(
+            "Codex's review is stale and #{n} is not ours ({}): not asking Codex there",
+            pr.author
+        ));
+    }
+    // A second early: a limit notice in the same second as the ask counts.
+    let asked = crate::gh::utc(crate::gh::now_secs().saturating_sub(1));
+    o.gh(&[
+        "pr",
+        "comment",
+        &n.to_string(),
+        "--repo",
+        repo,
+        "--body",
+        "@codex review",
+    ])
+    .map_err(|e| format!("could not ask Codex for a review: {e}"))?;
+    log(&format!("#{n}: asked Codex to review {}", short(head)));
+    let start = Instant::now();
+    loop {
+        let comments = issue_comments(o, repo, n)?;
+        if review::limit_since(&comments, &asked) {
+            return review_verdict(o, &Review::Limit);
+        }
+        let r = review::review_of(&comments, &pr.last_commit_at);
+        match &r {
+            Review::Done { commit, .. } | Review::Failed { commit } if commit == head => {
+                return review_verdict(o, &r)
+            }
+            Review::Limit => return review_verdict(o, &r),
+            _ => {}
+        }
+        if start.elapsed() >= o.codex_wait {
+            let why = format!(
+                "asked to review {}, no review of it within {} min",
+                short(head),
+                o.codex_wait.as_secs().div_ceil(60)
+            );
+            return if o.no_codex_ok {
+                Ok(format!("Codex: {why}; merging without it (--no-codex-ok)"))
+            } else {
+                Err(format!("Codex: {why} — --no-codex-ok merges without it"))
+            };
+        }
+        std::thread::sleep(o.poll);
+    }
+}
+
+/// Waits while Codex's review runs (at most `codex_wait`), then decides:
+/// usage limits, a failed review or one still running stop unless
+/// `no_codex_ok`. A finished review of another commit than `head` stands
+/// when the whole PR is the same change (our own rebase); otherwise Codex
+/// is asked once to review `head` and waited for. An unanswered inline
+/// note newer than the PR's last commit stops.
+fn codex_gate(o: &Opts, repo: &str, pr: &Pr, onto: &str, head: &str) -> Result<String, String> {
+    let n = pr.number;
+    let review = wait_review(o, repo, n, &pr.last_commit_at)?;
+    let mut word = review_verdict(o, &review)?;
+    if let Some(stale) = stale_review(o, pr, onto, &review, head) {
+        log(&format!("#{n}: Codex {stale}"));
+        word = if stale.contains("the review stands") {
+            format!("Codex: {stale}")
+        } else {
+            ask_review(o, repo, pr, head)?
+        };
+    }
+    if let Some(s) = codex_stop(&codex_notes(o, repo, n, &pr.last_commit_at)?) {
         return Err(s);
     }
     Ok(word)
@@ -726,10 +849,20 @@ pub struct Stack {
 const STACK_FIELDS: &str = "number,state,headRefName,baseRefName,headRefOid,commits";
 
 /// The merged PR among `candidates` (`gh pr list --json` of [`STACK_FIELDS`])
-/// whose commits `pr` carries — the same commit or the same commit rebased
-/// (headline and author date) — and where they end in `pr`'s list. Of
-/// several, the one ending last. A PR made only of such commits is an error.
-pub fn stack_on(pr: &Pr, candidates: &[Value]) -> Result<Option<Stack>, String> {
+/// whose commits `pr` carries — the same commit, or the same commit rebased —
+/// and where they end in `pr`'s list. Of several, the one ending last. A PR
+/// made only of such commits is an error.
+///
+/// A headline and author date alike under another id is only a hint:
+/// `same_patch(theirs, ours)` must confirm it (`git patch-id --stable`).
+/// Two different changes that look alike would otherwise make a commit of
+/// this PR the old base, and `rebase --onto` would drop it without a word;
+/// so a hint not confirmed is an error, not a guess.
+pub fn stack_on(
+    pr: &Pr,
+    candidates: &[Value],
+    same_patch: &mut dyn FnMut(&str, &str) -> Result<bool, String>,
+) -> Result<Option<Stack>, String> {
     let mut best: Option<(usize, Stack)> = None;
     for c in candidates {
         let n = c.get("number").and_then(Value::as_u64).unwrap_or(0);
@@ -742,11 +875,32 @@ pub fn stack_on(pr: &Pr, candidates: &[Value]) -> Result<Option<Stack>, String> 
             headline: String::new(),
             authored: String::new(),
         });
-        let Some(i) = pr
-            .commits
-            .iter()
-            .rposition(|m| theirs.iter().any(|t| t.same(m)))
-        else {
+        let mut found = None;
+        for (i, m) in pr.commits.iter().enumerate().rev() {
+            let Some(t) = theirs.iter().find(|t| t.same(m)) else {
+                continue;
+            };
+            if t.oid != m.oid {
+                let short = |s: &str| s.chars().take(10).collect::<String>();
+                let why = match same_patch(&t.oid, &m.oid) {
+                    Ok(true) => None,
+                    Ok(false) => Some("but another change (patch-id differs)".to_string()),
+                    Err(e) => Some(format!("and it cannot be confirmed ({e})")),
+                };
+                if let Some(why) = why {
+                    return Err(format!(
+                        "commit {} of #{} \"{}\" has the headline and author date of {} of merged #{n}, {why}: not cutting the PR on a guess",
+                        short(&m.oid),
+                        pr.number,
+                        m.headline,
+                        short(&t.oid)
+                    ));
+                }
+            }
+            found = Some(i);
+            break;
+        }
+        let Some(i) = found else {
             continue;
         };
         if i + 1 >= pr.commits.len() {
@@ -766,6 +920,81 @@ pub fn stack_on(pr: &Pr, candidates: &[Value]) -> Result<Option<Stack>, String> 
         }
     }
     Ok(best.map(|(_, s)| s))
+}
+
+/// Whether the checkout has the commit `oid`; if not, tries to fetch it
+/// (`refs/pull/N/head` keeps a merged PR's head on GitHub, then the id).
+fn have_commit(o: &Opts, pr: Option<u64>, oid: &str) -> bool {
+    let has = |o: &Opts| {
+        o.git_in(
+            &o.checkout,
+            &["cat-file", "-e", &format!("{oid}^{{commit}}")],
+        )
+        .is_ok_and(|r| r.ok)
+    };
+    if oid.is_empty() {
+        return false;
+    }
+    if has(o) {
+        return true;
+    }
+    if let Some(n) = pr {
+        let spec = format!("+refs/pull/{n}/head:refs/land/pull/{n}");
+        let _ = o.git_in(&o.checkout, &["fetch", "-q", "origin", &spec]);
+        if has(o) {
+            return true;
+        }
+    }
+    let _ = o.git_in(&o.checkout, &["fetch", "-q", "origin", oid]);
+    has(o)
+}
+
+/// `git patch-id --stable` of the diff `git <args>` prints; `None` for an
+/// empty diff.
+fn patch_id(o: &Opts, args: &[&str]) -> Result<Option<String>, String> {
+    use std::io::Write;
+    let diff = o.git_ok(&o.checkout, args)?;
+    if diff.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut child = Command::new(&o.git)
+        .args(["patch-id", "--stable"])
+        .current_dir(&o.checkout)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("git patch-id: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("git patch-id: no stdin")?;
+    let writer = std::thread::spawn(move || stdin.write_all(diff.as_bytes()));
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("git patch-id: {e}"))?;
+    let _ = writer.join();
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .map(String::from))
+}
+
+/// Whether two commits make the same change (equal patch-ids).
+fn same_commit_patch(o: &Opts, merged: u64, theirs: &str, ours: &str) -> Result<bool, String> {
+    for (who, oid) in [(Some(merged), theirs), (None, ours)] {
+        if !have_commit(o, who, oid) {
+            return Err(format!("commit {oid} is not here"));
+        }
+    }
+    let a = patch_id(o, &["diff-tree", "-p", "--no-commit-id", theirs])?;
+    let b = patch_id(o, &["diff-tree", "-p", "--no-commit-id", ours])?;
+    Ok(a.is_some() && a == b)
+}
+
+/// The number of the merged PR among `prs` that has the commit `oid`.
+fn merged_number(prs: &[Value], oid: &str) -> u64 {
+    prs.iter()
+        .find(|c| st(c, "headRefOid") == oid || commits_of(c).iter().any(|k| k.oid == oid))
+        .and_then(|c| c.get("number").and_then(Value::as_u64))
+        .unwrap_or(0)
 }
 
 fn is_ancestor(o: &Opts, a: &str, b: &str) -> bool {
@@ -798,7 +1027,11 @@ fn merged_prs(o: &Opts, repo: &str, key: &str, branch: &str) -> Result<Vec<Value
 pub fn find_stack(o: &Opts, repo: &str, pr: &Pr) -> Result<Option<Stack>, String> {
     let mut on_base = merged_prs(o, repo, "--head", &pr.base)?;
     if !on_base.is_empty() {
-        if let Some(s) = stack_on(pr, &on_base)? {
+        let mut confirm = |t: &str, m: &str| {
+            let n = merged_number(&on_base, t);
+            same_commit_patch(o, n, t, m)
+        };
+        if let Some(s) = stack_on(pr, &on_base, &mut confirm)? {
             return Ok(Some(s));
         }
         // Its list leaves the base's commits out (they are on the base
@@ -829,7 +1062,12 @@ pub fn find_stack(o: &Opts, repo: &str, pr: &Pr) -> Result<Option<Stack>, String
     if pr.commits.len() < 2 {
         return Ok(None);
     }
-    stack_on(pr, &merged_prs(o, repo, "--base", &pr.base)?)
+    let into = merged_prs(o, repo, "--base", &pr.base)?;
+    let mut confirm = |t: &str, m: &str| {
+        let n = merged_number(&into, t);
+        same_commit_patch(o, n, t, m)
+    };
+    stack_on(pr, &into, &mut confirm)
 }
 
 impl Stack {
@@ -890,6 +1128,8 @@ pub struct PlanRow {
     pub codex: Vec<CodexNote>,
     /// Where Codex's review stands.
     pub review: Review,
+    /// A finished review of another commit than the head: whether it stands.
+    pub review_note: Option<String>,
     /// Built on a PR of ours merged by squash.
     pub stack: Option<Stack>,
     /// Why `--apply` would stop on it now (empty: it would go).
@@ -986,6 +1226,12 @@ pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
         };
         let codex = codex_notes(o, &repo, p.number, &p.last_commit_at)?;
         let review = review::review_of(&issue_comments(o, &repo, p.number)?, &p.last_commit_at);
+        let review_note = if p.state == "OPEN" && !p.fork {
+            let onto = stack.as_ref().map_or(p.base.as_str(), |s| s.onto.as_str());
+            stale_review(o, p, onto, &review, &p.head_oid)
+        } else {
+            None
+        };
         if p.state != "OPEN" {
             blockers.push(format!("it is {}", p.state.to_lowercase()));
         }
@@ -1017,6 +1263,7 @@ pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
             conflict,
             codex,
             review,
+            review_note,
             stack,
             blockers,
         });
@@ -1051,6 +1298,14 @@ pub fn render_plan(p: &Plan) -> String {
             ""
         };
         s += &format!("  Codex review: {}{wait}\n", r.review.word());
+        if let Some(note) = &r.review_note {
+            let ask = if note.contains("stale") {
+                " — --apply asks `@codex review` once and waits"
+            } else {
+                ""
+            };
+            s += &format!("  Codex: {note}{ask}\n");
+        }
         if r.codex.is_empty() {
             s += "  Codex: no unanswered notes\n";
         } else {
@@ -1405,10 +1660,6 @@ fn land_one(o: &Opts, repo: &str, n: u64) -> Result<(), String> {
     if pr.head.is_empty() || pr.base.is_empty() || pr.head_oid.is_empty() {
         return Err("gh gave no head or base".into());
     }
-    log(&format!(
-        "#{n}: {}",
-        codex_gate(o, repo, n, &pr.last_commit_at)?
-    ));
     fetch(o, &[&pr.head])?;
     let remote_head = o.git_ok(
         &o.checkout,
@@ -1426,6 +1677,10 @@ fn land_one(o: &Opts, repo: &str, n: u64) -> Result<(), String> {
     if let Some(s) = &stack {
         log(&format!("#{n}: {}", s.word()));
     }
+    log(&format!(
+        "#{n}: {}",
+        codex_gate(o, repo, &pr, &onto, &pr.head_oid)?
+    ));
     let mut own = None;
     let mut users = false;
     let wt = match find_worktree(o, &pr.head)? {
@@ -1511,10 +1766,7 @@ fn land_one(o: &Opts, repo: &str, n: u64) -> Result<(), String> {
     drop(own);
     let ci = wait_ci(o, repo, n, &new, pr.ci != Ci::None)?;
     log(&format!("#{n}: CI {}", ci.word()));
-    log(&format!(
-        "#{n}: {}",
-        codex_gate(o, repo, n, &pr.last_commit_at)?
-    ));
+    log(&format!("#{n}: {}", codex_gate(o, repo, &pr, &onto, &new)?));
     // gh's exit status is not believed either way: the network drops
     // answers. Only GitHub showing the PR merged counts.
     let said = o.gh(&[

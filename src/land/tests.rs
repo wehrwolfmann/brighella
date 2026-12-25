@@ -45,8 +45,8 @@ pr_json() {
     lost) if [ "$oid" = "$(cat "$P/ci_oid")" ] || [ -f "$P/reopened" ]; then ci=$green; else ci='[]'; fi ;;
     *) ci='[]' ;;
   esac
-  printf '{"number":%s,"title":"PR %s","state":"%s","isDraft":false,"headRefName":"%s","baseRefName":"%s","headRefOid":"%s","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","statusCheckRollup":%s,"files":[%s],"commits":[%s],"isCrossRepository":%s}' \
-    "$n" "$n" "$state" "$head" "$base" "$oid" "$ci" "$files" "$commits" "$(cat "$P/fork" 2>/dev/null || echo false)"
+  printf '{"number":%s,"title":"PR %s","state":"%s","isDraft":false,"headRefName":"%s","baseRefName":"%s","headRefOid":"%s","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","statusCheckRollup":%s,"files":[%s],"commits":[%s],"isCrossRepository":%s,"author":{"login":"%s"}}' \
+    "$n" "$n" "$state" "$head" "$base" "$oid" "$ci" "$files" "$commits" "$(cat "$P/fork" 2>/dev/null || echo false)" "$(cat "$P/author" 2>/dev/null || echo me)"
 }
 case "$1 $2" in
   "repo view") echo o/r ;;
@@ -66,6 +66,9 @@ case "$1 $2" in
     pr_json "$3"; echo ;;
   "pr edit")
     P="$D/pr/$3"; b=$(arg_after --base "$@"); [ -n "$b" ] && echo "$b" > "$P/base" ;;
+  "pr comment")
+    P="$D/pr/$3"; [ -f "$P/after_ask.seq" ] && mv "$P/after_ask.seq" "$P/comments.seq"; : ;;
+  "api user") echo me ;;
   "pr close") echo CLOSED > "$D/pr/$3/state" ;;
   "pr reopen") echo OPEN > "$D/pr/$3/state"; touch "$D/pr/$3/reopened" ;;
   "pr merge")
@@ -94,12 +97,13 @@ case "$1 $2" in
     if [ -f "$f" ]; then cat "$f"; else echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}'; fi ;;
   "api repos/"*)
     n=$(echo "$2" | sed 's|.*/issues/\([0-9]*\)/comments.*|\1|'); P="$D/pr/$n"
-    if [ -f "$P/comments.seq" ]; then
+    cur=$($G rev-parse -q --verify "refs/heads/$(cat "$P/head")" || echo none)
+    {     if [ -f "$P/comments.seq" ]; then
       f=$(head -n 1 "$P/comments.seq")
       [ "$(wc -l < "$P/comments.seq")" -gt 1 ] && sed -i 1d "$P/comments.seq"
       cat "$P/$f"
     elif [ -f "$P/comments.json" ]; then cat "$P/comments.json"
-    else echo '[]'; fi ;;
+    else echo '[]'; fi; } | sed "s/@HEAD@/$cur/g" ;;
   *) echo "fake gh: $*" >&2; exit 1 ;;
 esac
 "#;
@@ -128,6 +132,16 @@ impl Lab {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("pr")).unwrap();
         git(&dir, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        // GitHub serves a commit by id (a merged PR's head after its branch went).
+        git(
+            &dir,
+            &[
+                "--git-dir=origin.git",
+                "config",
+                "uploadpack.allowAnySHA1InWant",
+                "true",
+            ],
+        );
         git(&dir, &["clone", "-q", "origin.git", "work"]);
         let work = dir.join("work");
         for (k, v) in [
@@ -180,6 +194,33 @@ impl Lab {
             &["checkout", "-q", "-B", branch, &format!("origin/{from}")],
         );
         self.commit_here(branch, files);
+        git(&self.work, &["checkout", "-q", "--detach"]);
+    }
+
+    /// A commit on `branch` (from origin's `from`) with a given headline and
+    /// author and committer date.
+    fn commit_as(&self, branch: &str, from: &str, files: &[(&str, String)], msg: &str, date: &str) {
+        git(&self.work, &["fetch", "-q", "origin"]);
+        git(
+            &self.work,
+            &["checkout", "-q", "-B", branch, &format!("origin/{from}")],
+        );
+        for (p, text) in files {
+            std::fs::write(self.work.join(p), text).unwrap();
+        }
+        git(&self.work, &["add", "-A"]);
+        let o = Command::new("git")
+            .args(["commit", "-q", "-m", msg])
+            .current_dir(&self.work)
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        git(
+            &self.work,
+            &["push", "-q", "-f", "origin", &format!("HEAD:{branch}")],
+        );
         git(&self.work, &["checkout", "-q", "--detach"]);
     }
 
@@ -425,6 +466,7 @@ fn pr_with(n: u64, head: &str, base: &str, files: &[&str]) -> Pr {
         last_commit_at: String::new(),
         fork: false,
         commits: Vec::new(),
+        author: "me".into(),
     }
 }
 
@@ -934,13 +976,24 @@ fn stack_on_finds_the_last_carried_commit() {
             {"oid": "r2", "messageHeadline": "base two", "authoredDate": "t2"}]},
         {"number": 7, "state": "MERGED", "baseRefName": "main", "headRefOid": "x",
          "commits": [{"oid": "x", "messageHeadline": "other", "authoredDate": "t0"}]}]);
-    let s = stack_on(&pr, merged.as_array().unwrap()).unwrap().unwrap();
+    let mut alike = |_: &str, _: &str| Ok(true);
+    let s = stack_on(&pr, merged.as_array().unwrap(), &mut alike)
+        .unwrap()
+        .unwrap();
     assert_eq!((s.on, s.old_base.as_str(), s.own), (8, "o2", 1));
     // Nothing of its own: an error, not an empty landing.
     pr.commits.pop();
-    assert!(stack_on(&pr, merged.as_array().unwrap())
+    assert!(stack_on(&pr, merged.as_array().unwrap(), &mut alike)
         .unwrap_err()
         .contains("nothing of its own"));
+    // Alike in headline and date, but another change: a stop, not a cut.
+    pr.commits.push(c("n1", "mine", "t3"));
+    let mut differ = |_: &str, _: &str| Ok(false);
+    let e = stack_on(&pr, merged.as_array().unwrap(), &mut differ).unwrap_err();
+    assert!(e.contains("another change"), "{e}");
+    let mut unknown = |_: &str, _: &str| Err("commit r2 is not here".to_string());
+    let e = stack_on(&pr, merged.as_array().unwrap(), &mut unknown).unwrap_err();
+    assert!(e.contains("cannot be confirmed"), "{e}");
 }
 
 // ---------------------------------------------------------------- both sides added lines
@@ -1063,10 +1116,15 @@ fn plan_counts_list_additions_as_resolvable_and_code_in_a_list_file_not() {
 
 // ---------------------------------------------------------------- Codex's review
 
+/// Codex's summary comment for the head the fake shows now.
 fn codex_state(status: &str, any: bool, unresolved: bool) -> String {
+    codex_state_for("@HEAD@", status, any, unresolved)
+}
+
+fn codex_state_for(commit: &str, status: &str, any: bool, unresolved: bool) -> String {
     let body = format!(
         "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {} -->\n<details>…",
-        serde_json::json!({"code_review": {"commit_sha": "abcdef1234", "status": status,
+        serde_json::json!({"code_review": {"commit_sha": commit, "status": status,
             "has_any_findings": any, "has_unresolved_findings": unresolved}})
     );
     serde_json::json!([{"user": {"login": "chatgpt-codex-connector[bot]"},
@@ -1192,4 +1250,172 @@ fn no_checks_on_a_new_head_reopen_the_pr_once() {
         log.contains("pr close 1") && log.contains("pr reopen 1"),
         "{log}"
     );
+}
+
+// ---------------------------------------------------------------- Codex's review of another head
+
+const OLD: &str = "1111111111111111111111111111111111111111";
+
+fn asks(lab: &Lab, n: u64) -> usize {
+    lab.gh_log()
+        .lines()
+        .filter(|l| l.starts_with(&format!("pr comment {n} ")) && l.contains("@codex review"))
+        .count()
+}
+
+#[test]
+fn a_review_of_another_head_asks_codex_once_and_merges_its_review_of_the_head() {
+    let lab = simple_pr("codex-stale");
+    lab.put(
+        1,
+        "comments.json",
+        &codex_state_for(OLD, "completed", false, false),
+    );
+    lab.put(1, "running.json", &codex_state("running", false, false));
+    lab.put(1, "done.json", &codex_state("completed", false, false));
+    lab.put(1, "after_ask.seq", "running.json\ndone.json\n");
+
+    let out = apply(&lab.opts(), &[1]).unwrap();
+    assert_eq!(out, [(1, Outcome::Merged)], "{}", lab.gh_log());
+    assert_eq!(asks(&lab, 1), 1, "{}", lab.gh_log());
+}
+
+#[test]
+fn a_stale_review_codex_does_not_redo_stops() {
+    let lab = simple_pr("codex-stale-silent");
+    lab.put(
+        1,
+        "comments.json",
+        &codex_state_for(OLD, "completed", false, false),
+    );
+    let mut o = lab.opts();
+    o.codex_wait = Duration::from_millis(300);
+    let out = apply(&o, &[1]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => assert!(why.contains("no review of it within"), "{why}"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(asks(&lab, 1), 1);
+    assert!(!lab.gh_log().contains("pr merge"));
+}
+
+#[test]
+fn a_stale_review_answered_with_usage_limits_stops() {
+    let lab = simple_pr("codex-stale-limit");
+    lab.put(
+        1,
+        "comments.json",
+        &codex_state_for(OLD, "completed", false, false),
+    );
+    let limit = LIMIT_COMMENT.replace("2026-12-25T10:00:02Z", "2099-01-01T00:00:00Z");
+    let both = format!(
+        "[{},{}]",
+        codex_state_for(OLD, "completed", false, false)
+            .trim_start_matches('[')
+            .trim_end_matches(']'),
+        limit.trim_start_matches('[').trim_end_matches(']')
+    );
+    lab.put(1, "limit.json", &both);
+    lab.put(1, "after_ask.seq", "limit.json\n");
+    let out = apply(&lab.opts(), &[1]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => assert!(why.contains("usage limits"), "{why}"),
+        o => panic!("{o:?}"),
+    }
+    assert!(!lab.gh_log().contains("pr merge"));
+}
+
+#[test]
+fn our_own_rebase_keeps_the_review_when_the_change_is_the_same() {
+    let lab = simple_pr("codex-rebased");
+    // Reviewed: the head as it is; then main moves in another file.
+    let reviewed = lab.head_of("p1");
+    lab.put(
+        1,
+        "comments.json",
+        &codex_state_for(&reviewed, "completed", false, false),
+    );
+    lab.commit("main", "main", &[("src/d.rs", "d1 main\nd2\nd3\n".into())]);
+
+    let out = apply(&lab.opts(), &[1]).unwrap();
+    assert_eq!(out, [(1, Outcome::Merged)], "{}", lab.gh_log());
+    assert_eq!(asks(&lab, 1), 0, "the same patch: no new review asked");
+}
+
+#[test]
+fn a_rebase_that_changes_the_patch_asks_for_a_new_review() {
+    // The control of the one above: the union in CHANGELOG.md changes the
+    // PR's patch, so the review of the old head no longer stands.
+    let lab = Lab::new("codex-rebased-other");
+    lab.commit(
+        "p1",
+        "main",
+        &[
+            (CHANGELOG, changelog(&["one"])),
+            ("src/b.rs", "b1 p1\nb2\nb3\n".into()),
+        ],
+    );
+    lab.pr(1, "p1", "green");
+    let reviewed = lab.head_of("p1");
+    lab.put(
+        1,
+        "comments.json",
+        &codex_state_for(&reviewed, "completed", false, false),
+    );
+    lab.put(1, "done.json", &codex_state("completed", false, false));
+    lab.put(1, "after_ask.seq", "done.json\n");
+    lab.commit("main", "main", &[(CHANGELOG, changelog(&["landed"]))]);
+
+    let out = apply(&lab.opts(), &[1]).unwrap();
+    assert_eq!(out, [(1, Outcome::Merged)], "{}", lab.gh_log());
+    assert_eq!(asks(&lab, 1), 1, "{}", lab.gh_log());
+}
+
+#[test]
+fn plan_says_whose_review_it_is_and_asks_nothing() {
+    let lab = simple_pr("codex-stale-plan");
+    lab.put(
+        1,
+        "comments.json",
+        &codex_state_for(OLD, "completed", false, false),
+    );
+    let p = plan(&lab.opts(), &[1]).unwrap();
+    let text = render_plan(&p);
+    assert!(text.contains("review is for 1111111111, head is"), "{text}");
+    assert!(text.contains("asks `@codex review`"), "{text}");
+    assert_eq!(asks(&lab, 1), 0);
+}
+
+// ---------------------------------------------------------------- alike, but another change
+
+#[test]
+fn a_commit_alike_in_headline_and_date_but_another_change_stops_the_stack() {
+    // PR 2 has a commit of its own with the headline and author date of
+    // PR 1's last commit, but another change. Taken for PR 1's, it would be
+    // the old base, and `rebase --onto` would drop it without a word.
+    let lab = stacked_lab("stack-alike");
+    let m2 = lab.origin(&["log", "-1", "--format=%aI", "m"]);
+    lab.commit_as(
+        "n",
+        "n",
+        &[("src/b.rs", "b1 n\nb2\nb3\n".into())],
+        "on m",
+        &m2,
+    );
+    lab.commit_on("n", &[("src/d.rs", "d1 n\nd2\nd3\n".into())]);
+    lab.pr_on(2, "n", "m", "green");
+    lab.commit("main", "main", &[("src/a.rs", "a1\na2\na3 main\n".into())]);
+    assert_eq!(apply(&lab.opts(), &[1]).unwrap(), [(1, Outcome::Merged)]);
+    let before = lab.head_of("n");
+
+    let out = apply(&lab.opts(), &[2]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => {
+            assert!(why.contains("another change"), "{why}");
+            assert!(why.contains("not cutting the PR on a guess"), "{why}");
+        }
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(lab.head_of("n"), before, "nothing pushed, nothing dropped");
+    assert!(!lab.gh_log().contains("pr merge 2"));
 }

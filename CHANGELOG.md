@@ -15,7 +15,11 @@
   `heavy-run`), red stops before the push; a conflict in code stops.
   Codex's review state (`codex-review-state:v1`) is waited for while it
   runs (`--codex-wait`, 15 min); usage limits, a failed review or one still
-  running stop unless the owner gives `--no-codex-ok`. A merge counts only
+  running stop unless the owner gives `--no-codex-ok`. A review of another
+  commit than the head stands only when the whole PR is the same change
+  (patch-id, as after our own rebase); otherwise `@codex review` is asked
+  once and its review of the head waited for. A stacked commit matched by
+  headline and date must have the same patch-id, else the stack stops. A merge counts only
   when GitHub shows the PR MERGED, whatever `gh` exited with.
 - Codex review notes on #34–#54 checked on main and the real ones fixed:
   `notifications` reads a PR's review comments always (a reply in an old
