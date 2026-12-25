@@ -11927,6 +11927,9 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
     if args.first().map(String::as_str) == Some("machine-health") {
         std::process::exit(crate::machine_health::main(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("weblate-watch") {
+        std::process::exit(crate::weblate_watch::main(&args[1..]));
+    }
     let a = match parse_args(&args) {
         Ok(a) => a,
         Err(e) => {

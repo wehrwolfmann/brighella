@@ -33,6 +33,8 @@
 //! ([`land`]).
 //! `<robot> upstream-dupes` looks for look-alikes of an issue or a pull
 //! request we are about to file there ([`upstream_dupes`]).
+//! `<robot> weblate-watch` lists the strings still waiting in our
+//! translations on Weblate ([`weblate_watch`]).
 
 pub mod agents;
 pub mod app;
@@ -70,6 +72,7 @@ pub mod upstream_main;
 pub mod upstream_status;
 pub mod visual_compare;
 pub mod vm_stand;
+pub mod weblate_watch;
 pub mod window_log;
 
 pub use app::{App, DaemonRequest, Generic, WallpaperEngine, WebPageHost};

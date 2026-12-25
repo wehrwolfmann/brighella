@@ -85,6 +85,17 @@
   class files of a source that passed — an `iinc` in `M.R`, `M` moved into a
   package — which must not be recognised, and turn its version, which must
   fail. Our twins are in `tests/fixtures/pascal-twins/`.
+- `weblate-watch`: the strings still waiting in our translations on Weblate
+  (Hosted Weblate by default), read only: per translation of
+  `~/.config/brighella/weblate.toml` its statistics (total, per cent
+  translated, fuzzy, failing checks) and every unit untranslated or needing
+  editing — id, context, source, current target, location — page by page.
+  `--since-last` lists only the units not shown before (memory in
+  `~/.cache/brighella/weblate-state.json`), `--tsv` writes
+  `id\tsource\ttarget` for translating, `--json` everything. The API key
+  comes from the keyring and never shows up in arguments or output; failed
+  calls are tried again, and a translation not read whole is `incomplete`
+  and keeps its memory.
 - `[stand] vm`: `uefi = true` in a machine's description boots it with the
   OVMF firmware from a per-run copy of its variable store (`ovmf-vars.fd`
   of the machine's folder, or the firmware's empty one): installed
