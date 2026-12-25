@@ -51,8 +51,9 @@ would go and the suite command.
 
 0 — up to date, or updated with green suites (dry run: the plan shown);
 1 — no verdict: a build failed or left nothing, a backup or install failed,
-the source is dirty; 2 — bad arguments or config; 3 — the suites were red
-and the old copies are back.
+the source is dirty, or the suites were red and a copy could not be put back
+(the report names every file still the new build); 2 — bad arguments or
+config; 3 — the suites were red and every old copy is back.
 
 ## Tests
 

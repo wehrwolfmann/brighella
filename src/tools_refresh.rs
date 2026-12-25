@@ -32,8 +32,9 @@
 //!
 //! Exit codes: 0 — up to date or updated with green suites (dry run: the
 //! plan is shown); 1 — no verdict (a build failed, an install failed, the
-//! source is dirty); 2 — bad arguments or config; 3 — the suites were red
-//! and the old copies are back.
+//! source is dirty, the suites were red and a copy could not be put back);
+//! 2 — bad arguments or config; 3 — the suites were red and every old copy
+//! is back.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -328,8 +329,8 @@ struct Replaced {
     mode: String,
 }
 
-/// Puts every replaced copy back; the lines of what went wrong.
-fn roll_back(done: &[Replaced]) -> Vec<String> {
+/// Puts every replaced copy back; what could not be put back: the copy and why.
+fn roll_back(done: &[Replaced]) -> Vec<(PathBuf, String)> {
     let mut errs = Vec::new();
     for r in done.iter().rev() {
         let res = match &r.backup {
@@ -337,7 +338,7 @@ fn roll_back(done: &[Replaced]) -> Vec<String> {
             None => std::fs::remove_file(&r.dest).map_err(|e| format!("{}: {e}", r.dest.display())),
         };
         if let Err(e) = res {
-            errs.push(e);
+            errs.push((r.dest.clone(), e));
         }
     }
     errs
@@ -509,7 +510,7 @@ pub fn refresh(cfg: &Config, dry_run: bool, date: &str, say: &mut dyn FnMut(Stri
                     dest.display(),
                     b.display()
                 ));
-                for e in roll_back(&done) {
+                for (_, e) in roll_back(&done) {
                     say(format!("FAILED  roll back: {e}"));
                 }
                 return 1;
@@ -520,7 +521,7 @@ pub fn refresh(cfg: &Config, dry_run: bool, date: &str, say: &mut dyn FnMut(Stri
         };
         if let Err(e) = install(built, dest, &mode) {
             say(format!("FAILED  {e}"));
-            for e in roll_back(&done) {
+            for (_, e) in roll_back(&done) {
                 say(format!("FAILED  roll back: {e}"));
             }
             return 1;
@@ -588,10 +589,20 @@ pub fn refresh(cfg: &Config, dry_run: bool, date: &str, say: &mut dyn FnMut(Stri
             source.display()
         ));
     }
-    for e in errs {
-        say(format!("FAILED  roll back: {e}"));
+    if errs.is_empty() {
+        return 3;
     }
-    3
+    // not every old copy is back: "rolled back" would be a lie
+    for (dest, e) in &errs {
+        say(format!("FAILED  roll back: {e}"));
+        say(format!("        still the new build: {}", dest.display()));
+    }
+    say(format!(
+        "NO VERDICT  the suites are red and {} of {} copy(ies) could not be put back",
+        errs.len(),
+        done.len()
+    ));
+    1
 }
 
 const USAGE: &str = "usage: brighella tools-refresh [--config FILE] [--dry-run]";
@@ -841,6 +852,30 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         assert!(!read(&f.calls).contains("brighella"));
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    /// Codex on #60: red suites and a roll back that fails for one file are
+    /// no verdict, and the report names the file left new.
+    #[test]
+    fn a_failed_roll_back_is_no_verdict_and_names_the_file() {
+        let f = fixture("rollback-fails");
+        std::fs::write(f.root.join("suite-exit"), "3").unwrap();
+        let fake = f.root.join("install");
+        write_script(
+            &fake,
+            "#!/bin/sh\ncase \"$3\" in *.before-*) echo 'install: Read-only file system' >&2; exit 1;; esac\nexec install \"$@\"\n",
+        );
+        INSTALL.with(|c| *c.borrow_mut() = Some(fake));
+        let (code, out) = go(&config(&f), false);
+        INSTALL.with(|c| *c.borrow_mut() = None);
+        assert_eq!(code, 1, "{out}");
+        assert!(!out.contains("ROLLED BACK"), "{out}");
+        assert!(
+            out.contains(&format!("still the new build: {}", f.dest.display())),
+            "{out}"
+        );
+        assert_eq!(read(&f.dest), "v2\n");
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
