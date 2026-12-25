@@ -8,7 +8,8 @@
 //! green for everybody else.
 //!
 //! The project's committed HEAD is cloned (`git clone --local`) twice: into a
-//! plain folder (`WORK/plain/NAME`) and into an awkward one (by default
+//! plain folder (`WORK/plain/repo`, a neutral name whatever the source folder is
+//! called) and into an awkward one (by default
 //! `WORK/odd dir 'q' ü flaky test tmp/` twice over: a space, a quote,
 //! non-ASCII, and the words flaky, test, tmp). The tests (`cargo test
 //! --no-fail-fast`, or the command after `--`) run in both, one after the
@@ -22,7 +23,11 @@
 //! * **missing** — green in the plain folder, not run in the awkward one (its
 //!   binary did not build or crashed); a run that gave no test line at all is
 //!   one finding with the end of its log;
-//! * **red in both** — not about the path, only counted.
+//! * **now ignored** — green in the plain folder, ignored in the awkward one:
+//!   it stopped running there, a finding too;
+//! * notes only: red in both, red in the plain folder only, ignored in the
+//!   plain folder, only in the awkward run. Every combination has its verdict
+//!   ([`judge`]).
 //!
 //! **A check that cannot fail proves nothing**: before the project, the same
 //! comparison runs on a fixture crate of its own (`WORK/control`) with one
@@ -109,35 +114,109 @@ pub fn parse_tests(log: &str) -> Results {
     out
 }
 
-/// The two runs compared.
+/// What one test came to, by its outcome in the plain folder and in the
+/// awkward one (`None` — it did not run there). Every combination has its
+/// verdict; [`Verdict::is_finding`] tells the findings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The same in both folders (both green, both ignored).
+    Same,
+    /// Green in the plain folder, red in the awkward one. A finding.
+    PathDependent,
+    /// Green in the plain folder, not run in the awkward one. A finding.
+    Missing,
+    /// Green in the plain folder, ignored in the awkward one: it stopped
+    /// running there. A finding.
+    NowIgnored,
+    /// Red in both: not about the path. A note.
+    RedInBoth,
+    /// Red in the plain folder only (green, ignored or not run in the
+    /// awkward one): not what this check looks for. A note.
+    RedOnlyPlain,
+    /// Ignored in the plain folder and something else in the awkward one
+    /// (run, red, absent): no green to compare with. A note.
+    IgnoredInPlain,
+    /// Only in the awkward run (a test named after its folder?). A note.
+    OnlyAwkward,
+}
+
+impl Verdict {
+    pub fn is_finding(self) -> bool {
+        matches!(
+            self,
+            Verdict::PathDependent | Verdict::Missing | Verdict::NowIgnored
+        )
+    }
+}
+
+/// The verdict of every combination of outcomes, written out.
+pub fn judge(plain: Option<Outcome>, odd: Option<Outcome>) -> Verdict {
+    use Outcome::{Failed, Ignored, Ok};
+    match (plain, odd) {
+        (Some(Ok), Some(Ok)) => Verdict::Same,
+        (Some(Ok), Some(Failed)) => Verdict::PathDependent,
+        (Some(Ok), Some(Ignored)) => Verdict::NowIgnored,
+        (Some(Ok), None) => Verdict::Missing,
+        (Some(Failed), Some(Failed)) => Verdict::RedInBoth,
+        (Some(Failed), Some(Ok) | Some(Ignored) | None) => Verdict::RedOnlyPlain,
+        (Some(Ignored), Some(Ignored)) => Verdict::Same,
+        (Some(Ignored), Some(Ok) | Some(Failed) | None) => Verdict::IgnoredInPlain,
+        (None, Some(_)) => Verdict::OnlyAwkward,
+        (None, None) => Verdict::Same,
+    }
+}
+
+/// The two runs compared: every test of either run with its verdict.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Comparison {
     /// Green in the plain folder, red in the awkward one.
     pub path_dependent: Vec<String>,
     /// Green in the plain folder, not run in the awkward one.
     pub missing: Vec<String>,
+    /// Green in the plain folder, ignored in the awkward one.
+    pub now_ignored: Vec<String>,
     /// Red in both.
     pub red_in_both: Vec<String>,
+    /// Red in the plain folder only.
+    pub red_only_plain: Vec<String>,
+    /// Ignored in the plain folder, run or absent in the awkward one.
+    pub ignored_in_plain: Vec<String>,
+    /// Only in the awkward run.
+    pub only_awkward: Vec<String>,
     /// Green in the plain folder.
     pub green: usize,
 }
 
+impl Comparison {
+    pub fn findings(&self) -> usize {
+        self.path_dependent.len() + self.missing.len() + self.now_ignored.len()
+    }
+}
+
 pub fn compare(plain: &Results, odd: &Results) -> Comparison {
     let mut c = Comparison::default();
-    for (k, o) in plain {
-        match (o, odd.get(k)) {
-            (Outcome::Ok, Some(Outcome::Failed)) => c.path_dependent.push(k.clone()),
-            (Outcome::Ok, None) => c.missing.push(k.clone()),
-            (Outcome::Failed, Some(Outcome::Failed)) => c.red_in_both.push(k.clone()),
-            _ => {}
+    let keys: std::collections::BTreeSet<&String> = plain.keys().chain(odd.keys()).collect();
+    for k in keys {
+        let p = plain.get(k).copied();
+        let list = match judge(p, odd.get(k).copied()) {
+            Verdict::Same => None,
+            Verdict::PathDependent => Some(&mut c.path_dependent),
+            Verdict::Missing => Some(&mut c.missing),
+            Verdict::NowIgnored => Some(&mut c.now_ignored),
+            Verdict::RedInBoth => Some(&mut c.red_in_both),
+            Verdict::RedOnlyPlain => Some(&mut c.red_only_plain),
+            Verdict::IgnoredInPlain => Some(&mut c.ignored_in_plain),
+            Verdict::OnlyAwkward => Some(&mut c.only_awkward),
+        };
+        if let Some(l) = list {
+            l.push(k.clone());
         }
-        if *o == Outcome::Ok {
+        if p == Some(Outcome::Ok) {
             c.green += 1;
         }
     }
     c
 }
-
 /// What runs and where.
 #[derive(Clone, Debug)]
 pub struct Plan {
@@ -233,7 +312,7 @@ pub struct OddResult {
 
 impl OddResult {
     pub fn findings(&self) -> usize {
-        self.cmp.path_dependent.len() + self.cmp.missing.len() + usize::from(self.no_tests)
+        self.cmp.findings() + usize::from(self.no_tests)
     }
 }
 
@@ -244,12 +323,10 @@ pub fn check(plan: &Plan) -> Result<(Run, Vec<OddResult>), String> {
         .repo
         .canonicalize()
         .map_err(|e| format!("{}: {e}", plan.repo.display()))?;
-    let leaf = base
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".into());
     std::fs::create_dir_all(&plan.work).map_err(|e| format!("{}: {e}", plan.work.display()))?;
-    let plain_dir = plan.work.join("plain").join(&leaf);
+    // a neutral name, not the source folder's (which may be awkward itself:
+    // `wt-brighella-flaky`), or a test that minds it is red in both copies
+    let plain_dir = plan.work.join("plain").join("repo");
     clone_into(&base, &plain_dir)?;
     let plain = run_in(plan, &plain_dir, &plan.work.join("plain.log"));
     if plain.tests.is_empty() {
@@ -300,8 +377,8 @@ pub fn write_control_crate(dir: &Path) -> Result<(), String> {
         "src/lib.rs",
         "#[cfg(test)]\nmod tests {\n    #[test]\n    fn keeps_to_itself() {\n        assert_eq!(1 + 1, 2);\n    }\n\n\
          \x20   #[test]\n    fn depends_on_path() {\n        let here = env!(\"CARGO_MANIFEST_DIR\");\n\
-         \x20       // cloned as `fixture` into the plain folder, under the awkward name otherwise\n\
-         \x20       assert!(here.ends_with(\"/fixture\"), \"{here}\");\n    }\n}\n",
+         \x20       // cloned as `repo` into the plain folder, under the awkward name otherwise\n\
+         \x20       assert!(here.ends_with(\"/repo\"), \"{here}\");\n    }\n}\n",
     )?;
     w(".gitignore", "/target\n")?;
     let git = |args: &[&str]| {
@@ -545,8 +622,22 @@ pub fn main(args: &[String]) -> i32 {
         for t in &o.cmp.missing {
             println!("  FINDING  missing (did not run in the awkward folder): {t}");
         }
+        for t in &o.cmp.now_ignored {
+            println!("  FINDING  ignored in the awkward folder only (stopped running there): {t}");
+        }
         for t in &o.cmp.red_in_both {
             println!("  note     red in both folders (not the path): {t}");
+        }
+        for t in &o.cmp.red_only_plain {
+            println!("  note     red in the plain folder only: {t}");
+        }
+        for t in &o.cmp.ignored_in_plain {
+            println!(
+                "  note     ignored in the plain folder, run or absent in the awkward one: {t}"
+            );
+        }
+        for t in &o.cmp.only_awkward {
+            println!("  note     only in the awkward run: {t}");
         }
     }
     println!(
@@ -639,7 +730,7 @@ test src/lib.rs - f (line 3) ... ok
         };
         let (plain, odds) = check(&plan).unwrap();
         assert_eq!(plain.tests.len(), 2, "{:?}", plain.tests);
-        assert!(plain.dir.ends_with("plain/project"));
+        assert!(plain.dir.ends_with("plain/repo"));
         assert_eq!(
             odds[0].cmp.path_dependent,
             ["unittests src/lib.rs [p] :: update_recordings"]
@@ -776,6 +867,92 @@ test src/lib.rs - f (line 3) ... ok
             dir.join("target").to_string_lossy()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Codex on #60: a test green in the plain folder and ignored in the
+    /// awkward one stopped running there: a finding.
+    #[test]
+    fn a_test_ignored_only_in_the_awkward_folder_is_a_finding() {
+        let plain: Results = [("t".to_string(), Outcome::Ok)].into();
+        let odd: Results = [("t".to_string(), Outcome::Ignored)].into();
+        let c = compare(&plain, &odd);
+        assert_eq!(c.findings(), 1, "{c:?}");
+    }
+
+    /// Codex on #60: the plain copy must not take the name of the source
+    /// folder (`wt-brighella-flaky`), or a `*flaky*` test is red in both.
+    #[test]
+    fn an_awkward_source_folder_still_gets_a_plain_copy() {
+        let root = scratch("awkward-source");
+        let repo = root.join("wt-brighella-flaky");
+        write_control_crate(&repo).unwrap();
+        let fake = root.join("fake");
+        crate::test_support::write_script(
+            &fake,
+            "#!/bin/sh\ncase \"$(basename \"$PWD\")\" in *flaky*) echo 'test t ... FAILED';; *) echo 'test t ... ok';; esac\n",
+        );
+        let plan = Plan {
+            repo,
+            work: root.join("work"),
+            odd_names: vec![DEFAULT_ODD.into()],
+            cmd: vec![fake.to_string_lossy().into_owned()],
+            heavy: vec![],
+        };
+        let (plain, odds) = check(&plan).unwrap();
+        assert_eq!(plain.tests["t"], Outcome::Ok, "{}", plain.dir.display());
+        assert_eq!(odds[0].cmp.path_dependent, ["t"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every combination of outcomes, plain × awkward, has its verdict.
+    #[test]
+    fn every_combination_of_outcomes_has_its_verdict() {
+        use Outcome::{Failed as F, Ignored as I, Ok as O};
+        use Verdict::*;
+        let table = [
+            (Some(O), Some(O), Same),
+            (Some(O), Some(F), PathDependent),
+            (Some(O), Some(I), NowIgnored),
+            (Some(O), None, Missing),
+            (Some(F), Some(O), RedOnlyPlain),
+            (Some(F), Some(F), RedInBoth),
+            (Some(F), Some(I), RedOnlyPlain),
+            (Some(F), None, RedOnlyPlain),
+            (Some(I), Some(O), IgnoredInPlain),
+            (Some(I), Some(F), IgnoredInPlain),
+            (Some(I), Some(I), Same),
+            (Some(I), None, IgnoredInPlain),
+            (None, Some(O), OnlyAwkward),
+            (None, Some(F), OnlyAwkward),
+            (None, Some(I), OnlyAwkward),
+            (None, None, Same),
+        ];
+        let findings = [PathDependent, NowIgnored, Missing];
+        for (p, o, want) in table {
+            assert_eq!(judge(p, o), want, "{p:?} × {o:?}");
+            assert_eq!(want.is_finding(), findings.contains(&want), "{want:?}");
+        }
+        // and compare files every test of either run under its verdict
+        let mut plain = Results::new();
+        let mut odd = Results::new();
+        for (i, (p, o, _)) in table.iter().enumerate() {
+            if let Some(p) = p {
+                plain.insert(format!("t{i:02}"), *p);
+            }
+            if let Some(o) = o {
+                odd.insert(format!("t{i:02}"), *o);
+            }
+        }
+        let c = compare(&plain, &odd);
+        assert_eq!(c.path_dependent, ["t01"]);
+        assert_eq!(c.now_ignored, ["t02"]);
+        assert_eq!(c.missing, ["t03"]);
+        assert_eq!(c.red_only_plain, ["t04", "t06", "t07"]);
+        assert_eq!(c.red_in_both, ["t05"]);
+        assert_eq!(c.ignored_in_plain, ["t08", "t09", "t11"]);
+        assert_eq!(c.only_awkward, ["t12", "t13", "t14"]);
+        assert_eq!(c.green, 4);
+        assert_eq!(c.findings(), 3);
     }
 
     #[test]

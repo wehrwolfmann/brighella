@@ -15,7 +15,8 @@ brighella path-robust --repo . --keep --work ~/build/pr-check     # keep the cop
 ## What a run does
 
 1. The committed HEAD of `--repo` is cloned (`git clone --local`) into a
-   plain folder `WORK/plain/NAME` and into every awkward one `WORK/ODD/ODD`
+   plain folder `WORK/plain/repo` (a neutral name: the source folder may be
+   awkward itself, `wt-brighella-flaky`) and into every awkward one `WORK/ODD/ODD`
    (default `ODD` = `odd dir 'q' ü flaky test tmp`: a space, a quote,
    non-ASCII, the words flaky, test and tmp). Uncommitted changes are not in
    the copies, and the report says so. `WORK` is `~/build/path-robust` by
@@ -31,7 +32,12 @@ brighella path-robust --repo . --keep --work ~/build/pr-check     # keep the cop
    * **missing** — green in the plain folder, not run in the awkward one;
      an awkward run that gave no test line at all is one finding with the
      end of its log (the project does not even build there);
-   * red in both — not about the path, only noted.
+   * **now ignored** — green in the plain folder, ignored in the awkward one
+     (it stopped running there);
+   * notes only: red in both, red in the plain folder only, ignored in the
+     plain folder, only in the awkward run. Every combination of ok / FAILED /
+     ignored / not run in the two folders has one verdict (a table test
+     checks all sixteen).
 4. The copies are removed unless `--keep`; the logs (`plain.log`,
    `odd-N.log`) stay in `WORK`.
 
@@ -39,7 +45,7 @@ brighella path-robust --repo . --keep --work ~/build/pr-check     # keep the cop
 
 A check that cannot fail proves nothing. Before the project, the same
 comparison runs on a fixture crate written into `WORK/control`: a test that
-asserts its `CARGO_MANIFEST_DIR` ends in `/fixture` (the name of the plain
+asserts its `CARGO_MANIFEST_DIR` ends in `/repo` (the name of the plain
 copy; every awkward copy is named after its awkward folder, whatever it is),
 and one that does not look at the path. The first must come out
 path-dependent and the second must not; otherwise the run stops as BLIND.
