@@ -80,6 +80,18 @@
   and 3D APIs (M3G, MascotCapsule) they use, and our status: corpus entries,
   recordings, scouting results, work folders. `--summary` counts the whole
   index by maker and framework. See `docs/jar-info.md`.
+- Stand: a `window_shot` step takes a picture of one X window found by its
+  `WM_CLASS` (as `[stand] x_class` finds it, with or without AT-SPI), cut from
+  the stand's screen by the window's own geometry and saved as `<name>.png`;
+  with `contains`/`lacks` (and `ocr_lang`, e.g. `"eng+rus"`) it reads that
+  picture with tesseract and judges the text of that window alone. No such
+  window, nothing read, or a missing/forbidden text turns the step red. It
+  replaces `import` + `magick -crop` + `tesseract` by hand in a `stand_run`.
+- `stand_run`: `{app}` (the application's binary) and `{home}`, `{config}`,
+  `{data}`, `{cache}`, `{state}` are filled in the command, shell-quoted when
+  needed — one function shared with the session stand — so a scenario starts
+  the same application again (`{app} --page settings`) without a hard-coded
+  path.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
   that no longer replays is recorded again from the same events with the
   midp-rt under test (`replay --hashes-out`); the new file replaces it only

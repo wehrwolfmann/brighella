@@ -1339,11 +1339,102 @@ impl StandDirs {
 
     /// [`StandFile::text`] with the folder placeholders filled in.
     pub fn expand(&self, text: &str) -> String {
-        self.roots()
+        self.fill_with(text, None)
+    }
+
+    /// `text` with the folder placeholders and `{app}` (the application's
+    /// binary, `app`) filled in: what a session stand does to its
+    /// `[[stand.file]]` texts and `run` arguments.
+    pub fn fill(&self, text: &str, app: &str) -> String {
+        self.fill_with(text, Some(app))
+    }
+
+    /// [`StandDirs::fill`] for a `sh -c` command line (`stand_run`): each
+    /// placeholder is quoted for the place it stands in. Bare, a value with
+    /// a character the shell would read (a space, a quote) goes in single
+    /// quotes, so `{app} --page settings` runs the binary whatever its path;
+    /// inside the command's own quotes (`cat "{home}/a file"`, `'{app}' -v`)
+    /// it is escaped for those quotes instead, so no quote of ours becomes
+    /// part of the path. A value is never read again for placeholders.
+    pub fn fill_shell(&self, text: &str, app: Option<&str>) -> String {
+        let marks = self.marks(app);
+        let mut ctx = ShellCtx::Bare;
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            if let Some((mark, value)) = marks.iter().find(|(m, _)| rest.starts_with(m)) {
+                out.push_str(&match ctx {
+                    ShellCtx::Bare => shell_word(value),
+                    ShellCtx::Single => value.replace('\'', "'\\''"),
+                    ShellCtx::Double => value.chars().fold(String::new(), |mut s, c| {
+                        if matches!(c, '\\' | '"' | '$' | '`') {
+                            s.push('\\');
+                        }
+                        s.push(c);
+                        s
+                    }),
+                });
+                rest = &rest[mark.len()..];
+                continue;
+            }
+            let mut take = c.len_utf8();
+            match (ctx, c) {
+                (ShellCtx::Bare, '\'') => ctx = ShellCtx::Single,
+                (ShellCtx::Bare, '"') => ctx = ShellCtx::Double,
+                (ShellCtx::Single, '\'') | (ShellCtx::Double, '"') => ctx = ShellCtx::Bare,
+                // Outside single quotes a backslash keeps the next character
+                // as it is: an escaped quote opens or closes nothing.
+                (ShellCtx::Bare | ShellCtx::Double, '\\') => {
+                    take += rest[take..].chars().next().map_or(0, char::len_utf8);
+                }
+                _ => {}
+            }
+            out.push_str(&rest[..take]);
+            rest = &rest[take..];
+        }
+        out
+    }
+
+    /// The placeholders and their values: the folders, and `{app}` when
+    /// there is a binary.
+    fn marks(&self, app: Option<&str>) -> Vec<(&'static str, String)> {
+        let mut marks: Vec<(&'static str, String)> = self
+            .roots()
             .into_iter()
-            .fold(text.to_string(), |t, (_, mark, dir)| {
-                t.replace(mark, dir.trim_end_matches('/'))
-            })
+            .map(|(_, mark, dir)| (mark, dir.trim_end_matches('/').to_string()))
+            .collect();
+        if let Some(app) = app {
+            marks.push(("{app}", app.to_string()));
+        }
+        marks
+    }
+
+    fn fill_with(&self, text: &str, app: Option<&str>) -> String {
+        self.marks(app)
+            .into_iter()
+            .fold(text.to_string(), |t, (mark, value)| t.replace(mark, &value))
+    }
+}
+
+/// Where a `sh -c` command line stands at a character: outside quotes, in
+/// single quotes or in double quotes ([`StandDirs::fill_shell`]).
+#[derive(Clone, Copy, PartialEq)]
+enum ShellCtx {
+    Bare,
+    Single,
+    Double,
+}
+
+/// `s` as one word of a `sh -c` command line: as it is when the shell reads
+/// it so, else in single quotes.
+pub fn shell_word(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+,:=@%".contains(c));
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 
@@ -1571,9 +1662,14 @@ struct RawStep {
     /// `stand_process`: start it again (the same command line).
     #[serde(default)]
     start: bool,
-    /// `x_window`: the X windows whose `WM_CLASS` (instance or class) is this.
+    /// `x_window`: the X windows whose `WM_CLASS` (instance or class) is this;
+    /// `window_shot`: the X window pictured and read.
     #[serde(default)]
     x_class: Option<String>,
+    /// `window_shot`: the tesseract models the window is read with
+    /// (`"eng+rus"`; default: English and the window's language).
+    #[serde(default)]
+    ocr_lang: Option<String>,
     /// `color`: the wanted colour, `"#rrggbb"`.
     #[serde(default)]
     color: Option<String>,
@@ -2270,6 +2366,22 @@ pub enum Action {
         class: String,
         state: String,
     },
+    /// A picture of one X window of `WM_CLASS` `class` (instance or class),
+    /// cut from the stand's screen by the window's own place and size, saved
+    /// as `<name>.png` (default `NN-<label>-window.png`, see
+    /// [`window_shot_stem`]); with `contains`/`lacks` (or `ocr_lang`) the
+    /// picture is read with tesseract and judged by the text of THAT window
+    /// only (saved next to it as `<name>.txt`).
+    /// Fails when no viewable window of the class appears within the
+    /// timeout, when nothing is read, or when a text of `contains` is not
+    /// read (or one of `lacks` is) within it. See [`judge_window_text`].
+    WindowShot {
+        class: String,
+        name: Option<String>,
+        contains: Vec<String>,
+        lacks: Vec<String>,
+        ocr_lang: Option<String>,
+    },
     /// Every card (`target`) on screen shows something: a stand-in named one
     /// of `waiting`, or a picture (the `part` of the card) that is not one
     /// colour — less than `flat` of it within a few levels of its most common
@@ -2557,6 +2669,7 @@ pub const X_WINDOW_STATES: &[&str] = &["normal", "iconic", "withdrawn"];
 /// ([`StandConfig::x_class`]): none of them reads the tree.
 pub const X_CLASS_STEPS: &[&str] = &[
     "stand_run",
+    "window_shot",
     "fetch",
     "file",
     "desktop_entry",
@@ -3647,6 +3760,30 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 }
                 Action::StandProcess { process, stop: r.stop.clone() }
             }
+            "window_shot" => {
+                if raw.stand.vm.is_some() || raw.stand.session.is_some() {
+                    return Err(format!("step {n} (window_shot): pictures an X window of the stand's own display (not with vm or session)"));
+                }
+                let class = r.x_class.clone().filter(|c| !c.trim().is_empty()).ok_or_else(|| format!("step {n} (window_shot): needs x_class (the WM_CLASS)"))?;
+                if !target.role.is_empty() || !target.inside.is_empty() || r.window.is_some() || r.ocr {
+                    return Err(format!("step {n} (window_shot): pictures a window by its WM_CLASS; give x_class, name, contains, lacks, ocr_lang"));
+                }
+                let name = match target.name.as_slice() {
+                    [] => None,
+                    [one] if window_shot_stem(0, "", Some(one)).is_some() => Some(one.clone()),
+                    _ => return Err(format!("step {n} (window_shot): name is one name of the picture (letters or digits)")),
+                };
+                if target.contains.iter().chain(&r.lacks).any(|t| t.trim().is_empty()) {
+                    return Err(format!("step {n} (window_shot): an empty entry in contains or lacks"));
+                }
+                if let Some(l) = &r.ocr_lang {
+                    let models: Vec<&str> = l.split('+').collect();
+                    if models.iter().any(|m| m.is_empty() || !m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+                        return Err(format!("step {n} (window_shot): ocr_lang = \"{l}\" (tesseract models joined by +, as \"eng+rus\")"));
+                    }
+                }
+                Action::WindowShot { class, name, contains: target.contains.clone(), lacks: r.lacks.clone(), ocr_lang: r.ocr_lang.clone() }
+            }
             "x_window" => {
                 if desktop.is_none() {
                     return Err(format!("step {n} (x_window): needs a desktop stand"));
@@ -4048,9 +4185,17 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
-        if !matches!(action, Action::XWindow { .. }) && r.x_class.is_some() {
+        if !matches!(action, Action::XWindow { .. } | Action::WindowShot { .. })
+            && r.x_class.is_some()
+        {
             return Err(format!(
-                "step {n} ({}): x_class is only for x_window",
+                "step {n} ({}): x_class is only for x_window and window_shot",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::WindowShot { .. }) && r.ocr_lang.is_some() {
+            return Err(format!(
+                "step {n} ({}): ocr_lang is only for window_shot",
                 r.kind
             ));
         }
@@ -4247,6 +4392,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 | Action::Color { .. }
                 | Action::StandProcess { .. }
                 | Action::XWindow { .. }
+                | Action::WindowShot { .. }
                 | Action::Minimize { .. }
                 | Action::NotBlank { .. }
                 | Action::FullText { .. }
@@ -4666,6 +4812,7 @@ fn default_label(a: &Action) -> String {
             stop: None,
         } => format!("start the stand's {process} again"),
         Action::XWindow { class, state } => format!("X windows of class {class} are {state}"),
+        Action::WindowShot { class, .. } => format!("a picture of the X window of class {class}"),
         Action::Minimize { restore: false } => format!("minimize the {} window", app().name()),
         Action::Minimize { restore: true } => format!("restore the {} window", app().name()),
     }
@@ -5393,6 +5540,20 @@ pub fn file_slug(index: usize, label: &str) -> String {
         }
     }
     format!("{index:02}-{}", s.trim_matches('-'))
+}
+
+/// The file stem of a `window_shot` picture (and its text): the step's
+/// `name` as it is written, slugged (`"03-settings"` → `03-settings`), else
+/// `NN-<label>-window`. `None` for a name with no letter or digit.
+pub fn window_shot_stem(index: usize, label: &str, name: Option<&str>) -> Option<String> {
+    match name {
+        Some(n) => {
+            let s = file_slug(0, n);
+            let s = s.strip_prefix("00-").unwrap_or(&s);
+            (!s.is_empty()).then(|| s.to_string())
+        }
+        None => Some(format!("{}-window", file_slug(index, label))),
+    }
 }
 
 /// A hint for a failed step: the window shows no text in the script of the
@@ -8097,6 +8258,57 @@ pub fn ocr_languages(language: &str, installed: &[String]) -> String {
         format!("{own}+eng")
     } else {
         "eng".to_string()
+    }
+}
+
+/// The text of a `window_shot` picture as read: its lines of at least
+/// [`OCR_MIN_CONF`], one per line, in reading order.
+pub fn window_text(lines: &[OcrLine]) -> String {
+    lines
+        .iter()
+        .filter(|l| l.conf >= OCR_MIN_CONF)
+        .map(|l| format!("{}\n", l.text))
+        .collect()
+}
+
+/// Judges the text read in ONE window (`window_shot`): every entry of
+/// `contains` and none of `lacks` in it, case and runs of spaces ignored
+/// ([`normalize`]); a phrase may span two lines OCR split. Nothing read at
+/// all fails whatever the lists say: an empty picture is no window.
+pub fn judge_window_text(
+    lines: &[OcrLine],
+    contains: &[String],
+    lacks: &[String],
+) -> Result<String, String> {
+    let text = window_text(lines);
+    if text.trim().is_empty() {
+        return Err("no text read in the window".into());
+    }
+    let flat = normalize(&text.replace('\n', " "));
+    let missing: Vec<&str> = contains
+        .iter()
+        .filter(|c| !flat.contains(&normalize(c)))
+        .map(String::as_str)
+        .collect();
+    let found: Vec<&str> = lacks
+        .iter()
+        .filter(|l| flat.contains(&normalize(l)))
+        .map(String::as_str)
+        .collect();
+    let n = text.lines().count();
+    match (missing.is_empty(), found.is_empty()) {
+        (true, true) => Ok(format!(
+            "{n} line(s) read{}",
+            if contains.is_empty() {
+                String::new()
+            } else {
+                format!(", all of {contains:?} there")
+            }
+        )),
+        (false, _) => Err(format!("{n} line(s) read, not there: {missing:?}")),
+        (true, false) => Err(format!(
+            "{n} line(s) read, there but must not be: {found:?}"
+        )),
     }
 }
 
@@ -12939,6 +13151,185 @@ mod stand_system_tests {
             "\n[[step]]\ndo = \"stand_run\"\ncommand = \"x\"\nname = \"A\"\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn window_shot_pictures_one_window_by_its_class() {
+        let step = "\n[[step]]\ndo = \"window_shot\"\nx_class = \"waywallen\"\nname = \"03-settings\"\ncontains = [\"Settings\"]\nlacks = [\"Error\"]\nocr_lang = \"eng+rus\"\n";
+        let s = with_steps("x_class = \"waywallen\"\n", step).unwrap();
+        let Action::WindowShot {
+            class,
+            name,
+            contains,
+            lacks,
+            ocr_lang,
+        } = &s.steps[0].action
+        else {
+            panic!("{:?}", s.steps[0].action);
+        };
+        assert_eq!(class, "waywallen");
+        assert_eq!(name.as_deref(), Some("03-settings"));
+        assert_eq!(contains, &["Settings".to_string()]);
+        assert_eq!(lacks, &["Error".to_string()]);
+        assert_eq!(ocr_lang.as_deref(), Some("eng+rus"));
+        assert_eq!(s.steps[0].only, Only::Stand);
+        assert_eq!(
+            window_shot_stem(3, "x", Some("03-settings")).as_deref(),
+            Some("03-settings")
+        );
+        assert_eq!(
+            window_shot_stem(4, "Settings page", None).as_deref(),
+            Some("04-settings-page-window")
+        );
+        assert_eq!(window_shot_stem(1, "x", Some("--")), None);
+        // A plain stand with the accessibility tree takes it too; a picture
+        // alone needs no text.
+        let bare = "\n[[step]]\ndo = \"window_shot\"\nx_class = \"xterm\"\n";
+        let s = with_steps("", bare).unwrap();
+        assert!(matches!(
+            &s.steps[0].action,
+            Action::WindowShot { name: None, contains, .. } if contains.is_empty()
+        ));
+        let bad = |stand: &str, step: &str| with_steps(stand, step).unwrap_err();
+        assert!(bad("", "\n[[step]]\ndo = \"window_shot\"\n").contains("needs x_class"));
+        assert!(bad(
+            "",
+            "\n[[step]]\ndo = \"window_shot\"\nx_class = \"w\"\nname = [\"a\", \"b\"]\n"
+        )
+        .contains("one name"));
+        assert!(bad(
+            "",
+            "\n[[step]]\ndo = \"window_shot\"\nx_class = \"w\"\nocr_lang = \"eng rus\"\n"
+        )
+        .contains("ocr_lang"));
+        assert!(bad(
+            "",
+            "\n[[step]]\ndo = \"window_shot\"\nx_class = \"w\"\ncontains = [\"\"]\n"
+        )
+        .contains("empty entry"));
+        assert!(bad("vm = \"lmde\"\n", bare).contains("not with vm or session"));
+        assert!(bad(
+            "",
+            "\n[[step]]\ndo = \"window_shot\"\nx_class = \"w\"\nonly = \"live\"\n"
+        )
+        .contains("stand only"));
+        assert!(bad(
+            "",
+            "\n[[step]]\ndo = \"stand_run\"\ncommand = \"true\"\nocr_lang = \"eng\"\n"
+        )
+        .contains("ocr_lang is only for window_shot"));
+    }
+
+    fn read(text: &str, conf: f32) -> OcrLine {
+        OcrLine {
+            text: text.into(),
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+            conf,
+        }
+    }
+
+    #[test]
+    fn window_text_is_judged_by_that_window_alone() {
+        let lines = [
+            read("Waywallen", 95.0),
+            read("General  settings of", 91.0),
+            read("the daemon", 88.0),
+            read("Errorr", 20.0),
+        ];
+        let want = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Case and runs of spaces do not count; a phrase may span lines.
+        let ok = judge_window_text(&lines, &want(&["general settings", "of the daemon"]), &[]);
+        assert!(ok.as_ref().unwrap().contains("3 line(s) read"), "{ok:?}");
+        // A line below the confidence floor is no text of the window.
+        assert!(judge_window_text(&lines, &[], &want(&["Errorr"])).is_ok());
+        assert_eq!(
+            window_text(&lines),
+            "Waywallen\nGeneral  settings of\nthe daemon\n"
+        );
+        let miss = judge_window_text(&lines, &want(&["Settings", "Discover"]), &[]).unwrap_err();
+        assert!(miss.contains("not there: [\"Discover\"]"), "{miss}");
+        let found = judge_window_text(&lines, &[], &want(&["DAEMON"])).unwrap_err();
+        assert!(found.contains("must not be"), "{found}");
+        // Nothing read: red, whatever the lists say.
+        assert!(judge_window_text(&[], &[], &[])
+            .unwrap_err()
+            .contains("no text read"));
+        assert!(judge_window_text(&[read("~~", 10.0)], &[], &want(&["x"])).is_err());
+    }
+
+    #[test]
+    fn stand_run_fills_app_and_the_folders_as_shell_words() {
+        let d = StandDirs {
+            home: "/p/home".into(),
+            config: "/p/config/".into(),
+            data: "/p/data".into(),
+            cache: "/p/cache".into(),
+            state: "/p/state".into(),
+        };
+        assert_eq!(
+            d.fill_shell("{app} --page settings", Some("/build/waywallen")),
+            "/build/waywallen --page settings"
+        );
+        assert_eq!(
+            d.fill_shell("ls {config}/x && {app}", Some("/my apps/it's")),
+            "ls /p/config/x && '/my apps/it'\\''s'"
+        );
+        // No binary (live): {app} stays for the step to refuse.
+        assert_eq!(d.fill_shell("{app} {home}", None), "{app} /p/home");
+        // The session stand's argv fill: no quotes.
+        assert_eq!(d.fill("{app}:{data}", "/a b"), "/a b:/p/data");
+        assert_eq!(d.expand("{app} {cache}"), "{app} /p/cache");
+    }
+
+    #[test]
+    fn stand_run_quotes_a_placeholder_for_the_quotes_it_stands_in() {
+        let d = StandDirs {
+            home: "/p/my home".into(),
+            config: "/p/it's".into(),
+            data: "/p/$x \"q\" `b` \\".into(),
+            cache: "/p/cache".into(),
+            state: "/p/state".into(),
+        };
+        let app = Some("/my apps/it's");
+        // In the command's double quotes: escaped for them, no quotes of ours.
+        assert_eq!(
+            d.fill_shell("cat \"{home}/a file\"", app),
+            "cat \"/p/my home/a file\""
+        );
+        assert_eq!(
+            d.fill_shell("echo \"{data}\"", app),
+            "echo \"/p/\\$x \\\"q\\\" \\`b\\` \\\\\""
+        );
+        // In its single quotes: a quote in the value closes, escapes, reopens.
+        assert_eq!(d.fill_shell("'{app}' -v", app), "'/my apps/it'\\''s' -v");
+        // Bare after quoted parts, an escaped quote opening nothing.
+        assert_eq!(
+            d.fill_shell("echo \\\" 'x' \"y\" {home}", app),
+            "echo \\\" 'x' \"y\" '/p/my home'"
+        );
+        // The shell itself reads each back as the value, whatever the quotes.
+        let echo = |cmd: &str| {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &d.fill_shell(cmd, app)])
+                .output()
+                .expect("sh");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        for cmd in [
+            "printf '%s|' {home} {config} {data} {app}",
+            "printf '%s|' \"{home}\" \"{config}\" \"{data}\" \"{app}\"",
+            "printf '%s|' '{home}' '{config}' '{data}' '{app}'",
+        ] {
+            assert_eq!(
+                echo(cmd),
+                "/p/my home|/p/it's|/p/$x \"q\" `b` \\|/my apps/it's|",
+                "{cmd}"
+            );
+        }
+        assert_eq!(echo("printf '%s' \"{home}/a file\""), "/p/my home/a file");
     }
 
     #[test]

@@ -680,6 +680,21 @@ in stdout + stderr; a command still running then is stopped (its process
 group) and fails. The output goes to `NN-<step>-stand-run.txt`. A live run
 skips it; a VM stand uses `guest_run`.
 
+In `command`, `{app}` is the application's binary (`--window`) and `{home}`,
+`{config}`, `{data}`, `{cache}`, `{state}` are the stand's folders — the same
+placeholders a session stand fills in its `run` arguments and `[[stand.file]]`
+texts. A value the shell would split (a space, a quote) is put in single
+quotes — or, inside the command's own quotes (`cat "{home}/a file"`,
+`'{app}'`), escaped for those quotes — so the scenario starts the same
+application a second time without naming its path:
+
+```toml
+[[step]]
+do = "stand_run"
+command = "{app} --page settings >{home}/second.log 2>&1 & sleep 3; echo started"
+contains = ["started"]
+```
+
 ## A window without AT-SPI: `[stand] x_class`
 
 ```toml
@@ -697,8 +712,41 @@ A window whose toolkit has no accessibility bridge yet (a Vulkan UI) never
 appears on the accessibility bus. With `x_class` the plain stand waits up to
 60 s for a viewable X window of that `WM_CLASS` instead, and the scenario may
 only use the steps that do not read the tree: `stand_run`, `fetch`, `file`,
-`desktop_entry`, `sleep`, `note` — what the window sets on the X server is
-read with `xprop` in `stand_run`. Not with `desktop`, `session` or `vm`.
+`desktop_entry`, `sleep`, `note`, `window_shot` — what the window sets on the
+X server is read with `xprop` in `stand_run`, what it draws with
+`window_shot`. Not with `desktop`, `session` or `vm`.
+
+## A picture of one window, read: `window_shot`
+
+```toml
+[[step]]
+do = "window_shot"
+x_class = "waywallen"            # the WM_CLASS (instance or class) of the window
+name = "03-settings"             # the picture: 03-settings.png (default NN-<step>-window.png)
+contains = ["Settings"]          # read in THIS window: every text there…
+lacks = ["Error"]                # …and none of these (optional)
+ocr_lang = "eng+rus"             # tesseract models (default: English + the window's language)
+timeout = 20
+```
+
+The largest viewable X window of that `WM_CLASS` on the stand's own display —
+found the way `[stand] x_class` finds it, so it works for a window with or
+without AT-SPI — is cut from the stand's screen by its own place and size
+(what the screen shows there, a GPU-drawn window included) and saved in the
+output folder. With `contains`, `lacks` or `ocr_lang` the picture is read with
+tesseract (the same four preparations as the `ocr = true` steps, each further
+look at another scale) and judged by the text of that window alone: case and
+runs of spaces do not count, a phrase may span two lines, lines tesseract is
+unsure of (below 60 % confidence) are left out. The text read goes next to the
+picture (`03-settings.txt`).
+
+The step fails when no viewable window of the class appears within the
+timeout, when nothing at all is read in it, or when a text of `contains` is
+missing (one of `lacks` present) at every look until the timeout. Without
+`contains`, `lacks` and `ocr_lang` it only takes the picture. Stand only (a
+live run never photographs the person's screen); not with `session` or `vm`.
+It replaces `import -window root` + `magick -crop` + `tesseract` in a
+`stand_run`.
 
 ## A web page without a window: `fetch`
 

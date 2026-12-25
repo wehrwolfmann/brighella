@@ -1097,9 +1097,7 @@ impl SessionStand {
             let text = match &f.from {
                 Some(from) => std::fs::read_to_string(from).map_err(|e| format!("{from}: {e}"))?,
                 // `{app}`: the application's binary (the record's program).
-                None => dirs
-                    .expand(&f.text)
-                    .replace("{app}", &app_bin.display().to_string()),
+                None => dirs.fill(&f.text, &app_bin.display().to_string()),
             };
             // At a config the stand writes for the session (the compositor's):
             // the scenario's text is the person's part, the stand's own lines
@@ -1398,10 +1396,7 @@ fn step(
             program,
         } => {
             let dirs = st.dirs();
-            let fill = |a: &str| {
-                dirs.expand(a)
-                    .replace("{app}", &app_bin.display().to_string())
-            };
+            let fill = |a: &str| dirs.fill(a, &app_bin.display().to_string());
             let prog = program.as_deref().map(fill);
             let mut c = st.command(prog.as_deref().map_or(app_bin, Path::new));
             c.env_clear()
@@ -1734,9 +1729,7 @@ impl SessionStand {
                 .ok_or_else(|| format!("[[stand.file]] {}", f.path))?;
             let text = match &f.from {
                 Some(from) => std::fs::read_to_string(from).map_err(|e| format!("{from}: {e}"))?,
-                None => dirs
-                    .expand(&f.text)
-                    .replace("{app}", &app.display().to_string()),
+                None => dirs.fill(&f.text, &app.display().to_string()),
             };
             write_file(&SessionFile {
                 path: PathBuf::from(p),
@@ -1947,9 +1940,7 @@ impl SessionStand {
                 .ok_or_else(|| format!("[[stand.file]] {}", f.path))?;
             let text = match &f.from {
                 Some(from) => std::fs::read_to_string(from).map_err(|e| format!("{from}: {e}"))?,
-                None => dirs
-                    .expand(&f.text)
-                    .replace("{app}", &app_bin.display().to_string()),
+                None => dirs.fill(&f.text, &app_bin.display().to_string()),
             };
             write_file(&SessionFile {
                 path: PathBuf::from(p),

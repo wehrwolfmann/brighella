@@ -2446,6 +2446,9 @@ struct XWin {
     /// `WM_STATE`: "normal", "iconic", "withdrawn" (none or 0).
     state: String,
     viewable: bool,
+    /// The window's place on the screen and its size `(x, y, width,
+    /// height)`, borders left out.
+    rect: (i32, i32, i32, i32),
 }
 
 /// Waits until `display` shows a viewable X window of `class` and returns its
@@ -2515,8 +2518,13 @@ fn x_windows(display: &str, class: &str) -> Result<Vec<XWin>, String> {
                 continue;
             }
             let mut attrs: xlib::XWindowAttributes = std::mem::zeroed();
-            let viewable = (lib.XGetWindowAttributes)(dpy, w, &mut attrs) != 0
-                && attrs.map_state == xlib::IsViewable;
+            let got = (lib.XGetWindowAttributes)(dpy, w, &mut attrs) != 0;
+            let viewable = got && attrs.map_state == xlib::IsViewable;
+            let (mut x, mut y, mut child) = (0, 0, 0);
+            if got {
+                (lib.XTranslateCoordinates)(dpy, w, attrs.root, 0, 0, &mut x, &mut y, &mut child);
+            }
+            let rect = (x, y, attrs.width, attrs.height);
             let (mut kind, mut format, mut items, mut after) = (0, 0, 0, 0);
             let mut data: *mut u8 = std::ptr::null_mut();
             let mut state = "withdrawn";
@@ -2549,6 +2557,7 @@ fn x_windows(display: &str, class: &str) -> Result<Vec<XWin>, String> {
                 id: w,
                 state: state.into(),
                 viewable,
+                rect,
             });
         }
         (lib.XSync)(dpy, xlib::False);
@@ -5396,6 +5405,9 @@ struct Run<'a> {
     tray: Option<(crate::tray::Registered, String)>,
     /// The window's HOME and XDG folders (`file`, `desktop_entry` paths).
     dirs: sc::StandDirs,
+    /// The application's binary on a local stand (`{app}` in `stand_run`);
+    /// `None` live.
+    app: Option<PathBuf>,
     /// A desktop stand's daemon and display client (`stand_process`).
     procs: Option<StandProcsRef>,
     /// Commands `guest_run … background` started: their process groups end
@@ -8065,6 +8077,20 @@ impl Run<'_> {
                 };
                 self.scroll_at(node.short(), at, *notches, settle)
             }
+            Action::WindowShot {
+                class,
+                name,
+                contains,
+                lacks,
+                ocr_lang,
+            } => self.window_shot(
+                s,
+                class,
+                name.as_deref(),
+                contains,
+                lacks,
+                ocr_lang.as_deref(),
+            ),
             Action::ClickAt { .. }
             | Action::Remember { .. }
             | Action::Changed { .. }
@@ -8319,6 +8345,13 @@ impl Run<'_> {
         if env.is_empty() {
             return Outcome::Skipped("a command for a local stand: this run has none".into());
         }
+        // `{app}` and the folders, as a session stand fills them: the
+        // scenario starts the same binary again without naming its path.
+        let app = self.app.as_ref().map(|p| p.display().to_string());
+        if app.is_none() && command.contains("{app}") {
+            return Outcome::Fail("{app}: this stand has no application binary".into());
+        }
+        let command = self.dirs.fill_shell(command, app.as_deref());
         let log = self.out.join(format!(
             "{}-stand-run.txt",
             sc::file_slug(self.step_no, &s.label)
@@ -8338,6 +8371,98 @@ impl Run<'_> {
             cmd.current_dir(&home.1);
         }
         self.run_judged(s, cmd, &log, contains, lacks)
+    }
+
+    /// `window_shot`: see [`Action::WindowShot`]. The window is found as
+    /// `[stand] x_class` finds it ([`x_windows`]: the largest viewable one of
+    /// the class), its rectangle is cut from the stand's screen (what the
+    /// screen shows there, a GPU-drawn window included) and, when the step
+    /// judges text, read with tesseract — each further look at another scale,
+    /// as [`Run::ocr_read`] does — until it passes or the timeout ends.
+    fn window_shot(
+        &mut self,
+        s: &Step,
+        class: &str,
+        name: Option<&str>,
+        contains: &[String],
+        lacks: &[String],
+        ocr_lang: Option<&str>,
+    ) -> Outcome {
+        let Some(d) = self.display.clone() else {
+            return Outcome::Skipped("a picture of a stand window: this run has no stand".into());
+        };
+        let Some(import) = which("import") else {
+            return Outcome::Fail("no `import` (ImageMagick): no picture".into());
+        };
+        let read = !contains.is_empty() || !lacks.is_empty() || ocr_lang.is_some();
+        if read {
+            if let Err(e) = self.tesseract() {
+                return Outcome::Fail(e);
+            }
+            if which("magick").is_none() {
+                return Outcome::Fail("no `magick` (ImageMagick): nothing to read".into());
+            }
+        }
+        // parse() refused a name without a letter or digit.
+        let slug = sc::window_shot_stem(self.step_no, &s.label, name)
+            .unwrap_or_else(|| format!("{}-window", sc::file_slug(self.step_no, &s.label)));
+        let png = format!("{slug}.png");
+        let path = self.out.join(&png);
+        let t0 = Instant::now();
+        let mut attempt = 0;
+        let outcome = loop {
+            let look = || -> Result<String, String> {
+                let win = x_windows(&d, class)?
+                    .into_iter()
+                    .filter(|w| w.viewable && w.rect.2 > 0 && w.rect.3 > 0)
+                    .max_by_key(|w| i64::from(w.rect.2) * i64::from(w.rect.3))
+                    .ok_or_else(|| format!("no viewable X window of WM_CLASS «{class}»"))?;
+                let (x, y, w, h) = win.rect;
+                // The part on the screen: a window pushed past the top left
+                // corner is cut there (the crop geometry takes no negative
+                // place; past the other edges `import` clips it).
+                let (cx, cy) = (x.max(0), y.max(0));
+                let (cw, ch) = (w - (cx - x), h - (cy - y));
+                if cw <= 0 || ch <= 0 {
+                    return Err(format!("the window 0x{:x} is off the screen", win.id));
+                }
+                let st = Command::new(&import)
+                    .args(["-display", &d, "-window", "root", "-crop"])
+                    .arg(format!("{cw}x{ch}+{cx}+{cy}"))
+                    .arg("+repage")
+                    .arg(&path)
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| e.to_string())?;
+                if !st.success() {
+                    return Err(format!("`import` failed ({st})"));
+                }
+                let seen = format!("window 0x{:x} {w}×{h} at {x},{y} in {png}", win.id);
+                if !read {
+                    return Ok(seen);
+                }
+                let lines = self.ocr_lines_of(&path, attempt, ocr_lang)?;
+                let txt = self.out.join(format!("{slug}.txt"));
+                let _ = std::fs::write(&txt, sc::window_text(&lines));
+                sc::judge_window_text(&lines, contains, lacks)
+                    .map(|m| format!("{seen}; {m}"))
+                    .map_err(|m| format!("{seen}; {m}"))
+            };
+            match look() {
+                Ok(m) => break Outcome::Pass(m),
+                Err(e) if t0.elapsed() >= s.timeout => {
+                    break Outcome::Fail(format!("{e} (after {:.0} s)", t0.elapsed().as_secs_f64()))
+                }
+                Err(_) => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+            }
+        };
+        if path.exists() {
+            self.shots.push(png);
+        }
+        outcome
     }
 
     /// Runs `cmd` (in a process group of its own, output into `log`) until it
@@ -8913,14 +9038,8 @@ impl Run<'_> {
         &self,
         attempt: usize,
     ) -> Result<(Vec<sc::OcrLine>, Option<(visual_compare::Rgba, (i32, i32))>), String> {
-        const SCALES: [f32; 3] = [3.0, 2.0, 4.0];
-        let scale = SCALES[attempt % SCALES.len()];
-        let resize = format!("{:.0}%", scale * 100.0);
         let import = which("import").ok_or("no `import` (ImageMagick): nothing to read")?;
-        let magick = which("magick").ok_or("no `magick` (ImageMagick): nothing to read")?;
-        let (tesseract, dir, languages) = self.tesseract()?;
         let raw = self.out.join(".ocr-screen.png");
-        let prepared = self.out.join(".ocr-prepared.png");
         // The stand: its whole screen. Live: only the picture of the
         // application's own window, and only while it is the active one (the
         // lines are moved to screen pixels by the window's place).
@@ -8943,6 +9062,43 @@ impl Run<'_> {
             }
             None => return Err("OCR reads the stand's screen or, live, the app window".into()),
         };
+        let lines = match self.ocr_lines_of(&raw, attempt, None) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = std::fs::remove_file(&raw);
+                return Err(e);
+            }
+        };
+        let lines = lines
+            .into_iter()
+            .map(|mut l| {
+                l.x += offset.0;
+                l.y += offset.1;
+                l
+            })
+            .collect();
+        let picture = visual_compare::load(&raw).ok().map(|p| (p, offset));
+        let _ = std::fs::remove_file(&raw);
+        Ok((lines, picture))
+    }
+
+    /// The lines tesseract reads in the picture `raw` (kept), in the
+    /// picture's own pixels: enlarged by the scale `attempt` picks (see
+    /// [`Run::ocr_read`]) and read in four preparations, merged. `languages`
+    /// (`"eng+rus"`) replaces English and the window's language.
+    fn ocr_lines_of(
+        &self,
+        raw: &Path,
+        attempt: usize,
+        languages: Option<&str>,
+    ) -> Result<Vec<sc::OcrLine>, String> {
+        const SCALES: [f32; 3] = [3.0, 2.0, 4.0];
+        let scale = SCALES[attempt % SCALES.len()];
+        let resize = format!("{:.0}%", scale * 100.0);
+        let magick = which("magick").ok_or("no `magick` (ImageMagick): nothing to read")?;
+        let (tesseract, dir, own) = self.tesseract()?;
+        let languages = languages.unwrap_or(&own);
+        let prepared = self.out.join(".ocr-prepared.png");
         // Four reads, merged: the inverted grey picture with raised contrast
         // reads text on the plain background, a hard threshold reads the
         // captions over wallpaper previews (measured on the stand: each
@@ -8967,7 +9123,7 @@ impl Run<'_> {
             ),
         ] {
             let st = Command::new(&magick)
-                .arg(&raw)
+                .arg(raw)
                 .args(["-colorspace", "Gray"])
                 .args(before)
                 .args(["-resize", &resize])
@@ -8976,7 +9132,6 @@ impl Run<'_> {
                 .status()
                 .map_err(|e| e.to_string())?;
             if !st.success() {
-                let _ = std::fs::remove_file(&raw);
                 return Err(format!("`magick` failed ({st})"));
             }
             let mut cmd = Command::new(&tesseract);
@@ -8985,27 +9140,22 @@ impl Run<'_> {
                 cmd.arg("--tessdata-dir").arg(dir);
             }
             let o = cmd
-                .args(["-l", &languages])
+                .args(["-l", languages])
                 .args(["--psm", "11", "-c", "tessedit_create_tsv=1"])
                 .stderr(Stdio::null())
                 .output()
                 .map_err(|e| e.to_string())?;
             let _ = std::fs::remove_file(&prepared);
             if !o.status.success() {
-                let _ = std::fs::remove_file(&raw);
                 return Err(format!("`tesseract` failed ({})", o.status));
             }
-            for mut l in sc::parse_ocr_tsv(&String::from_utf8_lossy(&o.stdout), scale) {
-                l.x += offset.0;
-                l.y += offset.1;
+            for l in sc::parse_ocr_tsv(&String::from_utf8_lossy(&o.stdout), scale) {
                 if !lines.iter().any(|m| m.text == l.text) {
                     lines.push(l);
                 }
             }
         }
-        let picture = visual_compare::load(&raw).ok().map(|p| (p, offset));
-        let _ = std::fs::remove_file(&raw);
-        Ok((lines, picture))
+        Ok(lines)
     }
 
     /// tesseract, its model folder (`None`: the system one) and the
@@ -11341,6 +11491,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             .map(|st| st.procs.clone())
             .or_else(|| guest_procs.as_ref().map(|g| g.0.clone())),
         work_area: (!a.live).then(|| scen.stand.work_area()),
+        app: stand.as_ref().map(|_| a.window.clone()),
         dirs: match &stand {
             Some(st) => stand_dirs(&st.profile),
             None => sc::StandDirs::live(&std::env::var("HOME").unwrap_or_default(), |k| {
