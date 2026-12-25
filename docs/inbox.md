@@ -41,7 +41,10 @@ An item can be in several groups.
    of an issue is no promise to anyone.
 4. **People's pull requests that need help** — not ours and not a bot's,
    with red CI (a failed, timed out or cancelled check run, a failed
-   status), CI waiting for our approval to run (`action_required`, the first
+   status, or the combined status of the commit failed — its `state`
+   counts every status even when the failed one is not on a page read),
+   CI still running (combined status `pending`), CI waiting for our
+   approval to run (`action_required`, the first
    pull request from a fork), a conflict with the base, or a merge state
    GitHub has not computed yet (`unknown`: shown to check, never taken for
    clean).

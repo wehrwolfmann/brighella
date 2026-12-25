@@ -341,15 +341,29 @@ pub fn help_of(pull: &Value, checks: &Value, status: &Value) -> Vec<String> {
             _ => {}
         }
     }
+    let mut named = false;
     for s in status["statuses"].as_array().into_iter().flatten() {
         if matches!(s["state"].as_str(), Some("failure" | "error")) {
             red.push(s["context"].as_str().unwrap_or("?").to_string());
+            named = true;
         }
     }
+    // The combined state covers every status of the commit, read or not.
+    let combined = status["state"].as_str();
+    if matches!(combined, Some("failure" | "error")) && !named {
+        red.push(format!("the combined status ({})", combined.unwrap_or("")));
+    }
+    // GitHub says `pending` for a commit with no statuses at all, too.
+    let any = status["total_count"].as_u64().unwrap_or(0) > 0
+        || status["statuses"].as_array().is_some_and(|a| !a.is_empty());
+    let pending = combined == Some("pending") && any;
     red.sort();
     red.dedup();
     if !red.is_empty() {
         out.push(format!("CI red: {}", red.join(", ")));
+    }
+    if pending && red.is_empty() {
+        out.push("CI still running (status pending)".to_string());
     }
     if approval {
         out.push("CI waits for our approval to run".to_string());
@@ -421,25 +435,28 @@ fn pages(g: &Gh, path: &str, o: &Opts) -> Result<Vec<Value>, String> {
         .map_err(|c| c.error)
 }
 
-/// Every check run of a commit, page by page (the answer is an object with
-/// `total_count` and `check_runs`, not a list). A page that fails, or more
-/// pages than allowed, is an error: CI cut half-way is unknown, never green.
-fn check_runs(g: &Gh, path: &str, o: &Opts) -> Result<Value, String> {
-    let mut runs: Vec<Value> = Vec::new();
+/// Every item of a paged list that GitHub answers as an object (`key` and
+/// `total_count`: the check runs and the combined status of a commit), page
+/// by page; the other fields are those of page 1 (the combined `state`). A
+/// page that fails, or more pages than allowed, is an error: CI cut half-way
+/// is unknown, never green.
+fn paged_object(g: &Gh, path: &str, key: &str, o: &Opts) -> Result<Value, String> {
+    let mut first: Option<Value> = None;
+    let mut got: Vec<Value> = Vec::new();
     for page in 1..=o.max_pages {
         let v = g.api(&format!("{path}?per_page={}&page={page}", o.per_page))?;
-        let Some(items) = v["check_runs"].as_array() else {
-            return Err(format!(
-                "{path}: no check_runs: {}",
-                short(&v.to_string(), 120)
-            ));
+        let Some(items) = v[key].as_array() else {
+            return Err(format!("{path}: no {key}: {}", short(&v.to_string(), 120)));
         };
-        runs.extend(items.iter().cloned());
+        got.extend(items.iter().cloned());
+        let n = items.len();
         let all = v["total_count"]
             .as_u64()
-            .is_some_and(|t| runs.len() as u64 >= t);
-        if items.len() < o.per_page || all {
-            return Ok(serde_json::json!({ "check_runs": runs }));
+            .is_some_and(|t| got.len() as u64 >= t);
+        let first = first.get_or_insert(v);
+        if n < o.per_page || all {
+            first[key] = Value::Array(got);
+            return Ok(first.take());
         }
     }
     Err(format!(
@@ -495,10 +512,10 @@ fn read_repo(
                 .api(&format!("repos/{repo}/pulls/{n}"))
                 .map_err(|e| format!("#{n}: {e}"))?;
             let sha = pull["head"]["sha"].as_str().unwrap_or("");
-            let checks = check_runs(g, &format!("repos/{repo}/commits/{sha}/check-runs"), o)
+            let commit = format!("repos/{repo}/commits/{sha}");
+            let checks = paged_object(g, &format!("{commit}/check-runs"), "check_runs", o)
                 .map_err(|e| format!("#{n} checks: {e}"))?;
-            let status = g
-                .api(&format!("repos/{repo}/commits/{sha}/status"))
+            let status = paged_object(g, &format!("{commit}/status"), "statuses", o)
                 .map_err(|e| format!("#{n} status: {e}"))?;
             it.help = help_of(&pull, &checks, &status);
         }
@@ -986,6 +1003,21 @@ mod tests {
             &json!({"statuses": []})
         )
         .is_empty());
+        // The combined state is red even when the failed context was not read;
+        // pending counts only when there are statuses at all.
+        let ok = json!({"mergeable": true});
+        let s = json!({"state": "failure", "total_count": 40, "statuses": []});
+        assert_eq!(
+            help_of(&ok, &green, &s),
+            ["CI red: the combined status (failure)"]
+        );
+        let s = json!({"state": "pending", "total_count": 1, "statuses": [{"context": "ci", "state": "pending"}]});
+        assert_eq!(
+            help_of(&ok, &green, &s),
+            ["CI still running (status pending)"]
+        );
+        let s = json!({"state": "pending", "total_count": 0, "statuses": []});
+        assert!(help_of(&ok, &green, &s).is_empty());
         // GitHub still computing mergeability is no clean bill.
         let unknown = ["merge state unknown (GitHub is still computing it): check"];
         assert_eq!(
@@ -1053,32 +1085,83 @@ mod tests {
             }
         }
 
-        /// A PR's own object, its check runs in pages of 2 (`total_count`
-        /// as GitHub gives it; the unpaged path answers page 1, as GitHub
-        /// does) and an empty combined status.
+        /// An object list in pages of 2 under `key`, with `total_count` as
+        /// GitHub gives it; the unpaged path answers page 1, as GitHub does.
+        fn paged(&self, path: &str, key: &str, items: &[Value]) {
+            let mut chunks: Vec<&[Value]> = items.chunks(2).collect();
+            if items.len() % 2 == 0 {
+                chunks.push(&[]);
+            }
+            for (i, c) in chunks.iter().enumerate() {
+                let page = json!({"total_count": items.len(), key: c});
+                if i == 0 {
+                    self.put(path, &page);
+                    self.put(&format!("{path}?per_page=2"), &page);
+                }
+                self.put(&format!("{path}?per_page=2&page={}", i + 1), &page);
+            }
+        }
+
+        /// A PR's own object, its check runs and an empty combined status.
         fn green_pr(&self, repo: &str, n: u64, mergeable: bool, runs: &[Value]) {
+            self.pr_with(repo, n, mergeable, runs, &[]);
+        }
+
+        fn pr_with(&self, repo: &str, n: u64, mergeable: bool, runs: &[Value], statuses: &[Value]) {
             let sha = format!("sha{n}");
             self.put(
                 &format!("repos/{repo}/pulls/{n}"),
                 &json!({"mergeable": mergeable, "head": {"sha": sha}}),
             );
-            let path = format!("repos/{repo}/commits/{sha}/check-runs");
-            let mut chunks: Vec<&[Value]> = runs.chunks(2).collect();
-            if runs.len() % 2 == 0 {
-                chunks.push(&[]);
-            }
-            for (i, c) in chunks.iter().enumerate() {
-                let page = json!({"total_count": runs.len(), "check_runs": c});
-                if i == 0 {
-                    self.put(&format!("{path}?per_page=2"), &page);
-                }
-                self.put(&format!("{path}?per_page=2&page={}", i + 1), &page);
-            }
-            self.put(
+            self.paged(
+                &format!("repos/{repo}/commits/{sha}/check-runs"),
+                "check_runs",
+                runs,
+            );
+            self.paged(
                 &format!("repos/{repo}/commits/{sha}/status"),
-                &json!({"statuses": []}),
+                "statuses",
+                statuses,
             );
         }
+    }
+
+    #[test]
+    fn a_red_status_on_the_second_page_is_caught_and_a_cut_list_is_not_green() {
+        let f = Fake::new("statuses");
+        f.list(
+            "repos/o/a/issues?state=open",
+            &[pr(1, "bob", "2026-12-20T10:00:00Z", "CONTRIBUTOR")],
+        );
+        f.list("repos/o/a/pulls/1/comments", &[]);
+        f.list("repos/o/a/pulls/1/reviews", &[]);
+        let st = |c: &str, s: &str| json!({"context": c, "state": s});
+        let statuses = [
+            st("a", "success"),
+            st("b", "success"),
+            st("ci/old", "failure"),
+        ];
+        f.pr_with("o/a", 1, true, &ok_checks(), &statuses);
+        let r = collect(&f.gh(), &["o/a".into()], &people(), &opts());
+        assert!(r.complete, "{:?}", r.errors);
+        assert_eq!(r.items[0].help, ["CI red: ci/old"]);
+
+        std::fs::remove_file(
+            f.dir
+                .join("repos_o_a_commits_sha1_status_per_page_2_page_2.json"),
+        )
+        .unwrap();
+        let r = collect(&f.gh(), &["o/a".into()], &people(), &opts());
+        assert!(!r.complete);
+        assert!(
+            r.errors[0].starts_with("o/a: #1 status: "),
+            "{:?}",
+            r.errors
+        );
+        assert!(
+            r.items.is_empty(),
+            "no item reported from half its statuses"
+        );
     }
 
     fn ok_checks() -> Vec<Value> {
