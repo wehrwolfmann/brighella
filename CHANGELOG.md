@@ -57,7 +57,8 @@
   sources, the `midp-rt-fresh` rule), compared by content, the old copy kept
   as `<file>.before-<date>`, the new one put in with `install` through a temporary file and
   an atomic rename, then the suites run (`midp-rt-fresh-installed`, `game-regressions`); red puts the
-  old copies back and says why. A broken build replaces nothing.
+  old copies back and says why (a copy that cannot be put back is no
+  verdict, named in the report). A broken build replaces nothing.
 - `brighella ci-lint [--repo DIR]`: `.github/workflows/*.yml` checked with
   actionlint when it is there, else by an own minimal check (no tabs, YAML
   reads, `on`/`jobs`, `runs-on` and `steps` per job or a reusable `uses`,
