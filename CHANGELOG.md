@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Codex review notes on #34–#54 checked on main and the real ones fixed:
+  `notifications` reads a PR's review comments always (a reply in an old
+  thread was missed); `machine-health` and `load-watch` take an unread
+  MemAvailable as unknown, not 0 (it blocked every run); `load-watch` reports
+  log write errors; `upstream-dupes` is INCOMPLETE when a search matched more
+  than the page read; `jar-info --risk` keeps one method's http:// and sms://
+  calls apart; `pascal-twins` makes its paths absolute for the compiler and
+  finds a unit used from an `{$I …}` include; `weblate-watch` accepts pages
+  without `count` read to the end.
 - `land`: a stack of our own pull requests. `--plan` only looks: CI,
   mergeable, the conflict with the current base found locally (`git
   merge-tree`; only `CHANGELOG.md` or in code, with the files), Codex notes
