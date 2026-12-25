@@ -27,12 +27,18 @@ pub const CODEX: &str = "chatgpt-codex-connector";
 /// The file whose conflicts are resolved by keeping both sides.
 pub const CHANGELOG: &str = "CHANGELOG.md";
 
-const PR_FIELDS: &str = "number,title,state,isDraft,headRefName,baseRefName,headRefOid,\
-mergeable,mergeStateStatus,statusCheckRollup,files,commits";
+/// Why a PR from a fork is left alone: its branch is not in `origin`, and a
+/// same-named branch there would be another one.
+const FORK: &str = "from a fork: land works only on branches of the repository itself";
 
-const THREADS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) {
+const PR_FIELDS: &str = "number,title,state,isDraft,headRefName,baseRefName,headRefOid,\
+mergeable,mergeStateStatus,statusCheckRollup,files,commits,isCrossRepository";
+
+const THREADS_QUERY: &str =
+    "query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    reviewThreads(first: 100) { nodes { isResolved path
+    reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
+      nodes { isResolved path
       comments(first: 50) { nodes { author { login } createdAt body } } } } } } }";
 
 /// Tools, places and patience of one run.
@@ -254,6 +260,8 @@ pub struct Pr {
     pub files: Vec<String>,
     /// The committer date of its last commit (UTC, ISO 8601).
     pub last_commit_at: String,
+    /// Its head branch lives in another repository (a fork).
+    pub fork: bool,
 }
 
 fn st(v: &Value, k: &str) -> String {
@@ -285,6 +293,10 @@ pub fn parse_pr(v: &Value) -> Pr {
         ci: ci_of(v.get("statusCheckRollup").unwrap_or(&Value::Null)),
         files,
         last_commit_at,
+        fork: v
+            .get("isCrossRepository")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -395,20 +407,57 @@ fn codex_notes(o: &Opts, repo: &str, n: u64, cutoff: &str) -> Result<Vec<CodexNo
     let (owner, name) = repo
         .split_once('/')
         .ok_or_else(|| format!("--repo {repo}: not OWNER/REPO"))?;
-    let v = o.gh_json(&[
-        "api",
-        "graphql",
-        "-f",
-        &format!("query={THREADS_QUERY}"),
-        "-F",
-        &format!("owner={owner}"),
-        "-F",
-        &format!("name={name}"),
-        "-F",
-        &format!("number={n}"),
-    ])?;
-    Ok(unanswered_codex(&v, cutoff))
+    // Every page of the threads: a note on a page not read would pass as none.
+    let mut all = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..MAX_THREAD_PAGES {
+        let mut args = vec![
+            "api".to_string(),
+            "graphql".into(),
+            "-f".into(),
+            format!("query={THREADS_QUERY}"),
+            "-F".into(),
+            format!("owner={owner}"),
+            "-F".into(),
+            format!("name={name}"),
+            "-F".into(),
+            format!("number={n}"),
+        ];
+        if let Some(c) = &after {
+            args.push("-f".into());
+            args.push(format!("after={c}"));
+        }
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        let v = o.gh_json(&a)?;
+        let threads = v
+            .pointer("/data/repository/pullRequest/reviewThreads")
+            .ok_or_else(|| format!("#{n}: no review threads in the answer"))?;
+        if let Some(nodes) = threads.get("nodes").and_then(Value::as_array) {
+            all.extend(nodes.iter().cloned());
+        }
+        let more = threads
+            .pointer("/pageInfo/hasNextPage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !more {
+            let v = serde_json::json!({"data": {"repository": {"pullRequest":
+                {"reviewThreads": {"nodes": all}}}}});
+            return Ok(unanswered_codex(&v, cutoff));
+        }
+        let cursor = threads
+            .pointer("/pageInfo/endCursor")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty() && after.as_deref() != Some(*c))
+            .ok_or_else(|| format!("#{n}: review threads go on, but without a new cursor"))?;
+        after = Some(cursor.to_string());
+    }
+    Err(format!(
+        "#{n}: more than {MAX_THREAD_PAGES} pages of review threads"
+    ))
 }
+
+/// At most this many pages of 100 review threads are read.
+const MAX_THREAD_PAGES: usize = 100;
 
 fn codex_stop(notes: &[CodexNote]) -> Option<String> {
     let newer: Vec<String> = notes
@@ -590,27 +639,24 @@ pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
         .map(|n| load_pr(o, &repo, *n))
         .collect::<Result<Vec<_>, _>>()?;
     let open: Vec<&Pr> = prs.iter().filter(|p| p.state == "OPEN").collect();
-    let mut branches: Vec<&str> = Vec::new();
-    for p in &open {
-        branches.push(&p.base);
-        branches.push(&p.head);
-    }
-    let fetched = if branches.is_empty() {
-        Ok(())
-    } else {
-        fetch(o, &branches)
-    };
     let mut rows = Vec::new();
     for p in &prs {
-        let conflict = match (&fetched, p.state.as_str()) {
-            (_, s) if s != "OPEN" => Conflict::Unknown(format!("the PR is {s}")),
-            (Err(e), _) => Conflict::Unknown(e.clone()),
-            (Ok(()), _) => merge_conflict(
-                o,
-                &o.checkout,
-                &format!("refs/remotes/origin/{}", p.base),
-                &format!("refs/remotes/origin/{}", p.head),
-            ),
+        // Each PR fetches its own two branches: one that cannot be fetched
+        // leaves the others' conflicts known.
+        let conflict = if p.state != "OPEN" {
+            Conflict::Unknown(format!("the PR is {}", p.state))
+        } else if p.fork {
+            Conflict::Unknown(FORK.into())
+        } else {
+            match fetch(o, &[&p.base, &p.head]) {
+                Err(e) => Conflict::Unknown(e),
+                Ok(()) => merge_conflict(
+                    o,
+                    &o.checkout,
+                    &format!("refs/remotes/origin/{}", p.base),
+                    &format!("refs/remotes/origin/{}", p.head),
+                ),
+            }
         };
         let codex = codex_notes(o, &repo, p.number, &p.last_commit_at)?;
         let mut blockers = Vec::new();
@@ -625,6 +671,7 @@ pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
         }
         match &conflict {
             Conflict::Code(f) => blockers.push(format!("conflict in code: {}", f.join(", "))),
+            Conflict::Unknown(e) if p.fork => blockers.push(e.clone()),
             Conflict::Unknown(e) if p.state == "OPEN" => {
                 blockers.push(format!("conflict unknown: {e}"))
             }
@@ -883,6 +930,9 @@ fn land_one(o: &Opts, repo: &str, n: u64) -> Result<(), String> {
     }
     if pr.draft {
         return Err("the PR is a draft".into());
+    }
+    if pr.fork {
+        return Err(FORK.into());
     }
     if pr.head.is_empty() || pr.base.is_empty() || pr.head_oid.is_empty() {
         return Err("gh gave no head or base".into());

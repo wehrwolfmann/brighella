@@ -45,6 +45,7 @@ pub mod jar_info;
 pub mod name_grade;
 pub mod package_watch;
 pub mod land;
+pub mod name_grade;
 pub mod palm;
 pub mod pkg_cache;
 pub mod playthrough;

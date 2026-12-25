@@ -2886,23 +2886,29 @@ each:
   files;
 - **Codex**: review threads started by `chatgpt-codex-connector` that are not
   resolved and that nobody else has answered, each marked newer or older
-  than the PR's last commit. A newer one is a stop for `--apply`;
+  than the PR's last commit, every page of threads read. A newer one is a
+  stop for `--apply`;
 - **files** shared with the other PRs (`CHANGELOG.md` not counted).
 
 Then the **order**: a PR whose base is another listed PR's branch comes after
 it; otherwise the one sharing fewer files with the others first, then the
 lower number. **Ready now** is the `--apply` line for the PRs that would not
-stop now (not a draft, CI not red, no conflict in code, no newer unanswered
-Codex note, not stacked on a PR that would stop). The conflicts are against
-the base as it is now: after the first merge a later PR may conflict where it
-did not.
+stop now (not a draft, not from a fork, CI not red, no conflict in code, no
+newer unanswered Codex note, not stacked on a PR that would stop). The
+conflicts are against the base as it is now: after the first merge a later
+PR may conflict where it did not.
+
+A PR from a fork (`isCrossRepository`) is left alone: its branch is not in
+`origin`, and a same-named branch there would be another one. Each PR
+fetches its own two branches, so one that cannot be fetched leaves the
+others' conflicts known.
 
 ### `--apply`: exactly the list, in its order
 
 Nothing outside the list is touched. For each PR:
 
-1. stop if it is not open, is a draft, or has an unanswered Codex note
-   newer than its last commit;
+1. stop if it is not open, is a draft, comes from a fork, or has an
+   unanswered Codex note newer than its last commit;
 2. `git fetch origin` of its base and head; the worktree of the checkout that
    holds its branch is used (it must be clean and at the PR's head), else a
    detached worktree of our own in `--work-dir` (default `~/build`), removed
@@ -2938,4 +2944,6 @@ The tests (`src/land/tests.rs`) run real git on a bare `origin` in
 repository and merges by squashing into it: the plan (green, red, conflict
 only in CHANGELOG, conflict in code, Codex unanswered, the order), the
 CHANGELOG union and merging, the stops on a conflict in code, on red CI and on
-an unanswered Codex note, and that a PR outside the list is not touched.
+an unanswered Codex note (also one on a later page of threads), on a PR from a
+fork (the others planned as usual), and that a PR outside the list is not
+touched.

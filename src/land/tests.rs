@@ -44,8 +44,8 @@ case "$1 $2" in
       *) ci='[]' ;;
     esac
     files=$($G diff --name-only "refs/heads/$base...refs/heads/$head" 2>/dev/null | sed 's/.*/{"path":"&"}/' | paste -sd, -)
-    printf '{"number":%s,"title":"PR %s","state":"%s","isDraft":false,"headRefName":"%s","baseRefName":"%s","headRefOid":"%s","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","statusCheckRollup":%s,"files":[%s],"commits":[{"committedDate":"2026-12-20T00:00:00Z"}]}\n' \
-      "$3" "$3" "$(cat "$P/state")" "$head" "$base" "$oid" "$ci" "$files" ;;
+    printf '{"number":%s,"title":"PR %s","state":"%s","isDraft":false,"headRefName":"%s","baseRefName":"%s","headRefOid":"%s","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","statusCheckRollup":%s,"files":[%s],"commits":[{"committedDate":"2026-12-20T00:00:00Z"}],"isCrossRepository":%s}\n' \
+      "$3" "$3" "$(cat "$P/state")" "$head" "$base" "$oid" "$ci" "$files" "$(cat "$P/fork" 2>/dev/null || echo false)" ;;
   "pr merge")
     P="$D/pr/$3"; head=$(cat "$P/head"); base=$(cat "$P/base")
     oid=$($G rev-parse "refs/heads/$head")
@@ -58,6 +58,7 @@ case "$1 $2" in
     echo MERGED > "$P/state" ;;
   "api graphql")
     f="$D/pr/$(num "$@")/threads.json"
+    case " $* " in *" after=c1 "*) f="$D/pr/$(num "$@")/threads2.json" ;; esac
     if [ -f "$f" ]; then cat "$f"; else echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}'; fi ;;
   *) echo "fake gh: $*" >&2; exit 1 ;;
 esac
@@ -314,6 +315,7 @@ fn pr_with(n: u64, head: &str, base: &str, files: &[&str]) -> Pr {
         ci: Ci::None,
         files: files.iter().map(|f| f.to_string()).collect(),
         last_commit_at: String::new(),
+        fork: false,
     }
 }
 
@@ -610,6 +612,79 @@ fn apply_stops_on_an_unanswered_codex_note() {
             assert!(why.contains("unanswered Codex"), "{why}");
             assert!(why.contains("Treat a bare filename"), "{why}");
         }
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(lab.head_of("p1"), before, "nothing pushed");
+    assert!(!lab.gh_log().contains("pr merge"));
+}
+
+// ---------------------------------------------------------------- forks, pages of threads
+
+#[test]
+fn forks_are_left_alone_and_the_others_still_known() {
+    let lab = Lab::new("fork");
+    lab.commit("p1", "main", &[("src/d.rs", "d1 p1\nd2\nd3\n".into())]);
+    lab.pr(1, "p1", "green");
+    // A PR from a fork: its branch is not in origin.
+    lab.pr(2, "feature", "green");
+    std::fs::write(lab.dir.join("pr/2/fork"), "true\n").unwrap();
+
+    let p = plan(&lab.opts(), &[]).unwrap();
+    let row = |n: u64| p.rows.iter().find(|r| r.pr.number == n).unwrap();
+    assert_eq!(row(1).conflict, Conflict::None, "{:?}", row(1).conflict);
+    assert_eq!(row(2).conflict, Conflict::Unknown(FORK.into()));
+    assert_eq!(row(2).blockers, [FORK.to_string()]);
+    assert_eq!(p.ready(), [1]);
+
+    let out = apply(&lab.opts(), &[2]).unwrap();
+    assert_eq!(out, [(2, Outcome::Stopped(FORK.into()))]);
+    assert!(!lab.gh_log().contains("pr merge"));
+}
+
+#[test]
+fn a_codex_note_on_a_later_page_of_threads_stops() {
+    let lab = Lab::new("codex-pages");
+    lab.commit(
+        "p1",
+        "main",
+        &[
+            (CHANGELOG, changelog(&["one"])),
+            ("src/b.rs", "b1 p1\nb2\nb3\n".into()),
+        ],
+    );
+    lab.pr(1, "p1", "green");
+    let page = |threads: &[String], next: Option<&str>| {
+        let info = match next {
+            Some(c) => format!(r#"{{"hasNextPage":true,"endCursor":"{c}"}}"#),
+            None => r#"{"hasNextPage":false,"endCursor":null}"#.into(),
+        };
+        format!(
+            r#"{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{info},"nodes":[{}]}}}}}}}}}}"#,
+            threads.join(",")
+        )
+    };
+    let answered = thread(
+        false,
+        "src/b.rs",
+        &[
+            (CODEX, "2026-12-24T00:00:00Z", "**x**"),
+            ("me", "2026-12-24T01:00:00Z", "ok"),
+        ],
+    );
+    let open = thread(false, "src/b.rs", &[(CODEX, "2026-12-24T00:00:00Z", NOTE)]);
+    std::fs::write(
+        lab.dir.join("pr/1/threads.json"),
+        page(&[answered], Some("c1")),
+    )
+    .unwrap();
+    std::fs::write(lab.dir.join("pr/1/threads2.json"), page(&[open], None)).unwrap();
+    let before = lab.head_of("p1");
+
+    let p = plan(&lab.opts(), &[1]).unwrap();
+    assert_eq!(p.rows[0].codex.len(), 1, "{:?}", p.rows[0].codex);
+    let out = apply(&lab.opts(), &[1]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => assert!(why.contains("Treat a bare filename"), "{why}"),
         o => panic!("{o:?}"),
     }
     assert_eq!(lab.head_of("p1"), before, "nothing pushed");
