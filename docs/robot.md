@@ -2667,6 +2667,10 @@ the others still report:
 * **Bugzilla** through `curl` and its REST API (`/rest/bug`,
   `/rest/bug/N/comment`): the bugs listed in `[[bugzilla]]`.
 
+Lists are read page by page (GitHub search up to its 1000 results, GitLab
+up to 20 pages of 100); a list with pages left over counts as a failed
+source, so its time stamp does not move past what it never saw.
+
 Without a config (`--config`, else `~/.config/brighella/upstream-status.toml`)
 only GitHub is asked. A commented example: `docs/upstream-status.example.toml`.
 
@@ -2693,7 +2697,10 @@ Every item lands in ONE group, the first that fits:
    not on the bot list, changes requested in a review, a changed title, a
    state the rules do not know (GitHub `LOCKED`, GitLab `locked`, an unknown
    Bugzilla status), a part of the item that could not be read (its notes,
-   its pipeline, its comments);
+   its pipeline, its comments), and a comment history read only in part
+   (the newest 10 comments and 10 reviews on GitHub, 20 notes on GitLab)
+   that starts after what was seen last time — a person may have answered
+   in the unread part;
 6. **unchanged**: only counted (`--all` lists them).
 
 They are printed in the order: answered, needs a look, rebase, CI red,

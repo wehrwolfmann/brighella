@@ -219,6 +219,11 @@ pub struct Item {
     pub odd: Vec<String>,
     /// A reviewer asked for changes and has not approved since.
     pub changes_requested: bool,
+    /// Only the newest part of its comments was read, and that part starts
+    /// here (the oldest comment read): anything older is unseen.
+    pub history_cut: Option<String>,
+    /// What was cut, for the reader ("comments: 10 of 25 read").
+    pub history_note: String,
     /// Listed in the config by hand (not found by a search): a closed one is
     /// reported even on the first run.
     #[serde(skip)]
@@ -226,6 +231,28 @@ pub struct Item {
 }
 
 impl Item {
+    /// A window of the newest `shown` of `total` comments, starting at
+    /// `oldest`: when it is cut, the item remembers the newest such start.
+    fn window(&mut self, what: &str, total: u64, shown: u64, oldest: Option<String>) {
+        if total <= shown {
+            return;
+        }
+        // Nothing read at all: everything is unseen.
+        let start = oldest.unwrap_or_else(|| "9999-12-31T23:59:59Z".into());
+        if self
+            .history_cut
+            .as_deref()
+            .is_none_or(|c| ts(&start) > ts(c))
+        {
+            self.history_cut = Some(start);
+        }
+        if !self.history_note.is_empty() {
+            self.history_note.push_str(", ");
+        }
+        self.history_note
+            .push_str(&format!("{what}: the newest {shown} of {total} read"));
+    }
+
     fn blank(key: String, kind: &'static str, reference: String) -> Item {
         Item {
             key,
@@ -248,6 +275,8 @@ impl Item {
             explicit: false,
             odd: Vec::new(),
             changes_requested: false,
+            history_cut: None,
+            history_note: String::new(),
         }
     }
 }
@@ -495,6 +524,18 @@ impl Judge {
             .filter(|a| !looks_like_bot(&a.who))
             .max_by(|a, b| ts(&a.at).cmp(ts(&b.at)))
             .map(|a| (*a).clone());
+        // Only the newest comments were read and they start after what we saw:
+        // a person's answer may be among the unread ones. Never "unchanged".
+        if human.is_none() {
+            if let Some(cut) = &item.history_cut {
+                if threshold.as_deref().is_none_or(|t| ts(cut) > t) {
+                    look.push(format!(
+                        "history truncated ({}): a person's answer may be among the older ones",
+                        item.history_note
+                    ));
+                }
+            }
+        }
         if item.changes_requested {
             look.push("changes requested in a review".into());
         }
@@ -679,6 +720,11 @@ fn run_once(prog: &str, args: &[String], timeout: Duration) -> Result<String, St
 
 // ---------------------------------------------------------------- GitHub
 
+/// Results per page of the GitHub search (in the query), and at most how many
+/// pages: the search gives at most 1000 results.
+pub const GITHUB_PER_PAGE: usize = 20;
+pub const GITHUB_MAX_PAGES: usize = 50;
+
 const GITHUB_QUERY: &str = r#"query($q: String!, $after: String) {
   search(query: $q, type: ISSUE, first: 20, after: $after) {
     pageInfo { hasNextPage endCursor }
@@ -792,6 +838,22 @@ pub fn github_item(n: &Value) -> Option<Item> {
     it.closed_at = s(n, &["closedAt"]);
     it.comments = n["comments"]["totalCount"].as_u64().unwrap_or(0)
         + n["reviews"]["totalCount"].as_u64().unwrap_or(0);
+    for (conn, at) in [("comments", "createdAt"), ("reviews", "submittedAt")] {
+        let nodes = n[conn]["nodes"].as_array();
+        let oldest = nodes
+            .into_iter()
+            .flatten()
+            .map(|c| ts(c[at].as_str().unwrap_or("")).to_string())
+            .filter(|t| !t.is_empty())
+            .min();
+        let shown = nodes.map_or(0, Vec::len) as u64;
+        it.window(
+            conn,
+            n[conn]["totalCount"].as_u64().unwrap_or(0),
+            shown,
+            oldest,
+        );
+    }
     it.activity = github_activity(&n["comments"]["nodes"], "createdAt");
     it.activity
         .extend(github_activity(&n["reviews"]["nodes"], "submittedAt"));
@@ -826,7 +888,7 @@ pub fn github_item(n: &Value) -> Option<Item> {
 
 fn github_search(r: &Runner, gh: &str, q: &str, src: &mut Source) -> Result<(), String> {
     let mut after: Option<String> = None;
-    for _page in 0..15 {
+    for _page in 0..GITHUB_MAX_PAGES {
         let mut args: Vec<String> = vec![
             "api".into(),
             "graphql".into(),
@@ -860,8 +922,15 @@ fn github_search(r: &Runner, gh: &str, q: &str, src: &mut Source) -> Result<(), 
             return Ok(());
         }
         after = search["pageInfo"]["endCursor"].as_str().map(str::to_string);
+        if after.is_none() {
+            return Err(format!("search «{q}»: more pages, but no cursor to them"));
+        }
     }
-    Ok(())
+    // Not the whole answer: the source must not count as read in full (its
+    // time stamp would move past what it never saw).
+    Err(format!(
+        "search «{q}»: more than {GITHUB_MAX_PAGES} pages of {GITHUB_PER_PAGE}; the rest is not read"
+    ))
 }
 
 fn fetch_github(cfg: &Config, r: &Runner, state: &State, login: &mut String) -> Source {
@@ -978,6 +1047,42 @@ fn gitlab_notes(notes: &Value) -> Vec<Activity> {
         .collect()
 }
 
+/// Merge requests per page of a GitLab list, and at most how many pages.
+pub const GITLAB_PER_PAGE: usize = 100;
+pub const GITLAB_MAX_PAGES: usize = 20;
+/// The newest notes read of a merge request.
+pub const GITLAB_NOTES: usize = 20;
+
+/// Every page of a GitLab list (`page=1, 2, …` until a page is not full).
+/// On an error, or when pages remain after the last one allowed, gives what
+/// was read and why it is not the whole list.
+fn gitlab_list(
+    glab: &dyn Fn(String) -> Result<Value, String>,
+    endpoint: &str,
+) -> Result<Vec<Value>, (Vec<Value>, String)> {
+    let mut all = Vec::new();
+    for page in 1..=GITLAB_MAX_PAGES {
+        let v = match glab(format!("{endpoint}&per_page={GITLAB_PER_PAGE}&page={page}")) {
+            Ok(v) => v,
+            Err(e) => return Err((all, e)),
+        };
+        let Value::Array(a) = v else {
+            return Err((all, format!("page {page} of {endpoint} is not a list")));
+        };
+        let full = a.len() >= GITLAB_PER_PAGE;
+        all.extend(a);
+        if !full {
+            return Ok(all);
+        }
+    }
+    Err((
+        all,
+        format!(
+            "{endpoint}: more than {GITLAB_MAX_PAGES} pages of {GITLAB_PER_PAGE}; the rest is not read"
+        ),
+    ))
+}
+
 fn fetch_gitlab_host(
     cfg: &Config,
     r: &Runner,
@@ -996,28 +1101,33 @@ fn fetch_gitlab_host(
     };
     let mut raw: Vec<(Value, bool)> = Vec::new();
     if list {
-        match glab("merge_requests?scope=created_by_me&state=opened&per_page=100".into()) {
-            Ok(Value::Array(a)) => raw.extend(a.into_iter().map(|m| (m, false))),
-            Ok(_) => src.errors.push(format!(
-                "glab {host}: the list of merge requests is not a list"
-            )),
-            Err(e) => {
-                src.errors.push(e);
-                return src;
+        match gitlab_list(&glab, "merge_requests?scope=created_by_me&state=opened") {
+            Ok(a) => raw.extend(a.into_iter().map(|m| (m, false))),
+            Err((part, e)) => {
+                // What was read is still shown; the source counts as failed
+                // (its old records kept, its time stamp not moved).
+                raw.extend(part.into_iter().map(|m| (m, false)));
+                src.errors.push(format!("glab {host}: {e}"));
+                if raw.is_empty() {
+                    return src;
+                }
             }
         }
         if let Some(day) = state.since(&prefix) {
-            match glab(format!(
-                "merge_requests?scope=created_by_me&state=all&updated_after={day}&per_page=100"
-            )) {
-                Ok(Value::Array(a)) => raw.extend(
-                    a.into_iter()
-                        .filter(|m| m["state"].as_str() != Some("opened"))
-                        .map(|m| (m, false)),
-                ),
-                Ok(_) => {}
-                Err(e) => src.errors.push(e),
-            }
+            let since = format!("merge_requests?scope=created_by_me&state=all&updated_after={day}");
+            let closed = match gitlab_list(&glab, &since) {
+                Ok(a) => a,
+                Err((part, e)) => {
+                    src.errors.push(format!("glab {host}: {e}"));
+                    part
+                }
+            };
+            raw.extend(
+                closed
+                    .into_iter()
+                    .filter(|m| m["state"].as_str() != Some("opened"))
+                    .map(|m| (m, false)),
+            );
         }
     }
     for (project, iid) in explicit {
@@ -1060,8 +1170,23 @@ fn fetch_gitlab_host(
                 }
             }
             if it.comments > 0 {
-                match glab(format!("projects/{pid}/merge_requests/{iid}/notes?sort=desc&order_by=created_at&per_page=20")) {
-                    Ok(n) => it.activity = gitlab_notes(&n),
+                match glab(format!("projects/{pid}/merge_requests/{iid}/notes?sort=desc&order_by=created_at&per_page={GITLAB_NOTES}")) {
+                    Ok(n) => {
+                        it.activity = gitlab_notes(&n);
+                        // A full page of the newest notes: older ones are unread.
+                        let read = n.as_array().map_or(0, Vec::len);
+                        if read >= GITLAB_NOTES {
+                            let oldest = n
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|x| ts(x["created_at"].as_str().unwrap_or("")).to_string())
+                                .filter(|t| !t.is_empty())
+                                .min();
+                            let shown = it.activity.len() as u64;
+                            it.window("notes", it.comments.max(shown + 1), shown, oldest);
+                        }
+                    }
                     Err(e) => it.odd.push(format!("its notes unreadable: {e}")),
                 }
             }
@@ -1937,6 +2062,141 @@ mod tests {
                 .group,
             Group::Done,
             "opened and merged between two looks"
+        );
+    }
+
+    /// A PR with `total` comments of which the newest bot comments are read,
+    /// one a second from `start` on.
+    fn pr_with_window(total: u64, read: usize, start: &str) -> Value {
+        let nodes: Vec<String> = (0..read)
+            .map(|i| {
+                format!(
+                    r#"{{"author":{{"__typename":"User","login":"deepin-ci-robot"}},"createdAt":"{start}:{i:02}Z","body":"ci {i}"}}"#
+                )
+            })
+            .collect();
+        let j = GH_PR_HUMAN
+            .replace(
+                r#""comments":{"totalCount":2,"nodes":[{"author":{"__typename":"User","login":"me"},"createdAt":"2026-12-20T07:00:00Z","body":"ping"},
+        {"author":{"__typename":"User","login":"hypengw"},"createdAt":"2026-12-24T07:58:00Z","body":"need to rebase."}]}"#,
+                &format!(r#""comments":{{"totalCount":{total},"nodes":[{}]}}"#, nodes.join(",")),
+            );
+        serde_json::from_str(&j).unwrap()
+    }
+
+    #[test]
+    fn a_cut_comment_history_is_never_unchanged() {
+        let j = judge();
+        // 25 comments since the last look, only the newest 10 (bots) read.
+        let it = github_item(&pr_with_window(25, 10, "2026-12-22T10:00")).unwrap();
+        assert_eq!(it.comments, 25);
+        let p = seen("open", "2026-12-20T00:00:00Z");
+        let v = j.classify(&it, Some(&p), None).unwrap();
+        assert_eq!(v.group, Group::Look, "{v:?}");
+        assert!(v.look[0].starts_with("history truncated (comments: the newest 10 of 25 read)"));
+        // The window reaches back past what was seen: nothing is unread.
+        let p = seen("open", "2026-12-22T10:00:05Z");
+        assert_eq!(
+            j.classify(&it, Some(&p), None).unwrap().group,
+            Group::Unchanged
+        );
+        // Not cut at all.
+        let it = github_item(&pr_with_window(10, 10, "2026-12-22T10:00")).unwrap();
+        let p = seen("open", "2026-12-20T00:00:00Z");
+        assert_eq!(
+            j.classify(&it, Some(&p), None).unwrap().group,
+            Group::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_github_search_that_does_not_end_is_not_complete() {
+        let f = Fake::new("gh-pages");
+        let page = f.file(
+            "page.json",
+            &format!(
+                r#"{{"data":{{"search":{{"pageInfo":{{"hasNextPage":true,"endCursor":"c"}},"nodes":[{GH_ISSUE}]}}}}}}"#
+            ),
+        );
+        let gh = f.script(
+            "gh",
+            &format!("case \"$*\" in\n  'api user'*) echo me ;;\n  *) cat '{page}' ;;\nesac"),
+        );
+        let cfg = f.config(&gh, "false", "false", "");
+        let mut old = State::default();
+        old.checked
+            .insert("github:".into(), "2026-12-20T00:00:00Z".into());
+        old.items.insert("github:x/y#1".into(), seen("open", ""));
+        let (r, s, text) = run(&cfg, &old);
+        assert!(
+            text.contains("! GitHub: search «author:me is:open -user:me»: more than 50 pages"),
+            "{text}"
+        );
+        assert_eq!(
+            group_of(&r, "a/b#7"),
+            Some(Group::Unchanged),
+            "what was read is shown"
+        );
+        assert_eq!(
+            s.checked.get("github:").map(String::as_str),
+            Some("2026-12-20T00:00:00Z"),
+            "the time stamp does not move past what was never read"
+        );
+        assert!(s.items.contains_key("github:x/y#1"), "old records kept");
+    }
+
+    fn mr_page(from: usize, n: usize) -> String {
+        let v: Vec<String> = (from..from + n)
+            .map(|i| {
+                format!(
+                    r#"{{"project_id":5,"iid":{i},"title":"MR {i}","web_url":"https://h/p/-/merge_requests/{i}","state":"opened","updated_at":"2026-12-24T10:00:00Z","user_notes_count":0,"has_conflicts":false,"head_pipeline":null,"target_branch":"main","author":{{"username":"me"}},"references":{{"full":"g/p!{i}"}}}}"#
+                )
+            })
+            .collect();
+        format!("[{}]", v.join(","))
+    }
+
+    #[test]
+    fn gitlab_lists_are_read_page_by_page() {
+        let f = Fake::new("gl-pages");
+        let p1 = f.file("p1.json", &mr_page(1, GITLAB_PER_PAGE));
+        let p2 = f.file("p2.json", &mr_page(1000, 1));
+        let glab = f.script(
+            "glab",
+            &format!("case \"$*\" in\n  *'&page=2') cat '{p2}' ;;\n  *) cat '{p1}' ;;\nesac"),
+        );
+        let cfg = f.config(
+            "false",
+            &glab,
+            "false",
+            "[github]\nenabled = false\n[gitlab]\nhosts = [\"h\"]\n",
+        );
+        let (r, s, text) = run(&cfg, &State::default());
+        assert_eq!(r.sources[0].items, GITLAB_PER_PAGE + 1, "{text}");
+        assert!(r.sources[0].errors.is_empty(), "{text}");
+        assert_eq!(
+            s.checked.get("gitlab:h/").map(String::as_str),
+            Some("2026-12-21T00:00:00Z")
+        );
+        // A list that never ends: read up to the limit, the source not complete.
+        let glab = f.script("glab", &format!("cat '{p1}'"));
+        let cfg = f.config(
+            "false",
+            &glab,
+            "false",
+            "[github]\nenabled = false\n[gitlab]\nhosts = [\"h\"]\n",
+        );
+        let mut old = State::default();
+        old.checked
+            .insert("gitlab:h/".into(), "2026-12-20T00:00:00Z".into());
+        let (_, s, text) = run(&cfg, &old);
+        assert!(
+            text.contains("more than 20 pages of 100; the rest is not read"),
+            "{text}"
+        );
+        assert_eq!(
+            s.checked.get("gitlab:h/").map(String::as_str),
+            Some("2026-12-20T00:00:00Z")
         );
     }
 
