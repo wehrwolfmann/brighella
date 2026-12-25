@@ -88,6 +88,7 @@ The first rule that holds:
 | `committed` | commits on top of the base, no changed or untracked files, nothing runs |
 | `editing`   | a file changed less than `idle_minutes` ago (a fresh checkout counts too) |
 | `idle`      | changes nobody touched for `idle_minutes`: waiting for something, or stuck |
+| `unknown-base` | no changes, but the base is unknown in this copy (not fetched, misspelt; AHEAD is `?`): whether anything is on top of it cannot be told, so it is neither `clean` nor `committed` |
 | `clean`     | nothing on top of the base, nothing changed |
 
 `committed` is the closest a copy gets to "done" by these signs; the last

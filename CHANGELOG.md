@@ -68,8 +68,8 @@
   jobs (running and queued), cargo, rustc, linkers, podman, qemu and test
   binaries, each tied to the copy it runs in by its working directory; load
   per core, `Tctl` and available memory. A state from honest signs only
-  (`testing`, `building`, `queued`, `committed`, `editing`, `idle`, `clean`…),
-  `--json` for programs.
+  (`testing`, `building`, `queued`, `committed`, `editing`, `idle`,
+  `unknown-base`, `clean`…), `--json` for programs.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
   that no longer replays is recorded again from the same events with the
   midp-rt under test (`replay --hashes-out`); the new file replaces it only

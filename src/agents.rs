@@ -33,6 +33,7 @@
 //! | `committed` | commits on top of the base, no changes, nothing runs         |
 //! | `editing`   | a file changed less than `idle_minutes` ago (a checkout too)|
 //! | `idle`      | changes nobody touched for `idle_minutes`: waiting or stuck  |
+//! | `unknown-base` | no changes, but the base is unknown here: AHEAD is `?`     |
 //! | `clean`     | nothing on top of the base                                   |
 //!
 //! The config (`--config FILE`, default
@@ -623,6 +624,7 @@ pub enum State {
     Editing,
     Committed,
     Idle,
+    UnknownBase,
     Clean,
     Missing,
 }
@@ -637,6 +639,7 @@ impl State {
             State::Editing => "editing",
             State::Committed => "committed",
             State::Idle => "idle",
+            State::UnknownBase => "unknown-base",
             State::Clean => "clean",
             State::Missing => "missing",
         }
@@ -879,15 +882,18 @@ pub fn state_of(c: &Copy, jobs: &[&Job], idle_minutes: u64) -> State {
         return State::Missing;
     }
     let changes = c.dirty + c.untracked;
-    let ahead = c.ahead.unwrap_or(0);
     // Only file changes count as editing: a commit alone is not.
     let file_quiet = c.file_quiet_minutes.unwrap_or(u64::MAX);
-    if changes == 0 && ahead > 0 {
+    if changes == 0 && c.ahead.is_some_and(|a| a > 0) {
         State::Committed
     } else if file_quiet < idle_minutes {
         State::Editing
     } else if changes > 0 {
         State::Idle
+    } else if c.ahead.is_none() {
+        // The base is unknown here (not fetched, misspelt): whether anything
+        // is on top of it cannot be told, so neither clean nor committed.
+        State::UnknownBase
     } else {
         State::Clean
     }
@@ -1590,6 +1596,31 @@ mod tests {
         );
         assert_eq!((m.ahead, m.pushed), (Some(0), Pushed::Yes));
         assert_eq!(state_of(&m, &[], 15), State::Clean);
+
+        // a base git does not know here: nothing can be said about what is on
+        // top of it, so the quiet, unchanged copy is neither clean nor committed
+        let u = inspect(
+            &cfg,
+            "x",
+            "no-such-base",
+            &main,
+            Some("main".into()),
+            String::new(),
+            now + 3600,
+        );
+        assert_eq!(u.ahead, None);
+        assert_eq!(state_of(&u, &[], 15), State::UnknownBase);
+        let wu = inspect(
+            &cfg,
+            "x",
+            "no-such-base",
+            &p,
+            Some("steps/x".into()),
+            String::new(),
+            now + 3600,
+        );
+        assert_eq!((wu.ahead, wu.dirty, wu.untracked), (None, 0, 0));
+        assert_eq!(state_of(&wu, &[], 15), State::UnknownBase);
 
         // target/ and nested checkouts are not walked
         let old = SystemTime::now() - std::time::Duration::from_secs(7200);
