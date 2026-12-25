@@ -40,6 +40,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "codex-review", reach: Brighella, run: crate::codex_review::main, usage: "codex-review [--repo OWNER/REPO]… [--json]" },
     Command { name: "edge-check", reach: AllRobots, run: crate::palm::main, usage: "edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]" },
     Command { name: "grade", reach: Brighella, run: crate::name_grade::main, usage: "grade (metrics|truth|twin|map|corpus-sum|…) … (see brighella grade --help)" },
+    Command { name: "inbox", reach: Brighella, run: crate::inbox::main, usage: "inbox [--owner LOGIN] [--repo OWNER/REPO]… [--config FILE] [--quiet-days N] [--json] (see docs/inbox.md)" },
     Command { name: "j2me-check", reach: Brighella, run: crate::j2me::main, usage: "j2me-check [--config FILE] [--scout JAR…] (see docs/robot.md)" },
     Command { name: "jar-info", reach: Brighella, run: crate::jar_info::main, usage: "jar-info [--reindex] [--json] [--summary] [--arlecchino BIN | --no-arlecchino] NAME_OR_PATH… (see docs/jar-info.md)" },
     Command { name: "land", reach: Brighella, run: crate::land::main, usage: "land --plan [--repo OWNER/REPO] [PR…] | --apply N,N,…" },

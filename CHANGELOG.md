@@ -25,6 +25,18 @@
   own commit there stops); merged PRs are read in full (a list that
   may be cut stops). A merge counts only when GitHub shows the PR MERGED,
   whatever `gh` exited with.
+- `brighella inbox`: what people wait for from us in our own repositories,
+  read from the open issues and pull requests themselves over all time, not
+  from notifications (a question in arlecchino#1 was missed that way). Every
+  repository of the owner that is no fork and not archived, or the list of
+  `~/.config/brighella/inbox.toml`. Groups: waiting for our answer (the last
+  word of a person is not ours, with the days), new contributors, we
+  promised and went quiet (our last word holds `will`/`I'll`/`after`/
+  `посмотрю`/… and nothing for 7 days), people's pull requests that need
+  help (red CI, CI waiting for approval, a conflict), and the rest as one
+  line of counts. Bots and our own actions are not people. Every list page
+  by page; a repository that fails is named and the others report; the last
+  line counts what was checked; `--json`. Reading only.
 - Codex review notes on #34–#54 checked on main and the real ones fixed:
   `notifications` reads a PR's review comments always (a reply in an old
   thread was missed); `machine-health` and `load-watch` take an unread

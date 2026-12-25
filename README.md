@@ -104,6 +104,8 @@ package update (`brighella package-watch`) is in
 [docs/package-watch.md](docs/package-watch.md).
 Checking that changes merged into other projects are still in their branches,
 and work there, is in [docs/upstream-main.md](docs/upstream-main.md).
+What people wait for from us in our own repositories (`brighella inbox`) is
+in [docs/inbox.md](docs/inbox.md).
 
 ## License
 
