@@ -35,6 +35,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("jar-info") {
         std::process::exit(brighella::jar_info::main(&args[1..]));
     }
+    // A stack of our own pull requests: a plan, or rebase-CI-merge of a given list.
+    if args.first().map(String::as_str) == Some("land") {
+        std::process::exit(brighella::land::main(&args[1..]));
+    }
     // An automatic player of J2ME games (Go-Explore on a port, or on the original).
     if args.first().map(String::as_str) == Some("autoplay") {
         std::process::exit(brighella::autoplay::main(&args[1..]));
@@ -73,6 +77,7 @@ fn main() {
         eprintln!("       brighella upstream-main --config FILE [--only NAME] [--build] [--json]");
         eprintln!("       brighella jar-info [--reindex] [--json] [--summary] NAME_OR_PATH… (see docs/jar-info.md)");
         eprintln!("       brighella package-watch [--config FILE] [--force NAME] [--updates FILE|-] [--json] (see docs/package-watch.md)");
+        eprintln!("       brighella land --plan [--repo OWNER/REPO] [PR…] | --apply N,N,…");
         std::process::exit(2);
     };
     let exe = Path::new(&window)

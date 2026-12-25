@@ -29,6 +29,8 @@
 //! Apart from all that, `<robot> upstream-status` sums up our pull
 //! requests and bugs in other projects ([`upstream_status`]).
 //! `<robot> jar-info` finds and identifies our J2ME jars ([`jar_info`]).
+//! `brighella land` readies and merges a stack of our own pull requests
+//! ([`land`]).
 
 pub mod agents;
 pub mod app;
@@ -42,6 +44,7 @@ pub mod j2me_suite;
 pub mod jar_info;
 pub mod name_grade;
 pub mod package_watch;
+pub mod land;
 pub mod palm;
 pub mod pkg_cache;
 pub mod playthrough;

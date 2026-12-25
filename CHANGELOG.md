@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `land`: a stack of our own pull requests. `--plan` only looks: CI,
+  mergeable, the conflict with the current base found locally (`git
+  merge-tree`; only `CHANGELOG.md` or in code, with the files), Codex notes
+  nobody answered, and an order to merge in (a stacked PR after its base,
+  fewer shared files first). `--apply 32,34,35` takes exactly that list in
+  that order: rebase on the fresh base (a `CHANGELOG.md`-only conflict keeps
+  both sides, any other stops), `--force-with-lease` push, wait for the CI,
+  stop on red or on an unanswered Codex note newer than the last commit,
+  `gh pr merge --squash --delete-branch`, wait for the next one's mergeable.
 - `[stand] vm`: `uefi = true` in a machine's description boots it with the
   OVMF firmware from a per-run copy of its variable store (`ovmf-vars.fd`
   of the machine's folder, or the firmware's empty one): installed
