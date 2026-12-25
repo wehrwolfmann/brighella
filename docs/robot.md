@@ -2488,6 +2488,34 @@ samples = ["~/…/a.mp3", "~/…/b.amr"]
   (`SKIP` when the check itself is already red).
   `[[suite]] name = "midp-rt-fresh"  kind = "midp-rt-fresh"` turns it on.
 
+* `tool-parity`: a tool rewritten (Arlecchino's Python scripts as Rust
+  subcommands, an old build against a new one) must give what the old one
+  gave on the same real inputs. The old tool's outputs are taken once,
+  before it goes: a folder per case under `golden`, with `stdout.txt`,
+  `stderr.txt`, `exit.txt` (`exit N`) and every file the run wrote. Each
+  `[[suite.case]]` runs its `argv` in an empty folder `{out}` (`{golden}` is
+  the golden root, the suite's placeholders as for `command`), saves the
+  same three files, and every file of the golden case must be in `{out}`
+  and equal — byte for byte, or with `compare = "numbers"` the text
+  between numbers equal and every number within `tolerance` (default 0);
+  a file in `{out}` that the golden has not is a difference too. Its
+  built-in control spoils each matching case's golden (one byte of its
+  first non-empty file, or its first number moved past the tolerance) and
+  requires the comparison to reject it, else `BLIND`.
+
+  ```toml
+  [[suite]]
+  name = "arl-tools-parity"
+  kind = "tool-parity"
+  golden = "~/build/py2rust-arl/golden"
+  [[suite.case]]
+  name = "unstub21"            # golden/unstub21/{stdout,stderr,exit}.txt, GOF2.unpacked.exe, …
+  argv = ["{arlecchino}", "unstub21", "~/…/GOF2.exe", "GOF2.unpacked.exe", "0x25eaec", "0x308", "0x27ed3fa9"]
+  [[suite.case]]
+  name = "ios-names-elven"     # an input of the golden itself: {golden}/ios-elven/out
+  argv = ["{arlecchino}", "twin", "ios", "names", "{golden}/ios-elven/out", "~/…/names.map", "{out}/names.map"]
+  ```
+
 **Every check can fail.** A check that cannot fail proves nothing, so each
 suite carries negative controls — the same check on a spoiled input, which
 must come out FAILED, or the suite is `BLIND` (a failure):

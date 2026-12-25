@@ -28,6 +28,9 @@
 //! * **midp-rt-fresh** — the reference midp-rt is the current build of
 //!   Arlecchino's tree: the same bytes as `midp-rt/build/midp-rt.jar`, and
 //!   that build no older than its sources.
+//! * **tool-parity** — a rewritten tool against what the old one gave on the
+//!   same real inputs (`golden`, a folder per `[[suite.case]]`): every output
+//!   file byte for byte or by numbers (see [`crate::j2me_parity`]).
 //!
 //! **A check that cannot fail proves nothing.** Every suite can carry
 //! `[[suite.control]]`s: the same check on a spoiled input (a stale runtime, a
@@ -54,7 +57,8 @@ use crate::j2me::{expand, quiet_env, Config, Runner, StepEnd};
 #[serde(deny_unknown_fields)]
 pub struct Suite {
     pub name: String,
-    /// `cargo-test`, `replay-list`, `wine-media`, `command` or `midp-rt-fresh`.
+    /// `cargo-test`, `replay-list`, `wine-media`, `command`, `midp-rt-fresh`
+    /// or `tool-parity`.
     pub kind: String,
     /// The tools of this suite, instead of `[tools]` (a checkout under test).
     #[serde(default)]
@@ -113,6 +117,12 @@ pub struct Suite {
     /// Negative controls: the check on a spoiled input must fail.
     #[serde(default, rename = "control")]
     pub controls: Vec<Control>,
+    /// tool-parity: the reference outputs (a folder per case) and the cases
+    /// (see [`crate::j2me_parity`]).
+    #[serde(default)]
+    pub golden: Option<String>,
+    #[serde(default, rename = "case")]
+    pub cases: Vec<crate::j2me_parity::Case>,
 }
 
 /// A number read from a command's output: the first number after `after`
@@ -295,8 +305,9 @@ impl Suite {
             }
             "command" => Ok(()),
             "midp-rt-fresh" => Ok(()),
+            "tool-parity" => crate::j2me_parity::validate(&self.name, &self.golden, &self.cases),
             k => Err(format!(
-                "suite {}: unknown kind {k} (cargo-test, replay-list, wine-media, command, midp-rt-fresh)",
+                "suite {}: unknown kind {k} (cargo-test, replay-list, wine-media, command, midp-rt-fresh, tool-parity)",
                 self.name
             )),
         }?;
@@ -458,6 +469,23 @@ pub fn run(
             "replay-list" => rows.extend(replay_list(cfg, s, &r, &dir, update_recordings)?),
             "command" => rows.push(command(s, &r, &dir, &vars)),
             "midp-rt-fresh" => rows.extend(midp_rt_fresh(cfg, s, &dir)),
+            "tool-parity" => rows.extend(
+                crate::j2me_parity::run(
+                    s.golden.as_deref().unwrap_or(""),
+                    &s.cases,
+                    &r.env,
+                    r.timeout,
+                    &dir,
+                    &vars,
+                )
+                .into_iter()
+                .map(|(what, verdict, detail)| Row {
+                    suite: s.name.clone(),
+                    what,
+                    verdict,
+                    detail,
+                }),
+            ),
             _ => rows.extend(wine_media(cfg, s, &r, &dir)),
         }
         rows.extend(controls(s, &r, &dir, &vars));
