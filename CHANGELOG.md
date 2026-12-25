@@ -33,7 +33,8 @@
   word of a person is not ours, with the days), new contributors, we
   promised and went quiet (our last word holds `will`/`I'll`/`after`/
   `посмотрю`/… and nothing for 7 days), people's pull requests that need
-  help (red CI, CI waiting for approval, a conflict), and the rest as one
+  help (red CI, CI waiting for approval, a conflict, a merge state GitHub
+  has not computed yet), and the rest as one
   line of counts. Bots and our own actions are not people. Every list page
   by page; a repository that fails is named and the others report; the last
   line counts what was checked; `--json`. Reading only.

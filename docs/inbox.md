@@ -42,7 +42,9 @@ An item can be in several groups.
 4. **People's pull requests that need help** — not ours and not a bot's,
    with red CI (a failed, timed out or cancelled check run, a failed
    status), CI waiting for our approval to run (`action_required`, the first
-   pull request from a fork), or a conflict with the base.
+   pull request from a fork), a conflict with the base, or a merge state
+   GitHub has not computed yet (`unknown`: shown to check, never taken for
+   clean).
 5. **The rest open** — one line: answered by us last, ours, of bots.
 
 Bots (user type `Bot`, `[bot]`, `-bot`, `-robot`, the `bots` of the config)

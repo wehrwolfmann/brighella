@@ -20,7 +20,8 @@
 //!    something (`will`, `I'll`, `after`, `once`, `soon`, `посмотрю`,
 //!    `сделаю`, …) and nothing happened for `quiet_days` (7) or more: check.
 //! 4. **People's pull requests that need help** — red CI (or CI waiting for
-//!    our approval to run) or a conflict with the base.
+//!    our approval to run), a conflict with the base, or a merge state GitHub
+//!    has not computed yet (unknown is never taken for clean).
 //! 5. **The rest** of what is open, one line with counts.
 //!
 //! An item can be in more than one group. A repository that cannot be read
@@ -357,6 +358,9 @@ pub fn help_of(pull: &Value, checks: &Value, status: &Value) -> Vec<String> {
         || pull["mergeable_state"].as_str() == Some("dirty")
     {
         out.push("conflict with the base".to_string());
+    } else if pull["mergeable"].is_null() || pull["mergeable_state"].as_str() == Some("unknown") {
+        // GitHub computes it in the background: unknown is no clean bill.
+        out.push("merge state unknown (GitHub is still computing it): check".to_string());
     }
     out
 }
@@ -982,7 +986,14 @@ mod tests {
             &json!({"statuses": []})
         )
         .is_empty());
-        assert!(help_of(&json!({"mergeable": null}), &green, &json!({})).is_empty());
+        // GitHub still computing mergeability is no clean bill.
+        let unknown = ["merge state unknown (GitHub is still computing it): check"];
+        assert_eq!(
+            help_of(&json!({"mergeable": null}), &green, &json!({})),
+            unknown
+        );
+        let state = json!({"mergeable": true, "mergeable_state": "unknown"});
+        assert_eq!(help_of(&state, &green, &json!({})), unknown);
     }
 
     // ------------------------------------------------ against a fake gh

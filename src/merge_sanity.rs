@@ -204,19 +204,34 @@ fn prose(path: &str, lines: &[(usize, &str)], whole_block: bool) -> Vec<Finding>
     out
 }
 
-/// The prose of a Markdown file outside its code fences.
+/// A code fence line: its character (`` ` `` or `~`) and length (3 or more).
+fn fence_of(l: &str) -> Option<(char, usize)> {
+    let t = l.trim_start();
+    let c = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let n = t.chars().take_while(|x| *x == c).count();
+    (n >= 3).then_some((c, n))
+}
+
+/// The prose of a Markdown file outside its code fences (``` and ~~~; a
+/// fence closes with its own character, at least as long, and nothing else).
 pub fn markdown(path: &str, text: &str) -> Vec<Finding> {
     let mut lines = Vec::new();
-    let mut fence = false;
+    let mut fence: Option<(char, usize)> = None;
     for (i, l) in text.lines().enumerate() {
-        if l.trim_start().starts_with("```") {
-            fence = !fence;
+        if let Some((c, n)) = fence_of(l) {
+            match fence {
+                None => fence = Some((c, n)),
+                Some((open, len)) if c == open && n >= len && l.trim()[n..].is_empty() => {
+                    fence = None
+                }
+                Some(_) => {}
+            }
             lines.push((i + 1, ""));
             continue;
         }
         // A heading is a separator: two sections may have the same one.
         let heading = l.trim_start().starts_with('#');
-        lines.push((i + 1, if fence || heading { "" } else { l }));
+        lines.push((i + 1, if fence.is_some() || heading { "" } else { l }));
     }
     prose(path, &lines, false)
 }
@@ -591,6 +606,14 @@ mod tests {
         // Code fences are left alone.
         let fenced = format!("```\n{line}\n{line}\n```\n");
         assert!(check_file("docs/a.md", &fenced).is_empty());
+        // Tilde fences too, and a fence closes only with its own kind, as long.
+        let tilde = format!("~~~ sh\n{line}\n{line}\n~~~\n");
+        assert!(check_file("docs/a.md", &tilde).is_empty());
+        let mixed = format!("````\n{line}\n```\n~~~\n{line}\n````\n\n{line}\n{line}\n");
+        assert_eq!(
+            kinds(&check_file("docs/a.md", &mixed)),
+            [(9, "repeated-line")]
+        );
         // Two sections with the same heading (notes of two days) are no repeat.
         let h = "### Checked (2026-06-11, the daemon 0.1.8 alive, Razer Vortex renders)";
         let text = format!("{h}\n\n- one\n\n{h}\n\n- two\n");
