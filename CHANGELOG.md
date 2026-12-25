@@ -21,7 +21,8 @@
   (patch-id, as after our own rebase); otherwise `@codex review` is asked
   once and its review of the head waited for. A stacked commit matched by
   headline and date must have the same patch-id (`--verbatim`: whitespace
-  counts), else the stack stops; merged PRs are read in full (a list that
+  counts), else the stack stops; so must every commit before the cut (an
+  own commit there stops); merged PRs are read in full (a list that
   may be cut stops). A merge counts only when GitHub shows the PR MERGED,
   whatever `gh` exited with.
 - Codex review notes on #34–#54 checked on main and the real ones fixed:

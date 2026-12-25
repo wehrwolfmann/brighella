@@ -862,6 +862,9 @@ const STACK_FIELDS: &str = "number,state,headRefName,baseRefName,headRefOid,comm
 /// Two different changes that look alike would otherwise make a commit of
 /// this PR the old base, and `rebase --onto` would drop it without a word;
 /// so a hint not confirmed is an error, not a guess.
+/// And the cut is made only when every commit before it is the merged
+/// PR's too (by id or confirmed patch): one of this PR's own earlier in
+/// the list would be dropped with them.
 pub fn stack_on(
     pr: &Pr,
     candidates: &[Value],
@@ -907,6 +910,25 @@ pub fn stack_on(
         let Some(i) = found else {
             continue;
         };
+        // Everything up to the cut must be the merged PR's: a commit of this
+        // PR's own before it would be dropped by `rebase --onto`.
+        for m in &pr.commits[..i] {
+            let short = |s: &str| s.chars().take(10).collect::<String>();
+            let mine = match theirs.iter().find(|t| t.same(m)) {
+                None => false,
+                Some(t) if t.oid == m.oid => true,
+                Some(t) => same_patch(&t.oid, &m.oid).unwrap_or(false),
+            };
+            if !mine {
+                return Err(format!(
+                    "commit {} of #{} \"{}\" comes before merged #{n}'s commits but is not one of them: cutting at {} would drop it",
+                    short(&m.oid),
+                    pr.number,
+                    m.headline,
+                    short(&pr.commits[i].oid)
+                ));
+            }
+        }
         if i + 1 >= pr.commits.len() {
             return Err(format!(
                 "every commit of #{} is in merged #{n} already: nothing of its own to land",

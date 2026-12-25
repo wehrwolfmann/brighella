@@ -1518,3 +1518,72 @@ fn a_pr_line_shaped_like_a_conflict_marker_stops_the_union() {
     let p = plan(&lab.opts(), &[1]).unwrap();
     assert_eq!(p.rows[0].conflict, Conflict::Code(vec![CHANGELOG.into()]));
 }
+
+// ---------------------------------------------------------------- an own commit before the merged ones
+
+#[test]
+fn stack_on_will_not_cut_past_an_own_commit() {
+    let c = |oid: &str, h: &str, at: &str| CommitInfo {
+        oid: oid.into(),
+        headline: h.into(),
+        authored: at.into(),
+    };
+    let merged = serde_json::json!([{"number": 8, "state": "MERGED", "baseRefName": "main",
+        "headRefOid": "r2", "commits": [
+            {"oid": "r1", "messageHeadline": "base one", "authoredDate": "t1"},
+            {"oid": "r2", "messageHeadline": "base two", "authoredDate": "t2"}]}]);
+    let mut alike = |_: &str, _: &str| Ok(true);
+    let mut pr = pr_with(9, "n", "main", &[]);
+    pr.commits = vec![
+        c("e0", "mine first", "t0"),
+        c("o1", "base one", "t1"),
+        c("o2", "base two", "t2"),
+        c("n1", "mine", "t3"),
+    ];
+    let e = stack_on(&pr, merged.as_array().unwrap(), &mut alike).unwrap_err();
+    assert!(e.contains("\"mine first\" comes before merged #8"), "{e}");
+    // The control: without that commit the cut is made.
+    pr.commits.remove(0);
+    let s = stack_on(&pr, merged.as_array().unwrap(), &mut alike)
+        .unwrap()
+        .unwrap();
+    assert_eq!((s.old_base.as_str(), s.own), ("o2", 1));
+}
+
+#[test]
+fn an_own_commit_before_the_merged_pr_s_copies_stops_and_nothing_is_dropped() {
+    // PR 2: a commit of its own, then copies of PR 1's two commits (same
+    // headline, date and change), then another of its own. Cut at the last
+    // copy, `rebase --onto` would drop the first commit too.
+    let lab = stacked_lab("stack-own-first");
+    let date = |rev: &str| lab.origin(&["log", "-1", "--format=%aI", rev]);
+    let (m1, m2) = (date("m~1"), date("m"));
+    lab.commit("o", "main", &[("src/b.rs", "b1 own\nb2\nb3\n".into())]);
+    lab.commit_as(
+        "o",
+        "o",
+        &[("src/a.rs", "a1 m\na2\na3\n".into())],
+        "on m",
+        &m1,
+    );
+    lab.commit_as(
+        "o",
+        "o",
+        &[("src/a.rs", "a1 M\na2\na3\n".into())],
+        "on m",
+        &m2,
+    );
+    lab.commit_on("o", &[("src/d.rs", "d1\nd2 own\nd3\n".into())]);
+    lab.pr(3, "o", "green");
+    lab.commit("main", "main", &[("src/c.rs", "c1\nc2\nc3 main\n".into())]);
+    assert_eq!(apply(&lab.opts(), &[1]).unwrap(), [(1, Outcome::Merged)]);
+    let before = lab.head_of("o");
+
+    let out = apply(&lab.opts(), &[3]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => assert!(why.contains("would drop it"), "{why}"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(lab.head_of("o"), before, "nothing pushed");
+    assert!(!lab.gh_log().contains("pr merge 3"));
+}

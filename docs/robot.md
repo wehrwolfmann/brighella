@@ -3133,6 +3133,9 @@ rebase of B on main replays them on top of their squash and conflicts.
   here). Two different changes that look alike, or a hint that cannot be
   checked, stop — otherwise a commit of B's own could be taken for the old
   base and dropped by the rebase without a word.
+  The cut is made only when every commit of B before it is one of A's (by
+  id or confirmed patch): a commit of B's own earlier in the list stops,
+  since the rebase would drop it with A's.
 
 The last of B's commits that is A's is the old base; `git rebase --onto
 origin/main <old base>` replays only B's own commits. When B's list leaves
