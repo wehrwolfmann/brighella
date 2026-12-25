@@ -25,6 +25,19 @@ uses it (Rexon, Arlecchino, the game ports). In particular:
    the code they check. A scenario that only shows a new ability goes into
    this repository's tests instead.
 
+## A new subcommand
+
+A new subcommand (`brighella NAME …`) is ONE line in `COMMANDS` in
+[`src/commands.rs`](src/commands.rs), in its alphabetical place: its name,
+`reach` (`AllRobots` if a project's own robot should know it too,
+`Brighella` if only the `brighella` binary), its module's `main` and its
+usage line. Do not add `if args.first() …` checks or `eprintln!` usage lines
+to `src/bin/brighella.rs` or `src/robot.rs`, nor a list of subcommands to
+the crate documentation in `src/lib.rs`: both binaries dispatch from the
+table, and print usage from it. Tests keep the table sorted and without
+repeats. Apart from that line, the new module goes into the `pub mod` list
+of `src/lib.rs` and its documentation into `docs/`.
+
 ## Working on Brighella together with a project
 
 To try a change before you commit it here, point the project at your local

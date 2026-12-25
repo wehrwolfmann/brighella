@@ -11,6 +11,10 @@
   calls apart; `pascal-twins` makes its paths absolute for the compiler and
   finds a unit used from an `{$I …}` include; `weblate-watch` accepts pages
   without `count` read to the end.
+- Subcommands are one table (`src/commands.rs`): a new one is one line
+  there, not a check in each binary plus a usage line; `brighella --help`
+  now lists `grade` and `autoplay` too, a project's robot all the
+  subcommands it knows.
 - `land`: a stack of our own pull requests. `--plan` only looks: CI,
   mergeable, the conflict with the current base found locally (`git
   merge-tree`; only `CHANGELOG.md` or in code, with the files), Codex notes
