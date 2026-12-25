@@ -2511,7 +2511,7 @@ name = "player-events"
 kind = "cargo-test"            # a named test of Arlecchino's source
 source = "~/Projects/arlecchino"   # instead of [tools] source (a checkout under test)
 test = "port_check"
-filter = "player_listeners"    # cargo test --test port_check -- player_listeners
+filter = "player_listeners"    # cargo test --test port_check -- player_listeners --show-output
 
 [[suite]]
 name = "mmapi-corpus"
@@ -2530,7 +2530,10 @@ samples = ["~/…/a.mp3", "~/…/b.amr"]
 ```
 
 * `cargo-test` passes when at least one test ran and passed and none printed
-  `SKIP:` (a fixture skipped for want of Java proves nothing).
+  `SKIP:` (a fixture skipped for want of Java proves nothing). The suite adds
+  `--show-output` after `--`, so a *passed* test's `SKIP:` reaches the log
+  (libtest keeps it otherwise); a `filter` of `--nocapture` or
+  `--show-output` already does that and is not doubled.
 * `replay-list`: a recording that does not replay with the midp-rt under test
   is replayed with the baseline; failing there too it is `OLD` (a stalled
   recording, not this change's), otherwise `NEW` — a failure.
