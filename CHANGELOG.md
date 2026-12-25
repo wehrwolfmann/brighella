@@ -11,6 +11,19 @@
   both sides, any other stops), `--force-with-lease` push, wait for the CI,
   stop on red or on an unanswered Codex note newer than the last commit,
   `gh pr merge --squash --delete-branch`, wait for the next one's mergeable.
+- `brighella notifications [--since 12h] [--all] [--json] [--mark-read]`:
+  what GitHub notified us about, per notification with what actually
+  happened since we last looked — merged or closed, Codex findings (how
+  many, P1/P2, file:line), a person's answer (who, its start), a bot
+  asking for a rebase, red CI — grouped as "to act on" and "for
+  information"; Codex review summaries and usage limits, the approval
+  notifier and our own actions are counted on one "hidden" line. A thread
+  that could not be read in full is marked incomplete, never empty. Marks
+  nothing read without `--mark-read`.
+- `brighella codex-review [--repo OWNER/REPO]… [--json]`: Codex's review
+  comments on our open pull requests — priority, file:line, gist, whether
+  we answered in the thread, and "maybe fixed" when a newer commit touches
+  the file; sums up how many are without an answer.
 - `[stand] vm`: `uefi = true` in a machine's description boots it with the
   OVMF firmware from a per-run copy of its variable store (`ovmf-vars.fd`
   of the machine's folder, or the firmware's empty one): installed

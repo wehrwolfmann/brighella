@@ -24,11 +24,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+pub use crate::gh::now_utc;
+#[cfg(test)]
+use crate::gh::utc;
+use crate::gh::{run_once, ts, Hand};
 use crate::secret::{self, Attributes, Lookup, Secret};
 
 // ---------------------------------------------------------------- config
@@ -393,43 +395,6 @@ impl State {
     }
 }
 
-/// Now, UTC, as `YYYY-MM-DDTHH:MM:SSZ`.
-pub fn now_utc() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    utc(secs)
-}
-
-/// Seconds since 1970 as `YYYY-MM-DDTHH:MM:SSZ` (days to civil date after
-/// Howard Hinnant's algorithm).
-fn utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
-}
-
-/// A time stamp cut to `YYYY-MM-DDTHH:MM:SS` (all sources give UTC), so
-/// `…:32Z` and `…:32.123Z` compare as the same second.
-fn ts(s: &str) -> &str {
-    s.get(..19).unwrap_or(s)
-}
-
 // ---------------------------------------------------------------- classify
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -711,17 +676,6 @@ struct Runner {
     timeout: Duration,
     retry_delay: Duration,
 }
-
-/// What a child gets besides its arguments: text on its stdin, variables in
-/// its own environment (keys go only these two ways), and the values to
-/// scrub from any error that comes back.
-#[derive(Default)]
-struct Hand<'a> {
-    input: Option<String>,
-    env: Vec<(&'static str, &'a Secret)>,
-    hide: Vec<&'a Secret>,
-}
-
 impl Runner {
     /// One call with a timeout; a failed call is tried once more.
     fn run(&self, prog: &str, args: &[String]) -> Result<String, String> {
@@ -756,87 +710,6 @@ impl Runner {
             format!("{prog}: not JSON ({e}): {}", head.replace('\n', " "))
         })
     }
-}
-
-fn run_once(prog: &str, args: &[String], timeout: Duration, hand: &Hand) -> Result<String, String> {
-    let what = || {
-        let mut w = prog.to_string();
-        for a in args.iter().take(2) {
-            w.push(' ');
-            w.push_str(a);
-        }
-        w
-    };
-    let mut cmd = Command::new(prog);
-    cmd.args(args)
-        .stdin(if hand.input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in &hand.env {
-        cmd.env(k, v.expose());
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", what()))?;
-    if let Some(input) = &hand.input {
-        let mut si = child.stdin.take().expect("piped stdin");
-        let input = input.clone();
-        std::thread::spawn(move || {
-            use std::io::Write;
-            let _ = si.write_all(input.as_bytes());
-        });
-    }
-    let mut so = child.stdout.take().expect("piped stdout");
-    let mut se = child.stderr.take().expect("piped stderr");
-    let to = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = so.read_to_end(&mut b);
-        b
-    });
-    let te = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = se.read_to_end(&mut b);
-        b
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                // The readers are left behind: a grandchild may still hold the pipes.
-                return Err(format!(
-                    "{}: no answer within {} s",
-                    what(),
-                    timeout.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(format!("{}: {e}", what())),
-        }
-    };
-    let out = String::from_utf8_lossy(&to.join().unwrap_or_default()).into_owned();
-    let err = String::from_utf8_lossy(&te.join().unwrap_or_default()).into_owned();
-    if !status.success() {
-        let msg = err
-            .lines()
-            .chain(out.lines())
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(160)
-            .collect::<String>();
-        return Err(format!(
-            "{}: exit {}: {msg}",
-            what(),
-            status.code().unwrap_or(-1)
-        ));
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------- GitHub
@@ -2639,6 +2512,7 @@ pub fn main(args: &[String]) -> i32 {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
 
     fn act(who: &str, at: &str) -> Activity {
         Activity {

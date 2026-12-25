@@ -35,8 +35,10 @@
 pub mod agents;
 pub mod app;
 pub mod autoplay;
+pub mod codex_review;
 pub mod desktop_entry;
 pub mod desktop_stand;
+pub mod gh;
 pub mod j2me;
 pub mod j2me_audit;
 pub mod j2me_parity;
@@ -44,6 +46,7 @@ pub mod j2me_suite;
 pub mod jar_info;
 pub mod land;
 pub mod name_grade;
+pub mod notifications;
 pub mod package_watch;
 pub mod palm;
 pub mod pkg_cache;

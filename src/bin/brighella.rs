@@ -39,6 +39,13 @@ fn main() {
     if args.first().map(String::as_str) == Some("land") {
         std::process::exit(brighella::land::main(&args[1..]));
     }
+    // What GitHub notified us about, and Codex's findings on our open PRs.
+    if args.first().map(String::as_str) == Some("notifications") {
+        std::process::exit(brighella::notifications::main(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("codex-review") {
+        std::process::exit(brighella::codex_review::main(&args[1..]));
+    }
     // An automatic player of J2ME games (Go-Explore on a port, or on the original).
     if args.first().map(String::as_str) == Some("autoplay") {
         std::process::exit(brighella::autoplay::main(&args[1..]));
@@ -78,6 +85,8 @@ fn main() {
         eprintln!("       brighella jar-info [--reindex] [--json] [--summary] NAME_OR_PATH… (see docs/jar-info.md)");
         eprintln!("       brighella package-watch [--config FILE] [--force NAME] [--updates FILE|-] [--json] (see docs/package-watch.md)");
         eprintln!("       brighella land --plan [--repo OWNER/REPO] [PR…] | --apply N,N,…");
+        eprintln!("       brighella notifications [--since 12h] [--all] [--json] [--mark-read]");
+        eprintln!("       brighella codex-review [--repo OWNER/REPO]… [--json]");
         std::process::exit(2);
     };
     let exe = Path::new(&window)
