@@ -27,6 +27,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("upstream-status") {
         std::process::exit(brighella::upstream_status::main(&args[1..]));
     }
+    // Is the machine fit for a run (kernel modules, reboot, heat, room).
+    if args.first().map(String::as_str) == Some("machine-health") {
+        std::process::exit(brighella::machine_health::main(&args[1..]));
+    }
     // What the background agents on this machine are busy with.
     if args.first().map(String::as_str) == Some("agents") {
         std::process::exit(brighella::agents::main(&args[1..]));
@@ -79,6 +83,7 @@ fn main() {
             "       brighella edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]"
         );
         eprintln!("       brighella agents [--config FILE] [--json] [--all] (see docs/agents.md)");
+        eprintln!("       brighella machine-health [--json] [--strict] (see docs/robot.md)");
         eprintln!("       brighella j2me-check [--config FILE] [--scout JAR…] (see docs/robot.md)");
         eprintln!("       brighella upstream-status [--config FILE] [--since-state FILE] [--json] [--all]");
         eprintln!("       brighella upstream-main --config FILE [--only NAME] [--build] [--json]");

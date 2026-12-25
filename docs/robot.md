@@ -1809,6 +1809,42 @@ tests do not see a button whose text was not recomputed (29.11.2026: a Conky
 widget's button stayed at "Start" after starting, all core tests green); the robot
 does. Time on the stand: about 25 s for `conky-start-stop`, a few minutes for all.
 
+## Machine health: `machine-health`, `--skip-health`
+
+```bash
+brighella machine-health                 # a table; exit 0 / 2
+brighella machine-health --strict        # a warning gives exit 1 too
+brighella machine-health --json          # {"status", "checks": [{name, status, message, advice}]}
+brighella machine-health --temp-warn 80 --disk /mnt/data   # other limits, other paths
+```
+
+A run on a sick machine fails with errors that do not name the cause. On
+25.12.2026 a kernel update left the running kernel 7.3.10 without
+`/usr/lib/modules/7.3.10-1-cachyos`, an NTFS disk would not mount ("Filesystem
+type ntfs3 not configured in kernel") and so would anything else needing a
+module not loaded yet; the same night the CPU reached 91.6 °C with four agents
+building. Each check says `ok`, `warn` or `fail`, what it found and what to do:
+
+| check            | warn / fail                                                       |
+|------------------|-------------------------------------------------------------------|
+| `kernel-modules` | fail: no `/usr/lib/modules/$(uname -r)` — reboot, or install kernel-modules-hook |
+| `reboot-pending` | warn: a newer kernel of the running one's flavour is installed (folders of `/usr/lib/modules` with a `vmlinuz`, compared like `vercmp`; `cachyos` and `cachyos-lts` are different flavours); or the systemd manager running (`systemctl show -p Version`, over D-Bus from PID 1) is not the installed binary (`/usr/lib/systemd/systemd --version`) |
+| `modules-hook`   | warn: `pacman -Q kernel-modules-hook` fails, or `linux-modules-cleanup.service` is not enabled (no pacman: does not apply) |
+| `cpu-temp`       | warn ≥ 85 °C, fail ≥ 95 °C (`--temp-warn`, `--temp-fail`); k10temp Tctl, zenpower Tdie, coretemp Package id 0, as `brighella agents` reads them; no sensor: not checked |
+| `load`           | 1-minute load per core: warn ≥ 1.5, fail ≥ 3 (`--load-warn`, `--load-fail`) |
+| `memory`         | MemAvailable: warn < 4 GiB, fail < 1 GiB (`--mem-warn`, `--mem-fail`) |
+| `disk <path>`    | free space of `~/build` and `/tmp` (or each `--disk PATH`): warn < 20 GB, fail < 5 GB (`--disk-warn`, `--disk-fail`); a path not made yet counts as its nearest parent |
+
+Exit code: 0 — no failure (warnings only count with `--strict`, then 1); 2 — a
+check failed (also for a bad argument).
+
+**Before a run.** `--all` and `--scenario` (on a stand or `--live`) run the same
+checks with the default limits first. A failure prints the reasons and stops
+with exit code 1 (`STAND FAILED`) before any stand starts; warnings are printed
+to stderr and the run goes on. `--skip-health` runs anyway. `--all` checks once
+and gives its child robots `--skip-health`; the robot inside a VM stand
+(`--vm-guest`) does not check (the host did), nor does an audit run.
+
 ## Safety
 
 ⛔ Every action goes through one door, `scenario::action_allowed` (tests:

@@ -24,6 +24,18 @@
   comments on our open pull requests — priority, file:line, gist, whether
   we answered in the thread, and "maybe fixed" when a newer commit touches
   the file; sums up how many are without an answer.
+- `brighella machine-health [--json] [--strict]`: is this machine fit for a
+  run — the running kernel has its modules (`/usr/lib/modules/$(uname -r)`;
+  a kernel update had taken them away and an NTFS disk would not mount), a
+  reboot is pending (a newer kernel of the same flavour installed, or the
+  running systemd not the installed one), kernel-modules-hook is
+  installed with `linux-modules-cleanup.service` enabled, CPU temperature,
+  load per core, MemAvailable, free space of `~/build` and `/tmp`; each check
+  `ok`/`warn`/`fail` with what to do, limits on the command line. Exit code
+  0, 1 (a warning, with `--strict`), 2 (a failure). `--all` and `--scenario`
+  run the checks first: a failure stops the run with its reasons before any
+  stand starts, warnings are printed and the run goes on; `--skip-health`
+  runs anyway.
 - `[stand] vm`: `uefi = true` in a machine's description boots it with the
   OVMF firmware from a per-run copy of its variable store (`ovmf-vars.fd`
   of the machine's folder, or the firmware's empty one): installed
