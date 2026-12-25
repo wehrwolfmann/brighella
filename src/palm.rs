@@ -1754,6 +1754,27 @@ fn check_one(o: &Opts, et: &Etalon, with_original: bool) -> Result<EtalonResult,
 mod tests {
     use super::*;
 
+    /// Writes an executable script (a stand-in port) without this process
+    /// ever holding it open for writing. A test that writes a script itself
+    /// and runs it races the other tests: one that forks while the script is
+    /// open gives its child a copy of the descriptor until the child's exec,
+    /// and running the script meanwhile fails with ETXTBSY ("Text file busy")
+    /// — the port's `--help` reads as "no --original", its replay as broken.
+    /// The text goes to a side file; `install`, a child of its own, writes
+    /// the script and closes it before it exits.
+    fn write_script(path: &Path, text: &str) {
+        let side = path.with_extension("txt");
+        std::fs::write(&side, text).unwrap();
+        let ok = Command::new("install")
+            .args(["-m", "755"])
+            .arg(&side)
+            .arg(path)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "install {}", path.display());
+    }
+
     fn rows(text: &str) -> Vec<Value> {
         parse_timeline(text).unwrap()
     }
@@ -2336,17 +2357,14 @@ mod tests {
         let port_tl = d.join("port.jsonl");
         std::fs::write(&port_tl, actions_text(&port_no_buy())).unwrap();
         let port = d.join("port.sh");
-        std::fs::write(
+        write_script(
             &port,
-            format!(
+            &format!(
                 "#!/bin/sh\n[ \"$1\" = --help ] && {{ echo 'edge-replay ACTIONS'; exit 0; }}\n\
                  while [ $# -gt 0 ]; do [ \"$1\" = -o ] && cp '{}' \"$2\"; shift; done\n",
                 port_tl.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&port, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let out = d.join("out");
         let s = |x: &Path| x.display().to_string();
         let args: Vec<String> = vec![
@@ -2417,9 +2435,9 @@ mod tests {
         .unwrap();
         std::fs::write(prep.join("tl.jsonl"), actions_text(&original())).unwrap();
         let port = d.join("port.sh");
-        std::fs::write(
+        write_script(
             &port,
-            format!(
+            &format!(
                 "#!/bin/sh\n[ \"$1\" = --help ] && {{ echo 'edge-replay ACTIONS [--original]'; exit 0; }}\n\
                  P='{}'\n\
                  while [ $# -gt 0 ]; do case \"$1\" in\n\
@@ -2429,10 +2447,7 @@ mod tests {
                  esac; shift; done\n",
                 prep.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&port, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let out = d.join("out");
         let s = |x: &Path| x.display().to_string();
         let code = main(&[
