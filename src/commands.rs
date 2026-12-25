@@ -46,6 +46,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "land", reach: Brighella, run: crate::land::main, usage: "land --plan [--repo OWNER/REPO] [PR…] | --apply N,N,…" },
     Command { name: "load-watch", reach: Brighella, run: crate::load_watch::main, usage: "load-watch [--every S] [--log FILE] [--once] | load-watch summary FILE" },
     Command { name: "machine-health", reach: AllRobots, run: crate::machine_health::main, usage: "machine-health [--json] [--strict] (see docs/robot.md)" },
+    Command { name: "merge-sanity", reach: Brighella, run: crate::merge_sanity::main, usage: "merge-sanity [--repo DIR] [--since REV] [--json] (see docs/merge-sanity.md)" },
     Command { name: "notifications", reach: Brighella, run: crate::notifications::main, usage: "notifications [--since 12h] [--all] [--json] [--mark-read]" },
     Command { name: "package-watch", reach: Brighella, run: crate::package_watch::main, usage: "package-watch [--config FILE] [--force NAME] [--updates FILE|-] [--json] (see docs/package-watch.md)" },
     Command { name: "playthrough", reach: AllRobots, run: crate::playthrough::main, usage: "playthrough (record|replay|compare) ... --runtime FACTS.toml" },

@@ -37,6 +37,12 @@
   line of counts. Bots and our own actions are not people. Every list page
   by page; a repository that fails is named and the others report; the last
   line counts what was checked; `--json`. Reading only.
+- `brighella merge-sanity [--repo DIR] [--since REV]`: the traces of a
+  conflict resolved badly after merges — conflict markers in any tracked
+  file, a line or paragraph repeated in `CHANGELOG.md`, `docs/*.md` and the
+  `//!` headers (the line of `src/lib.rs` repeated on 25.12 is caught), a
+  name repeated or out of order in the `mod` list of `src/lib.rs` and in the
+  table of `src/commands.rs`. Clean on Brighella, Arlecchino and Rexon.
 - Codex review notes on #34–#54 checked on main and the real ones fixed:
   `notifications` reads a PR's review comments always (a reply in an old
   thread was missed); `machine-health` and `load-watch` take an unread
