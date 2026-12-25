@@ -79,6 +79,9 @@ pub struct Config {
     pub bugzilla: Vec<Bugzilla>,
     /// Whether a PR in conflict, or long quiet, is still needed.
     pub staleness: StalenessConfig,
+    /// Trackers to search for look-alikes before filing, by project name
+    /// (`brighella upstream-dupes --from-config NAME`): `linux = ["gitlab:…", "archflyspray"]`.
+    pub dupes: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Config {
@@ -94,6 +97,7 @@ impl Default for Config {
             gitlab: GitLab::default(),
             bugzilla: Vec::new(),
             staleness: StalenessConfig::default(),
+            dupes: BTreeMap::new(),
         }
     }
 }
@@ -672,9 +676,9 @@ fn snippet(t: &str, n: usize) -> String {
 
 // ---------------------------------------------------------------- running tools
 
-struct Runner {
-    timeout: Duration,
-    retry_delay: Duration,
+pub(crate) struct Runner {
+    pub(crate) timeout: Duration,
+    pub(crate) retry_delay: Duration,
 }
 impl Runner {
     /// One call with a timeout; a failed call is tried once more.
@@ -702,7 +706,12 @@ impl Runner {
         self.json_with(prog, args, &Hand::default())
     }
 
-    fn json_with(&self, prog: &str, args: &[String], hand: &Hand) -> Result<Value, String> {
+    pub(crate) fn json_with(
+        &self,
+        prog: &str,
+        args: &[String],
+        hand: &Hand,
+    ) -> Result<Value, String> {
         let out = self.run_with(prog, args, hand)?;
         serde_json::from_str(&out).map_err(|e| {
             let head: String = out.chars().take(80).collect();
@@ -1333,7 +1342,7 @@ fn staleness_of_one(cfg: &Config, reference: &str) -> i32 {
 
 // ---------------------------------------------------------------- GitLab
 
-fn enc(path: &str) -> String {
+pub(crate) fn enc(path: &str) -> String {
     path.replace('%', "%25").replace('/', "%2F")
 }
 
@@ -1644,7 +1653,7 @@ fn fetch_gitlab_host(
 
 // ---------------------------------------------------------------- Bugzilla
 
-fn bz_host(url: &str) -> String {
+pub(crate) fn bz_host(url: &str) -> String {
     url.trim_start_matches("https://")
         .trim_start_matches("http://")
         .trim_end_matches('/')
@@ -1659,7 +1668,7 @@ const BUGZILLA_COMMENT_BATCH: usize = 20;
 const BUG_FIELDS: &str = "id,summary,status,resolution,last_change_time,creator";
 
 /// A value in a curl config file (`--config -`): quoted, `\` and `"` escaped.
-fn curl_quote(v: &str) -> String {
+pub(crate) fn curl_quote(v: &str) -> String {
     let mut q = String::from("\"");
     for c in v.chars() {
         match c {
@@ -1677,19 +1686,19 @@ fn curl_quote(v: &str) -> String {
 /// when a query needs it) go to curl on its stdin as a config file — a
 /// header and the `api_key` parameter, as some front proxies drop the
 /// header — never in its arguments.
-struct Bz<'a> {
-    cfg: &'a Config,
-    r: &'a Runner,
-    base: String,
-    key: Option<Secret>,
+pub(crate) struct Bz<'a> {
+    pub(crate) cfg: &'a Config,
+    pub(crate) r: &'a Runner,
+    pub(crate) base: String,
+    pub(crate) key: Option<Secret>,
     /// Our login: kept as a secret too, so no error or report shows it.
-    login: Option<Secret>,
+    pub(crate) login: Option<Secret>,
 }
 
 impl Bz<'_> {
     /// `path` holds the plain query; `private` are parameters that must not
     /// be seen in curl's arguments (our login).
-    fn get(&self, path: &str, private: &[(&str, &Secret)]) -> Result<Value, String> {
+    pub(crate) fn get(&self, path: &str, private: &[(&str, &Secret)]) -> Result<Value, String> {
         let mut args: Vec<String> = vec![
             "-sS".into(),
             "-f".into(),
@@ -1797,7 +1806,7 @@ impl Bz<'_> {
 }
 
 /// A query value with what a URL cannot hold as is percent-encoded.
-fn query_enc(v: &str) -> String {
+pub(crate) fn query_enc(v: &str) -> String {
     v.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -2325,7 +2334,7 @@ fn default_state() -> PathBuf {
     .join("brighella/upstream-status.json")
 }
 
-fn default_config() -> PathBuf {
+pub(crate) fn default_config() -> PathBuf {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     match std::env::var("XDG_CONFIG_HOME") {
         Ok(d) if !d.is_empty() => PathBuf::from(d),

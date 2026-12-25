@@ -54,6 +54,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("autoplay") {
         std::process::exit(brighella::autoplay::main(&args[1..]));
     }
+    // Look-alikes of an issue or PR in other projects' trackers, before filing ours.
+    if args.first().map(String::as_str) == Some("upstream-dupes") {
+        std::process::exit(brighella::upstream_dupes::main(&args[1..]));
+    }
     // Merged changes in other projects' branches (docs/upstream-main.md).
     if args.first().map(String::as_str) == Some("upstream-main") {
         std::process::exit(brighella::upstream_main::main(&args[1..]));
@@ -86,6 +90,7 @@ fn main() {
         eprintln!("       brighella machine-health [--json] [--strict] (see docs/robot.md)");
         eprintln!("       brighella j2me-check [--config FILE] [--scout JAR…] (see docs/robot.md)");
         eprintln!("       brighella upstream-status [--config FILE] [--since-state FILE] [--json] [--all]");
+        eprintln!("       brighella upstream-dupes (--where SPEC)… [--json] \"QUERY\"");
         eprintln!("       brighella upstream-main --config FILE [--only NAME] [--build] [--json]");
         eprintln!("       brighella jar-info [--reindex] [--json] [--summary] NAME_OR_PATH… (see docs/jar-info.md)");
         eprintln!("       brighella package-watch [--config FILE] [--force NAME] [--updates FILE|-] [--json] (see docs/package-watch.md)");

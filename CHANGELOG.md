@@ -43,6 +43,20 @@
   the log and the suite was OK: Arlecchino's determinism suite with a
   broken javac read `OK, 2 passed, 0 skipped`. A `filter` of `--nocapture`
   (the workaround) or `--show-output` is not doubled.
+- `upstream-dupes`: before an issue or a pull request is filed elsewhere,
+  looks for the ones already there that say the same — `--where
+  github:OWNER/REPO` (issues and PRs, open, closed, merged),
+  `gitlab:HOST/GROUP/PROJECT` (issues and merge requests, anonymous or with
+  the upstream-status token), `bugzilla:URL[/PRODUCT]` (open and closed
+  bugs, with the upstream-status API key from the keyring), and
+  `archflyspray`, told as not supported (bugs.archlinux.org is a static
+  copy without a search) with where to look instead. Candidates are ranked
+  by the share of the query's significant words in the title or text, plus
+  a bonus for the whole phrase; an Arch GitLab issue moved from Flyspray
+  shows its old `FS#`. A tracker that did not answer every search makes the
+  result `INCOMPLETE` (exit 3), never "nothing found". `--from-config NAME`
+  takes the trackers from `[dupes]` of the upstream-status config. Read
+  only: nothing is created or commented.
 - `[stand] vm`: `uefi = true` in a machine's description boots it with the
   OVMF firmware from a per-run copy of its variable store (`ovmf-vars.fd`
   of the machine's folder, or the firmware's empty one): installed

@@ -31,6 +31,9 @@
 //! `<robot> jar-info` finds and identifies our J2ME jars ([`jar_info`]).
 //! `brighella land` readies and merges a stack of our own pull requests
 //! ([`land`]).
+//! requests and bugs in other projects ([`upstream_status`]), and
+//! `<robot> upstream-dupes` looks for look-alikes of an issue or a pull
+//! request we are about to file there ([`upstream_dupes`]).
 
 pub mod agents;
 pub mod app;
@@ -61,6 +64,7 @@ pub mod stand_system;
 #[cfg(test)]
 mod test_support;
 pub mod tray;
+pub mod upstream_dupes;
 pub mod upstream_main;
 pub mod upstream_status;
 pub mod visual_compare;
