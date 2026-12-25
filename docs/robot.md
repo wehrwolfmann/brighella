@@ -3065,3 +3065,99 @@ The summary line counts the open PRs, the findings and those without an
 answer; the findings follow in two groups, "Without an answer" first, then
 "Answered". A list that could not be read in full makes the report
 `INCOMPLETE` and the exit status 1, as with `notifications`.
+## Look-alikes before filing: `upstream-dupes`
+
+Before we file an issue or a pull request in someone else's project: is
+the same thing already reported there, open or closed? (On 25.12.2026 an
+Arch report "modules of the running kernel are removed on upgrade" was
+almost filed by hand while FS#50881, FS#73043 and FS#79441 already said it.)
+It only reads the trackers: nothing is created or commented anywhere.
+
+```text
+<robot> upstream-dupes (--where SPEC)… [--from-config NAME] [--config FILE] [--json] [--limit N] "QUERY"
+```
+
+`SPEC` — one tracker each, several `--where` searched at once (a thread
+each):
+
+* `github:OWNER/REPO` — issues and pull requests, open and closed, through
+  `gh api search/issues` (the search behind `gh search issues` and `gh
+  search prs`; it also tells a merged PR and a partial answer apart);
+* `gitlab:HOST/GROUP/PROJECT` — `/api/v4/projects/…/issues` and
+  `…/merge_requests` with `?search=`, through curl: anonymous on public
+  projects (gitlab.com, invent.kde.org, gitlab.archlinux.org,
+  gitlab.gnome.org…), or with the token of `[gitlab.secret."HOST"]` of the
+  upstream-status config (as a header in curl's config on its stdin);
+* `bugzilla:URL[/PRODUCT]` — `/rest/bug?quicksearch=ALL [product:"PRODUCT"] …`
+  (open and closed bugs), with the API key of the `[[bugzilla]]` of the same
+  host in the upstream-status config when it has one (see "Keys from the
+  keyring"); the summary only is scored, the text is not read;
+* `archflyspray` — the old Arch tracker, bugs.archlinux.org (`FS#…`). Since
+  the move to GitLab (2023) it is a static read-only copy without a search,
+  so it is told as **not supported**, with where to look instead: the tasks
+  still open then were moved to gitlab.archlinux.org (search
+  `gitlab:gitlab.archlinux.org/archlinux/packaging/packages/PKG`; a moved
+  task shows as `was FS#N`), the closed ones only by a web search
+  (`site:bugs.archlinux.org WORDS`).
+
+How it searches: the query's significant words (English stop words and
+"bug", "issue", "problem" dropped; at most six, the longest) are searched
+all together first; while fewer than 10 good candidates are found (found by
+a search with more than 60 % of the words), every set with one word left
+out, then with two…, down to half the words (at most 7 searches per GitHub
+tracker — its search allows 30 a minute — and 16 elsewhere, per kind).
+Then come searches with one word swapped for a synonym (at most 3 on
+GitHub, 8 elsewhere): the smallest word sets first, and among them the
+words with the fewest synonyms first. GitLab and Bugzilla match a word as a
+substring, so they get rough stems (`modul`, `remov`); GitHub stems by
+itself and gets the words as they are. Each search reads at most 50
+results; when a tracker has more, a note says so. A query of five words can
+take some 50 searches on GitLab (issues and merge requests), two or three
+minutes.
+
+Synonyms — words that say the same in a report, compared by stem: built in
+are upgrade/update; remove/delete/missing/gone/erase/wipe;
+crash/segfault/SIGSEGV/segmentation/coredump;
+translation/translatable/translate/i18n/l10n/localization; icon/pixmap;
+startup/autostart; hang/freeze/unresponsive; install/installer/installation.
+More groups come from `[dupes] synonyms` (single words only).
+
+How it ranks: a query word in a candidate's title counts 1, only in its
+text ½; a synonym in its place counts 0.8 of that. A Bugzilla bug brings no
+text (the summary only), so there a word of a search that found it counts
+½ too — the tracker saw it, in a comment we do not read. Each word weighs
+by how rare it is among the candidates found, `ln((N+1)/(df+1))` (at least
+0.1), with no outside data: a word few of them have (`msagent`) outweighs
+one most have (`characters`). The score is the weighted share of the words,
+plus 0.25 when the whole query stands in the title or text as a phrase; so
+a score compares candidates of one run, not of two. Best first; on a tie
+open before closed, newer first. Each line: score, kind and number, state
+(`open`, `closed` with its resolution or reason, `merged`), the day it was
+filed, the tracker, the title, the link.
+
+**Incomplete is not "nothing found".** Every call has a timeout and is tried
+again with a growing pause (the network to GitHub drops at times; a 404 or
+422 is not retried). A tracker that did not answer every search, or said
+its answer was partial (GitHub's `incomplete_results`), is `INCOMPLETE`; one
+that answered nothing is `FAILED`; `archflyspray` is `not supported`. Any of
+these makes the verdict `INCOMPLETE — … no candidate there does NOT mean no
+duplicate`.
+
+`--from-config NAME` adds the trackers of a project listed in the
+upstream-status config (`~/.config/brighella/upstream-status.toml`, or
+`--config FILE`):
+
+```toml
+[dupes]
+linux = ["gitlab:gitlab.archlinux.org/archlinux/packaging/packages/linux", "archflyspray"]
+cachyos-installer = ["github:CachyOS/cachyos-calamares", "github:CachyOS/New-Cli-Installer"]
+synonyms = [["hidpi", "scaling"], ["wallpaper", "background"]]
+```
+
+`--json` prints the query, its words, `complete`, every tracker with its
+status, searches asked and answered, errors and notes, and every candidate.
+`--limit N` (default 20) only shortens the text.
+
+Exit codes: 0 — every tracker answered in full; 3 — the result is
+incomplete (some tracker failed, answered in part, or is not supported); 1 —
+no tracker answered; 2 — bad arguments or config.
