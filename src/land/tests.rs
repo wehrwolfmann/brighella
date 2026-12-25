@@ -1,9 +1,11 @@
 //! `land` on a fake `gh` and real git: a bare `origin` in target/, a clone
 //! of it as the checkout, and a `gh` that answers from files and from the
-//! bare repository (heads, files of a PR) and merges by squashing into it.
+//! bare repository (heads, files and commits of a PR) and merges by
+//! squashing into it — deleting the branch and moving the PRs based on it to
+//! the merged PR's base, as GitHub does.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+use crate::test_support::write_script;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let o = Command::new("git")
@@ -25,41 +27,79 @@ G="git --git-dir=$D/origin.git"
 echo "$*" >> "$D/gh.log"
 arg_after() { k=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$k" ] && { echo "$2"; return; }; shift; done; }
 num() { for a in "$@"; do case "$a" in number=*) echo "${a#number=}";; esac; done; }
+pr_json() {
+  n=$1; P="$D/pr/$n"
+  head=$(cat "$P/head"); base=$(cat "$P/base"); state=$(cat "$P/state")
+  if [ -f "$P/merged_oid" ]; then
+    oid=$(cat "$P/merged_oid"); commits=$(cat "$P/commits.json"); files=''
+  else
+    oid=$($G rev-parse -q --verify "refs/heads/$head" || echo 0000000000)
+    commits=$($G log --reverse --format='{"oid":"%H","messageHeadline":"%s","authoredDate":"%aI","committedDate":"%cI"}' "refs/heads/$base..refs/heads/$head" 2>/dev/null | paste -sd, -)
+    files=$($G diff --name-only "refs/heads/$base...refs/heads/$head" 2>/dev/null | sed 's/.*/{"path":"&"}/' | paste -sd, -)
+  fi
+  [ -f "$P/hide_commits" ] && { commits=''; oid=''; }
+  green='[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]'
+  case "$(cat "$P/ci")" in
+    green) ci=$green ;;
+    red) ci='[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"FAILURE"}]' ;;
+    lost) if [ "$oid" = "$(cat "$P/ci_oid")" ] || [ -f "$P/reopened" ]; then ci=$green; else ci='[]'; fi ;;
+    *) ci='[]' ;;
+  esac
+  printf '{"number":%s,"title":"PR %s","state":"%s","isDraft":false,"headRefName":"%s","baseRefName":"%s","headRefOid":"%s","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","statusCheckRollup":%s,"files":[%s],"commits":[%s],"isCrossRepository":%s}' \
+    "$n" "$n" "$state" "$head" "$base" "$oid" "$ci" "$files" "$commits" "$(cat "$P/fork" 2>/dev/null || echo false)"
+}
 case "$1 $2" in
   "repo view") echo o/r ;;
   "pr list")
+    want_state=$(arg_after --state "$@" | tr a-z A-Z); want_head=$(arg_after --head "$@"); want_base=$(arg_after --base "$@")
     printf '['; sep=''
     for p in "$D"/pr/*; do
-      [ "$(cat "$p/state")" = OPEN ] || continue
-      printf '%s{"number":%s}' "$sep" "$(basename "$p")"; sep=','
+      n=$(basename "$p")
+      [ -z "$want_state" ] || [ "$(cat "$p/state")" = "$want_state" ] || continue
+      [ -z "$want_head" ] || [ "$(cat "$p/head")" = "$want_head" ] || continue
+      [ -z "$want_base" ] || [ "$(cat "$p/base")" = "$want_base" ] || continue
+      printf '%s' "$sep"; pr_json "$n"; sep=','
     done
     echo ']' ;;
   "pr view")
-    P="$D/pr/$3"; [ -d "$P" ] || { echo "no PR $3" >&2; exit 1; }
-    head=$(cat "$P/head"); base=$(cat "$P/base")
-    oid=$($G rev-parse -q --verify "refs/heads/$head" || echo 0000000000)
-    case "$(cat "$P/ci")" in
-      green) ci='[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]' ;;
-      red) ci='[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"FAILURE"}]' ;;
-      *) ci='[]' ;;
-    esac
-    files=$($G diff --name-only "refs/heads/$base...refs/heads/$head" 2>/dev/null | sed 's/.*/{"path":"&"}/' | paste -sd, -)
-    printf '{"number":%s,"title":"PR %s","state":"%s","isDraft":false,"headRefName":"%s","baseRefName":"%s","headRefOid":"%s","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","statusCheckRollup":%s,"files":[%s],"commits":[{"committedDate":"2026-12-20T00:00:00Z"}],"isCrossRepository":%s}\n' \
-      "$3" "$3" "$(cat "$P/state")" "$head" "$base" "$oid" "$ci" "$files" "$(cat "$P/fork" 2>/dev/null || echo false)" ;;
+    [ -d "$D/pr/$3" ] || { echo "no PR $3" >&2; exit 1; }
+    pr_json "$3"; echo ;;
+  "pr edit")
+    P="$D/pr/$3"; b=$(arg_after --base "$@"); [ -n "$b" ] && echo "$b" > "$P/base" ;;
+  "pr close") echo CLOSED > "$D/pr/$3/state" ;;
+  "pr reopen") echo OPEN > "$D/pr/$3/state"; touch "$D/pr/$3/reopened" ;;
   "pr merge")
     P="$D/pr/$3"; head=$(cat "$P/head"); base=$(cat "$P/base")
     oid=$($G rev-parse "refs/heads/$head")
     [ "$(arg_after --match-head-commit "$@")" = "$oid" ] || { echo "head moved" >&2; exit 1; }
+    $G log --reverse --format='{"oid":"%H","messageHeadline":"%s","authoredDate":"%aI","committedDate":"%cI"}' "refs/heads/$base..refs/heads/$head" | paste -sd, - > "$P/commits.json"
     W="$D/merger-$3"; rm -rf "$W"
     git clone -q "$D/origin.git" "$W" 2>/dev/null && cd "$W" && git checkout -q "$base" \
       && git merge -q --squash "origin/$head" >/dev/null \
       && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m "PR $3" \
-      && git push -q origin "HEAD:$base" && git push -q origin --delete "$head" || exit 1
-    echo MERGED > "$P/state" ;;
+      && git push -q origin "HEAD:$base" || exit 1
+    echo "$oid" > "$P/merged_oid"
+    if [ ! -f "$P/keep_branch" ]; then
+      git push -q origin --delete "$head" || exit 1
+      for q in "$D"/pr/*; do
+        [ "$(cat "$q/state")" = OPEN ] && [ "$(cat "$q/base")" = "$head" ] && echo "$base" > "$q/base"
+      done
+    fi
+    echo MERGED > "$P/state"
+    [ -f "$P/merge_says_no" ] && { echo "connection reset" >&2; exit 1; }
+    : ;;
   "api graphql")
     f="$D/pr/$(num "$@")/threads.json"
     case " $* " in *" after=c1 "*) f="$D/pr/$(num "$@")/threads2.json" ;; esac
     if [ -f "$f" ]; then cat "$f"; else echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}'; fi ;;
+  "api repos/"*)
+    n=$(echo "$2" | sed 's|.*/issues/\([0-9]*\)/comments.*|\1|'); P="$D/pr/$n"
+    if [ -f "$P/comments.seq" ]; then
+      f=$(head -n 1 "$P/comments.seq")
+      [ "$(wc -l < "$P/comments.seq")" -gt 1 ] && sed -i 1d "$P/comments.seq"
+      cat "$P/$f"
+    elif [ -f "$P/comments.json" ]; then cat "$P/comments.json"
+    else echo '[]'; fi ;;
   *) echo "fake gh: $*" >&2; exit 1 ;;
 esac
 "#;
@@ -68,6 +108,8 @@ struct Lab {
     dir: PathBuf,
     work: PathBuf,
     gh: String,
+    /// Seconds of the next commit's date: every commit has its own.
+    tick: std::cell::Cell<u32>,
 }
 
 fn changelog(lines: &[&str]) -> String {
@@ -97,6 +139,7 @@ impl Lab {
         }
         git(&work, &["checkout", "-q", "-b", "main"]);
         std::fs::create_dir_all(work.join("src")).unwrap();
+        std::fs::create_dir_all(work.join("docs")).unwrap();
         std::fs::write(work.join(CHANGELOG), changelog(&[])).unwrap();
         for f in ["a", "b", "c", "d"] {
             std::fs::write(
@@ -105,25 +148,27 @@ impl Lab {
             )
             .unwrap();
         }
+        std::fs::write(work.join("src/lib.rs"), "//! lib\npub mod a;\npub mod z;\n").unwrap();
+        std::fs::write(work.join("src/commands.rs"), commands(&["agents", "zeta"])).unwrap();
+        std::fs::write(work.join("docs/x.md"), "# X\n\nend\n").unwrap();
         git(&work, &["add", "-A"]);
         git(&work, &["commit", "-q", "-m", "start"]);
         git(&work, &["push", "-q", "origin", "main"]);
         git(&work, &["checkout", "-q", "--detach"]);
         let gh_path = dir.join("gh");
-        std::fs::write(
+        write_script(
             &gh_path,
-            FAKE_GH.replacen(
+            &FAKE_GH.replacen(
                 "#!/bin/sh\n",
                 &format!("#!/bin/sh\nD='{}'\n", dir.display()),
                 1,
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         Lab {
             gh: gh_path.to_string_lossy().into_owned(),
             dir,
             work,
+            tick: std::cell::Cell::new(0),
         }
     }
 
@@ -134,30 +179,75 @@ impl Lab {
             &self.work,
             &["checkout", "-q", "-B", branch, &format!("origin/{from}")],
         );
+        self.commit_here(branch, files);
+        git(&self.work, &["checkout", "-q", "--detach"]);
+    }
+
+    /// One more commit on top of `branch` as origin has it.
+    fn commit_on(&self, branch: &str, files: &[(&str, String)]) {
+        self.commit(branch, branch, files);
+    }
+
+    fn commit_here(&self, branch: &str, files: &[(&str, String)]) {
         for (p, text) in files {
             std::fs::write(self.work.join(p), text).unwrap();
         }
         git(&self.work, &["add", "-A"]);
-        git(&self.work, &["commit", "-q", "-m", &format!("on {branch}")]);
+        let t = self.tick.get();
+        self.tick.set(t + 1);
+        let date = format!("2026-12-20T00:{:02}:{:02}+00:00", t / 60, t % 60);
+        let o = Command::new("git")
+            .args(["commit", "-q", "-m", &format!("on {branch}")])
+            .current_dir(&self.work)
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         git(
             &self.work,
-            &["push", "-q", "origin", &format!("HEAD:{branch}")],
+            &["push", "-q", "-f", "origin", &format!("HEAD:{branch}")],
         );
-        git(&self.work, &["checkout", "-q", "--detach"]);
     }
 
     /// A PR `n` of branch `head` into main with CI `ci`.
     fn pr(&self, n: u64, head: &str, ci: &str) {
+        self.pr_on(n, head, "main", ci);
+    }
+
+    /// A PR `n` of branch `head` into `base` with CI `ci`.
+    fn pr_on(&self, n: u64, head: &str, base: &str, ci: &str) {
         let p = self.dir.join(format!("pr/{n}"));
         std::fs::create_dir_all(&p).unwrap();
+        // A fork's branch is not in origin: no head there.
+        let oid = Command::new("git")
+            .args(["--git-dir=origin.git", "rev-parse", "-q", "--verify"])
+            .arg(format!("refs/heads/{head}"))
+            .current_dir(&self.dir)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
         for (k, v) in [
             ("head", head),
-            ("base", "main"),
+            ("base", base),
             ("state", "OPEN"),
             ("ci", ci),
+            ("ci_oid", oid.as_str()),
         ] {
             std::fs::write(p.join(k), format!("{v}\n")).unwrap();
         }
+    }
+
+    /// A file of PR `n`'s record (`keep_branch`, `hide_commits`, comments…).
+    fn put(&self, n: u64, name: &str, text: &str) {
+        std::fs::write(self.dir.join(format!("pr/{n}/{name}")), text).unwrap();
+    }
+
+    fn read(&self, n: u64, name: &str) -> String {
+        std::fs::read_to_string(self.dir.join(format!("pr/{n}/{name}")))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     }
 
     fn threads(&self, n: u64, threads: &[String]) {
@@ -182,6 +272,9 @@ impl Lab {
             poll: Duration::from_millis(10),
             no_checks_grace: Duration::ZERO,
             mergeable_timeout: Duration::from_secs(2),
+            codex_wait: Duration::from_secs(3),
+            no_codex_ok: false,
+            check: String::new(),
         }
     }
 
@@ -209,6 +302,21 @@ impl Lab {
             })
             .unwrap_or_default()
     }
+}
+
+/// A `src/commands.rs` with a table of these names.
+fn commands(names: &[&str]) -> String {
+    let mut s = String::from("pub const COMMANDS: &[Command] = &[\n");
+    for n in names {
+        s += &row(n);
+    }
+    s + "];\n"
+}
+
+fn row(n: &str) -> String {
+    format!(
+        "    Command {{ name: \"{n}\", reach: Brighella, run: crate::x::main, usage: \"{n}\" }},\n"
+    )
 }
 
 fn thread(resolved: bool, path: &str, comments: &[(&str, &str, &str)]) -> String {
@@ -316,6 +424,7 @@ fn pr_with(n: u64, head: &str, base: &str, files: &[&str]) -> Pr {
         files: files.iter().map(|f| f.to_string()).collect(),
         last_commit_at: String::new(),
         fork: false,
+        commits: Vec::new(),
     }
 }
 
@@ -413,9 +522,15 @@ fn plan_tells_ci_conflicts_codex_and_order() {
     assert_eq!(row(1).conflict, Conflict::None);
     assert_eq!(row(1).pr.ci, Ci::Green(1));
     assert!(row(1).blockers.is_empty());
-    assert_eq!(row(2).conflict, Conflict::ChangelogOnly);
+    assert_eq!(
+        row(2).conflict,
+        Conflict::Resolvable(vec![CHANGELOG.into()])
+    );
     assert_eq!(row(2).pr.ci, Ci::Red(vec!["build".into()]));
-    assert_eq!(row(3).conflict, Conflict::ChangelogOnly);
+    assert_eq!(
+        row(3).conflict,
+        Conflict::Resolvable(vec![CHANGELOG.into()])
+    );
     assert!(row(3).blockers.is_empty(), "{:?}", row(3).blockers);
     assert_eq!(
         row(4).conflict,
@@ -689,4 +804,392 @@ fn a_codex_note_on_a_later_page_of_threads_stops() {
     }
     assert_eq!(lab.head_of("p1"), before, "nothing pushed");
     assert!(!lab.gh_log().contains("pr merge"));
+}
+
+// ---------------------------------------------------------------- stacked PRs
+
+/// PR 1 (`m`): two commits, the second changing the first's line; PR 2
+/// (`n`) built on `m`. Main moves on in another file, so landing PR 1
+/// rewrites its commits; its squash is not what PR 2 carries.
+fn stacked_lab(name: &str) -> Lab {
+    let lab = Lab::new(name);
+    lab.commit("m", "main", &[("src/a.rs", "a1 m\na2\na3\n".into())]);
+    lab.commit_on("m", &[("src/a.rs", "a1 M\na2\na3\n".into())]);
+    lab.pr(1, "m", "green");
+    lab.commit("n", "m", &[("src/c.rs", "c1 n\nc2\nc3\n".into())]);
+    lab.pr_on(2, "n", "m", "green");
+    lab
+}
+
+#[test]
+fn a_pr_stacked_on_a_squashed_pr_moves_onto_main_without_its_commits() {
+    let lab = stacked_lab("stack-moved");
+    lab.commit("main", "main", &[("src/d.rs", "d1 main\nd2\nd3\n".into())]);
+
+    let out = apply(&lab.opts(), &[1, 2]).unwrap();
+    assert_eq!(
+        out,
+        [(1, Outcome::Merged), (2, Outcome::Merged)],
+        "{}",
+        lab.gh_log()
+    );
+    // GitHub moved PR 2's base to main when `m` went; land found PR 1's
+    // commits in it by headline and author date and left them out.
+    assert_eq!(lab.read(2, "base"), "main");
+    let main_log = lab.origin(&["log", "--format=%s", "main"]);
+    assert_eq!(
+        main_log.lines().collect::<Vec<_>>(),
+        ["PR 2", "PR 1", "on main", "start"]
+    );
+    assert_eq!(lab.origin(&["show", "main:src/a.rs"]), "a1 M\na2\na3");
+    assert_eq!(lab.origin(&["show", "main:src/c.rs"]), "c1 n\nc2\nc3");
+    // PR 2's squash holds only its own change.
+    let diff = lab.origin(&["diff", "--name-only", "main~1", "main"]);
+    assert_eq!(diff, "src/c.rs");
+}
+
+#[test]
+fn a_pr_on_the_kept_branch_of_a_merged_pr_gets_main_as_its_base() {
+    let lab = stacked_lab("stack-kept");
+    lab.put(1, "keep_branch", "");
+
+    let out = apply(&lab.opts(), &[1, 2]).unwrap();
+    assert_eq!(
+        out,
+        [(1, Outcome::Merged), (2, Outcome::Merged)],
+        "{}",
+        lab.gh_log()
+    );
+    // Its base stayed `m` on GitHub; land changed it to main before pushing.
+    let log = lab.gh_log();
+    assert!(log.contains("pr edit 2 --repo o/r --base main"), "{log}");
+    let edit = log.find("pr edit 2").unwrap();
+    let merge = log.find("pr merge 2").unwrap();
+    assert!(edit < merge, "{log}");
+    assert_eq!(lab.read(2, "base"), "main");
+    assert_eq!(
+        lab.origin(&["diff", "--name-only", "main~1", "main"]),
+        "src/c.rs"
+    );
+}
+
+#[test]
+fn without_the_merged_pr_s_commits_known_a_stack_stops_and_nothing_is_pushed() {
+    // The control: the same stack, but GitHub tells nothing of PR 1's
+    // commits. A plain rebase replays PR 1's first commit onto its own
+    // squash — a conflict in code; land must stop there.
+    let lab = stacked_lab("stack-control");
+    lab.commit("main", "main", &[("src/d.rs", "d1 main\nd2\nd3\n".into())]);
+    let out = apply(&lab.opts(), &[1]).unwrap();
+    assert_eq!(out, [(1, Outcome::Merged)]);
+    lab.put(1, "hide_commits", "");
+    let before = lab.head_of("n");
+
+    let out = apply(&lab.opts(), &[2]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => assert_eq!(why, "conflict in code: src/a.rs"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(lab.head_of("n"), before, "nothing pushed");
+    assert!(!lab.gh_log().contains("pr merge 2"));
+    assert_eq!(lab.own_worktrees_left(), Vec::<String>::new());
+}
+
+#[test]
+fn plan_tells_a_stack_and_its_conflict_without_the_base_s_commits() {
+    let lab = stacked_lab("stack-plan");
+    lab.commit("main", "main", &[("src/d.rs", "d1 main\nd2\nd3\n".into())]);
+    apply(&lab.opts(), &[1]).unwrap();
+
+    let p = plan(&lab.opts(), &[2]).unwrap();
+    let r = &p.rows[0];
+    let s = r.stack.as_ref().expect("a stack");
+    assert_eq!((s.on, s.onto.as_str(), s.own), (1, "main", 1));
+    // As a plain merge it would conflict in src/a.rs; without PR 1's
+    // commits it does not.
+    assert_eq!(r.conflict, Conflict::None);
+    assert!(r.blockers.is_empty(), "{:?}", r.blockers);
+    let text = render_plan(&p);
+    assert!(text.contains("stacked on merged #1"), "{text}");
+    assert_eq!(p.ready(), [2]);
+}
+
+#[test]
+fn stack_on_finds_the_last_carried_commit() {
+    let c = |oid: &str, h: &str, at: &str| CommitInfo {
+        oid: oid.into(),
+        headline: h.into(),
+        authored: at.into(),
+    };
+    let mut pr = pr_with(9, "n", "main", &[]);
+    pr.commits = vec![
+        c("o1", "base one", "t1"),
+        c("o2", "base two", "t2"),
+        c("n1", "mine", "t3"),
+    ];
+    // PR 8 was rebased before its merge: other ids, same headlines and dates.
+    let merged = serde_json::json!([{"number": 8, "state": "MERGED", "baseRefName": "main",
+        "headRefOid": "r2", "commits": [
+            {"oid": "r1", "messageHeadline": "base one", "authoredDate": "t1"},
+            {"oid": "r2", "messageHeadline": "base two", "authoredDate": "t2"}]},
+        {"number": 7, "state": "MERGED", "baseRefName": "main", "headRefOid": "x",
+         "commits": [{"oid": "x", "messageHeadline": "other", "authoredDate": "t0"}]}]);
+    let s = stack_on(&pr, merged.as_array().unwrap()).unwrap().unwrap();
+    assert_eq!((s.on, s.old_base.as_str(), s.own), (8, "o2", 1));
+    // Nothing of its own: an error, not an empty landing.
+    pr.commits.pop();
+    assert!(stack_on(&pr, merged.as_array().unwrap())
+        .unwrap_err()
+        .contains("nothing of its own"));
+}
+
+// ---------------------------------------------------------------- both sides added lines
+
+fn union_lab(name: &str) -> Lab {
+    let lab = Lab::new(name);
+    lab.commit(
+        "p1",
+        "main",
+        &[
+            (CHANGELOG, changelog(&["one"])),
+            (
+                "src/lib.rs",
+                "//! lib\npub mod a;\npub mod b;\npub mod z;\n".into(),
+            ),
+            ("src/commands.rs", commands(&["agents", "land", "zeta"])),
+            ("docs/x.md", "# X\n\nfrom the PR\nend\n".into()),
+            ("src/b.rs", "b1 p1\nb2\nb3\n".into()),
+        ],
+    );
+    lab.pr(1, "p1", "green");
+    lab.commit(
+        "main",
+        "main",
+        &[
+            (CHANGELOG, changelog(&["landed"])),
+            (
+                "src/lib.rs",
+                "//! lib\npub mod a;\npub mod m;\npub mod z;\n".into(),
+            ),
+            ("src/commands.rs", commands(&["agents", "grade", "zeta"])),
+            ("docs/x.md", "# X\n\nfrom main\nend\n".into()),
+        ],
+    );
+    lab
+}
+
+#[test]
+fn apply_unites_lists_both_sides_added_to_and_runs_the_checks() {
+    let lab = union_lab("union");
+    let marks = lab.dir.join("check.log");
+    let check = lab.dir.join("check");
+    write_script(
+        &check,
+        &format!(
+            "#!/bin/sh\necho \"checked $(pwd)\" >> '{}'\n",
+            marks.display()
+        ),
+    );
+    let mut o = lab.opts();
+    o.check = check.to_string_lossy().into_owned();
+
+    let out = apply(&o, &[1]).unwrap();
+    assert_eq!(out, [(1, Outcome::Merged)]);
+    assert_eq!(
+        lab.origin(&["show", "main:src/lib.rs"]),
+        "//! lib\npub mod a;\npub mod b;\npub mod m;\npub mod z;"
+    );
+    assert_eq!(
+        lab.origin(&["show", "main:src/commands.rs"]) + "\n",
+        commands(&["agents", "grade", "land", "zeta"])
+    );
+    assert_eq!(
+        lab.origin(&["show", "main:docs/x.md"]),
+        "# X\n\nfrom main\nfrom the PR\nend"
+    );
+    let cl = lab.origin(&["show", &format!("main:{CHANGELOG}")]);
+    assert!(cl.contains("- landed\n- one\n"), "{cl}");
+    let ran = std::fs::read_to_string(&marks).unwrap_or_default();
+    assert_eq!(ran.lines().count(), 1, "the checks ran once: {ran}");
+}
+
+#[test]
+fn red_local_checks_after_a_union_stop_before_the_push() {
+    let lab = union_lab("union-red");
+    let mut o = lab.opts();
+    o.check = "echo 'test result: FAILED. 1 failed' >&2; exit 101".into();
+    let before = lab.head_of("p1");
+
+    let out = apply(&o, &[1]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => {
+            assert!(why.contains("local checks are red (exit 101)"), "{why}");
+            assert!(why.contains("1 failed"), "{why}");
+        }
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(lab.head_of("p1"), before, "nothing pushed");
+    assert!(!lab.gh_log().contains("pr merge"));
+}
+
+#[test]
+fn plan_counts_list_additions_as_resolvable_and_code_in_a_list_file_not() {
+    let lab = union_lab("union-plan");
+    // PR 2 puts code where main added a `pub mod`.
+    lab.commit(
+        "p2",
+        "main~1",
+        &[(
+            "src/lib.rs",
+            "//! lib\npub mod a;\nfn x() {}\npub mod z;\n".into(),
+        )],
+    );
+    lab.pr(2, "p2", "green");
+    let p = plan(&lab.opts(), &[1, 2]).unwrap();
+    let mut files = vec![
+        CHANGELOG.to_string(),
+        "docs/x.md".into(),
+        "src/commands.rs".into(),
+        "src/lib.rs".into(),
+    ];
+    files.sort();
+    assert_eq!(p.rows[0].conflict, Conflict::Resolvable(files));
+    assert_eq!(
+        p.rows[1].conflict,
+        Conflict::Code(vec!["src/lib.rs".into()])
+    );
+    assert_eq!(p.ready(), [1]);
+}
+
+// ---------------------------------------------------------------- Codex's review
+
+fn codex_state(status: &str, any: bool, unresolved: bool) -> String {
+    let body = format!(
+        "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {} -->\n<details>…",
+        serde_json::json!({"code_review": {"commit_sha": "abcdef1234", "status": status,
+            "has_any_findings": any, "has_unresolved_findings": unresolved}})
+    );
+    serde_json::json!([{"user": {"login": "chatgpt-codex-connector[bot]"},
+        "created_at": "2026-12-25T10:00:00Z", "updated_at": "2026-12-25T10:00:00Z",
+        "body": body}])
+    .to_string()
+}
+
+const LIMIT_COMMENT: &str = r#"[{"user":{"login":"chatgpt-codex-connector[bot]"},"created_at":"2026-12-25T10:00:02Z","updated_at":"2026-12-25T10:00:02Z","body":"You have reached your Codex usage limits for code reviews. You can see your limits in the [Codex usage dashboard](https://chatgpt.com/codex/cloud/settings/usage)."}]"#;
+
+fn simple_pr(name: &str) -> Lab {
+    let lab = Lab::new(name);
+    lab.commit("p1", "main", &[("src/b.rs", "b1 p1\nb2\nb3\n".into())]);
+    lab.pr(1, "p1", "green");
+    lab
+}
+
+#[test]
+fn apply_waits_while_codex_reviews_then_merges_a_clean_review() {
+    let lab = simple_pr("codex-wait");
+    lab.put(1, "running.json", &codex_state("running", false, false));
+    lab.put(1, "done.json", &codex_state("completed", false, false));
+    lab.put(
+        1,
+        "comments.seq",
+        "running.json\nrunning.json\nrunning.json\ndone.json\n",
+    );
+
+    let out = apply(&lab.opts(), &[1]).unwrap();
+    assert_eq!(out, [(1, Outcome::Merged)]);
+    let looks = lab
+        .gh_log()
+        .lines()
+        .filter(|l| l.contains("/issues/1/comments"))
+        .count();
+    assert!(looks >= 4, "looked {looks} times");
+}
+
+#[test]
+fn a_review_running_past_the_wait_stops() {
+    let lab = simple_pr("codex-forever");
+    lab.put(1, "comments.json", &codex_state("running", false, false));
+    let mut o = lab.opts();
+    o.codex_wait = Duration::from_millis(200);
+    let out = apply(&o, &[1]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => assert!(why.contains("still runs after"), "{why}"),
+        o => panic!("{o:?}"),
+    }
+    assert!(!lab.gh_log().contains("pr merge"));
+}
+
+#[test]
+fn a_finding_on_the_last_commit_stops() {
+    let lab = simple_pr("codex-finding");
+    lab.put(1, "comments.json", &codex_state("completed", true, true));
+    lab.threads(
+        1,
+        &[thread(
+            false,
+            "src/b.rs",
+            &[(CODEX, "2026-12-25T10:00:00Z", NOTE)],
+        )],
+    );
+    let out = apply(&lab.opts(), &[1]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => assert!(why.contains("Treat a bare filename"), "{why}"),
+        o => panic!("{o:?}"),
+    }
+    assert!(!lab.gh_log().contains("pr merge"));
+}
+
+#[test]
+fn codex_usage_limits_stop_unless_the_owner_says_so() {
+    let lab = simple_pr("codex-limit");
+    lab.put(1, "comments.json", LIMIT_COMMENT);
+    let before = lab.head_of("p1");
+    let out = apply(&lab.opts(), &[1]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => {
+            assert!(why.contains("usage limits"), "{why}");
+            assert!(why.contains("--no-codex-ok"), "{why}");
+        }
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(lab.head_of("p1"), before);
+    assert!(!lab.gh_log().contains("pr merge"));
+    let p = plan(&lab.opts(), &[1]).unwrap();
+    assert!(p.ready().is_empty());
+
+    let mut o = lab.opts();
+    o.no_codex_ok = true;
+    assert_eq!(apply(&o, &[1]).unwrap(), [(1, Outcome::Merged)]);
+}
+
+// ---------------------------------------------------------------- the network lies
+
+#[test]
+fn a_merge_whose_answer_is_lost_counts_when_github_shows_it_merged() {
+    let lab = simple_pr("merge-lost");
+    lab.put(1, "merge_says_no", "");
+    assert_eq!(apply(&lab.opts(), &[1]).unwrap(), [(1, Outcome::Merged)]);
+}
+
+#[test]
+fn no_checks_on_a_new_head_reopen_the_pr_once() {
+    let lab = Lab::new("ci-lost");
+    lab.commit(
+        "p1",
+        "main",
+        &[
+            (CHANGELOG, changelog(&["one"])),
+            ("src/b.rs", "b1 p1\nb2\nb3\n".into()),
+        ],
+    );
+    // Checks only on the old head, until the PR is reopened.
+    lab.pr(1, "p1", "lost");
+    lab.commit("main", "main", &[(CHANGELOG, changelog(&["landed"]))]);
+
+    assert_eq!(apply(&lab.opts(), &[1]).unwrap(), [(1, Outcome::Merged)]);
+    let log = lab.gh_log();
+    assert!(
+        log.contains("pr close 1") && log.contains("pr reopen 1"),
+        "{log}"
+    );
 }

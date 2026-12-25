@@ -2,19 +2,28 @@
 //!
 //! `--plan` only looks: for every open pull request of ours (or the ones
 //! named) it tells the CI checks, GitHub's mergeable state, whether the head
-//! still merges into the current base — and where not, whether only
-//! `CHANGELOG.md` conflicts or the code — the Codex review notes nobody has
-//! answered, and an order to merge them in.
+//! still merges into the current base — and where not, whether both sides
+//! only added lines to a list (`CHANGELOG.md`, `docs/*.md`, the `pub mod`
+//! list of `src/lib.rs`, the table of `src/commands.rs`) or changed the
+//! code — whether it is stacked on a PR merged by squash, where Codex's
+//! review stands and the review notes nobody answered, and an order.
 //!
 //! `--apply 32,34,35` takes exactly that list, in that order, and for each:
-//! rebases its branch on the fresh base (a conflict in `CHANGELOG.md` alone is
-//! resolved by keeping both sides' lines; anything else stops), pushes with
-//! `--force-with-lease`, waits for the CI, stops on red or on a Codex note
-//! newer than the PR's last commit that nobody answered, merges with
-//! `gh pr merge --squash --delete-branch`, and waits until GitHub has
-//! recomputed whether the next one is mergeable. The first stop ends the run.
-//! Nothing outside the list is touched.
+//! waits for Codex's review to end (stops on a new unanswered note, on
+//! "usage limits" or a failed review unless the owner said `--no-codex-ok`);
+//! moves a PR stacked on a squash-merged PR onto that PR's base without the
+//! base's commits (`git rebase --onto`) and changes its base; otherwise
+//! rebases on the fresh base; unites conflicts where both sides only added
+//! lines, runs the local checks after such a union, stops on anything else;
+//! pushes with `--force-with-lease`, waits for the CI, merges with
+//! `gh pr merge --squash --delete-branch` and believes the merge only when
+//! GitHub shows the PR MERGED. The first stop ends the run. Nothing outside
+//! the list is touched.
 
+pub mod resolve;
+pub mod review;
+
+use review::Review;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -24,7 +33,7 @@ use std::time::{Duration, Instant};
 /// The login of the Codex reviewer (GraphQL gives bots without `[bot]`).
 pub const CODEX: &str = "chatgpt-codex-connector";
 
-/// The file whose conflicts are resolved by keeping both sides.
+/// The changelog: its conflicts are resolved by keeping both sides.
 pub const CHANGELOG: &str = "CHANGELOG.md";
 
 /// Why a PR from a fork is left alone: its branch is not in `origin`, and a
@@ -60,6 +69,14 @@ pub struct Opts {
     pub no_checks_grace: Duration,
     /// How long to wait for a merge to show and for the next PR's mergeable.
     pub mergeable_timeout: Duration,
+    /// How long Codex's review may stay running before `--apply` decides.
+    pub codex_wait: Duration,
+    /// The owner's word: merge although Codex made no review (usage limits,
+    /// a failed review, still running after `codex_wait`).
+    pub no_codex_ok: bool,
+    /// The local checks run (`sh -c`, in the worktree) after a conflict was
+    /// resolved by keeping both sides; empty: none.
+    pub check: String,
 }
 
 impl Default for Opts {
@@ -75,9 +92,19 @@ impl Default for Opts {
             poll: Duration::from_secs(20),
             no_checks_grace: Duration::from_secs(120),
             mergeable_timeout: Duration::from_secs(5 * 60),
+            codex_wait: Duration::from_secs(15 * 60),
+            no_codex_ok: false,
+            check: DEFAULT_CHECK.into(),
         }
     }
 }
+
+/// The checks after a union: fmt, clippy with warnings as errors, the tests,
+/// through `heavy-run` where there is one (the shared queue of heavy jobs).
+/// A checkout without `Cargo.toml` has none.
+pub const DEFAULT_CHECK: &str = "[ -f Cargo.toml ] || exit 0; \
+H=; command -v heavy-run >/dev/null 2>&1 && H=heavy-run; \
+$H sh -c 'cargo fmt --check && cargo clippy --all-targets -q -- -D warnings && cargo test -q'";
 
 // ---------------------------------------------------------------- running tools
 
@@ -262,6 +289,42 @@ pub struct Pr {
     pub last_commit_at: String,
     /// Its head branch lives in another repository (a fork).
     pub fork: bool,
+    /// Its commits as GitHub lists them (base...head), oldest first.
+    pub commits: Vec<CommitInfo>,
+}
+
+/// One commit of a PR: besides its id, what survives a rebase (the headline
+/// and the author date).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommitInfo {
+    pub oid: String,
+    pub headline: String,
+    pub authored: String,
+}
+
+impl CommitInfo {
+    /// The same commit, or the same commit rebased.
+    fn same(&self, other: &CommitInfo) -> bool {
+        (!self.oid.is_empty() && self.oid == other.oid)
+            || (!self.authored.is_empty()
+                && self.authored == other.authored
+                && self.headline == other.headline)
+    }
+}
+
+fn commits_of(v: &Value) -> Vec<CommitInfo> {
+    v.get("commits")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|c| CommitInfo {
+                    oid: st(c, "oid"),
+                    headline: st(c, "messageHeadline"),
+                    authored: st(c, "authoredDate"),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn st(v: &Value, k: &str) -> String {
@@ -297,6 +360,7 @@ pub fn parse_pr(v: &Value) -> Pr {
             .get("isCrossRepository")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        commits: commits_of(v),
     }
 }
 
@@ -474,15 +538,93 @@ fn codex_stop(notes: &[CodexNote]) -> Option<String> {
     })
 }
 
+// ---------------------------------------------------------------- Codex's review
+
+/// Codex's comments of a PR, every page (REST issue comments).
+fn issue_comments(o: &Opts, repo: &str, n: u64) -> Result<Vec<Value>, String> {
+    let mut all = Vec::new();
+    for page in 1..=MAX_COMMENT_PAGES {
+        let path = format!("repos/{repo}/issues/{n}/comments?per_page=100&page={page}");
+        let v = o.gh_json(&["api", &path])?;
+        let items = v
+            .as_array()
+            .ok_or_else(|| format!("#{n}: the comments are not a list"))?;
+        all.extend(items.iter().cloned());
+        if items.len() < 100 {
+            return Ok(all);
+        }
+    }
+    Err(format!(
+        "#{n}: more than {MAX_COMMENT_PAGES} pages of comments"
+    ))
+}
+
+/// At most this many pages of 100 PR comments are read.
+const MAX_COMMENT_PAGES: usize = 50;
+
+/// What to do about a review state: `Ok` goes on (with what to log), `Err`
+/// stops. `Running` is decided by the caller.
+fn review_verdict(o: &Opts, r: &Review) -> Result<String, String> {
+    let owner_ok = |why: &str| {
+        if o.no_codex_ok {
+            Ok(format!(
+                "Codex: {why}; merging without its review (--no-codex-ok)"
+            ))
+        } else {
+            Err(format!(
+                "Codex: {why} — that is no clean review; --no-codex-ok merges without it"
+            ))
+        }
+    };
+    match r {
+        Review::Limit => owner_ok("usage limits reached, no review"),
+        Review::Failed { .. } => owner_ok(&r.word()),
+        Review::Running { .. } => owner_ok(&format!(
+            "the review still runs after {} min",
+            o.codex_wait.as_secs().div_ceil(60)
+        )),
+        _ => Ok(format!("Codex: {}", r.word())),
+    }
+}
+
+/// Waits while Codex's review runs (at most `codex_wait`), then decides:
+/// usage limits, a failed review or one still running stop unless
+/// `no_codex_ok`; an unanswered inline note newer than `cutoff` stops.
+fn codex_gate(o: &Opts, repo: &str, n: u64, cutoff: &str) -> Result<String, String> {
+    let start = Instant::now();
+    let mut said = false;
+    let review = loop {
+        let r = review::review_of(&issue_comments(o, repo, n)?, cutoff);
+        if !matches!(r, Review::Running { .. }) || start.elapsed() >= o.codex_wait {
+            break r;
+        }
+        if !said {
+            log(&format!(
+                "#{n}: Codex {}; waiting (at most {} min)",
+                r.word(),
+                o.codex_wait.as_secs().div_ceil(60)
+            ));
+            said = true;
+        }
+        std::thread::sleep(o.poll);
+    };
+    let word = review_verdict(o, &review)?;
+    if let Some(s) = codex_stop(&codex_notes(o, repo, n, cutoff)?) {
+        return Err(s);
+    }
+    Ok(word)
+}
+
 // ---------------------------------------------------------------- conflicts
 
 /// Whether a head still merges into its base.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Conflict {
     None,
-    /// Only `CHANGELOG.md` conflicts: `--apply` keeps both sides.
-    ChangelogOnly,
-    /// These files conflict (`CHANGELOG.md` among them if it does).
+    /// Only files where both sides added lines to a list (see
+    /// [`resolve`]): `--apply` keeps both sides.
+    Resolvable(Vec<String>),
+    /// These files conflict (all of them, the resolvable ones too).
     Code(Vec<String>),
     Unknown(String),
 }
@@ -491,48 +633,63 @@ impl Conflict {
     fn word(&self) -> String {
         match self {
             Conflict::None => "none".into(),
-            Conflict::ChangelogOnly => format!("only {CHANGELOG} (both sides kept)"),
+            Conflict::Resolvable(f) => {
+                format!("only added lines in {} (both sides kept)", f.join(", "))
+            }
             Conflict::Code(f) => format!("in code: {}", f.join(", ")),
             Conflict::Unknown(e) => format!("unknown ({e})"),
         }
     }
 }
 
-fn conflict_of_files(files: Vec<String>) -> Conflict {
-    if files.is_empty() {
-        Conflict::Unknown("a conflict without files".into())
-    } else if files.iter().all(|f| f == CHANGELOG) {
-        Conflict::ChangelogOnly
-    } else {
-        Conflict::Code(files)
-    }
-}
-
 /// `git merge-tree --write-tree` of two commits: changes nothing on disk.
-pub fn merge_conflict(o: &Opts, repo_dir: &Path, base: &str, head: &str) -> Conflict {
-    let r = o.git_in(
-        repo_dir,
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            base,
-            head,
-        ],
-    );
-    match r {
+/// With `merge_base`, only the changes from it to `head` are merged — the
+/// rebase of a stacked PR without its base's commits. Each conflicted file
+/// of the result tree is tried with [`resolve::resolve`].
+pub fn merge_conflict(
+    o: &Opts,
+    repo_dir: &Path,
+    base: &str,
+    head: &str,
+    merge_base: Option<&str>,
+) -> Conflict {
+    let mb = merge_base.map(|m| format!("--merge-base={m}"));
+    let mut args = vec![
+        "-c",
+        "merge.conflictStyle=diff3",
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+    ];
+    if let Some(m) = &mb {
+        args.push(m);
+    }
+    args.extend([base, head]);
+    match o.git_in(repo_dir, &args) {
         Ok(out) if out.code == 0 => Conflict::None,
         Ok(out) if out.code == 1 => {
-            let files: BTreeSet<String> = out
-                .stdout
-                .lines()
-                .skip(1)
+            let mut lines = out.stdout.lines();
+            let tree = lines.next().unwrap_or("").trim().to_string();
+            let files: Vec<String> = lines
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
                 .map(String::from)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
                 .collect();
-            conflict_of_files(files.into_iter().collect())
+            if files.is_empty() {
+                return Conflict::Unknown("a conflict without files".into());
+            }
+            let resolvable = files.iter().all(|f| {
+                o.git_ok(repo_dir, &["cat-file", "-p", &format!("{tree}:{f}")])
+                    .is_ok_and(|text| resolve::resolve(f, &text).is_ok())
+            });
+            if resolvable {
+                Conflict::Resolvable(files)
+            } else {
+                Conflict::Code(files)
+            }
         }
         Ok(out) => Conflict::Unknown(first_line(&out)),
         Err(e) => Conflict::Unknown(e),
@@ -546,6 +703,150 @@ fn fetch(o: &Opts, branches: &[&str]) -> Result<(), String> {
     }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     o.git_ok(&o.checkout, &a).map(|_| ())
+}
+
+// ---------------------------------------------------------------- stacked PRs
+
+/// A PR built on another PR of ours that was merged by squash: its own
+/// commits are the ones after `old_base`; they go onto `onto` (the merged
+/// PR's base) without the base's commits, which squashed are on `onto`
+/// already as one other commit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stack {
+    /// The merged PR it was built on.
+    pub on: u64,
+    /// The last commit of that PR in this PR's history.
+    pub old_base: String,
+    /// The branch the merged PR went into.
+    pub onto: String,
+    /// How many commits are its own (0: told by ancestry, not counted).
+    pub own: usize,
+}
+
+const STACK_FIELDS: &str = "number,state,headRefName,baseRefName,headRefOid,commits";
+
+/// The merged PR among `candidates` (`gh pr list --json` of [`STACK_FIELDS`])
+/// whose commits `pr` carries — the same commit or the same commit rebased
+/// (headline and author date) — and where they end in `pr`'s list. Of
+/// several, the one ending last. A PR made only of such commits is an error.
+pub fn stack_on(pr: &Pr, candidates: &[Value]) -> Result<Option<Stack>, String> {
+    let mut best: Option<(usize, Stack)> = None;
+    for c in candidates {
+        let n = c.get("number").and_then(Value::as_u64).unwrap_or(0);
+        if st(c, "state") != "MERGED" || n == pr.number {
+            continue;
+        }
+        let mut theirs = commits_of(c);
+        theirs.push(CommitInfo {
+            oid: st(c, "headRefOid"),
+            headline: String::new(),
+            authored: String::new(),
+        });
+        let Some(i) = pr
+            .commits
+            .iter()
+            .rposition(|m| theirs.iter().any(|t| t.same(m)))
+        else {
+            continue;
+        };
+        if i + 1 >= pr.commits.len() {
+            return Err(format!(
+                "every commit of #{} is in merged #{n} already: nothing of its own to land",
+                pr.number
+            ));
+        }
+        if best.as_ref().is_none_or(|(b, _)| i > *b) {
+            let stack = Stack {
+                on: n,
+                old_base: pr.commits[i].oid.clone(),
+                onto: st(c, "baseRefName"),
+                own: pr.commits.len() - 1 - i,
+            };
+            best = Some((i, stack));
+        }
+    }
+    Ok(best.map(|(_, s)| s))
+}
+
+fn is_ancestor(o: &Opts, a: &str, b: &str) -> bool {
+    o.git_in(&o.checkout, &["merge-base", "--is-ancestor", a, b])
+        .is_ok_and(|r| r.code == 0)
+}
+
+fn merged_prs(o: &Opts, repo: &str, key: &str, branch: &str) -> Result<Vec<Value>, String> {
+    let v = o.gh_json(&[
+        "pr",
+        "list",
+        "--repo",
+        repo,
+        key,
+        branch,
+        "--state",
+        "merged",
+        "--json",
+        STACK_FIELDS,
+        "--limit",
+        "30",
+    ])?;
+    Ok(v.as_array().cloned().unwrap_or_default())
+}
+
+/// Whether `pr` stands on a PR of ours merged by squash. Two ways it shows:
+/// its base is still the merged PR's branch; or GitHub moved its base to
+/// the merged PR's base when that branch was deleted, and its commits still
+/// carry the merged PR's ones. `origin/<head>` must be fetched.
+pub fn find_stack(o: &Opts, repo: &str, pr: &Pr) -> Result<Option<Stack>, String> {
+    let mut on_base = merged_prs(o, repo, "--head", &pr.base)?;
+    if !on_base.is_empty() {
+        if let Some(s) = stack_on(pr, &on_base)? {
+            return Ok(Some(s));
+        }
+        // Its list leaves the base's commits out (they are on the base
+        // branch); the merged head is then in its history.
+        on_base.sort_by_key(|c| std::cmp::Reverse(c.get("number").and_then(Value::as_u64)));
+        let head = format!("refs/remotes/origin/{}", pr.head);
+        for c in &on_base {
+            let h = st(c, "headRefOid");
+            if !h.is_empty() && is_ancestor(o, &h, &head) {
+                return Ok(Some(Stack {
+                    on: c.get("number").and_then(Value::as_u64).unwrap_or(0),
+                    old_base: h,
+                    onto: st(c, "baseRefName"),
+                    own: 0,
+                }));
+            }
+        }
+        let n = on_base[0]
+            .get("number")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        return Err(format!(
+            "its base {} is the branch of merged #{n}, but where #{n}'s commits end in it is not known",
+            pr.base
+        ));
+    }
+    // One commit is its own: nothing of another PR to leave out.
+    if pr.commits.len() < 2 {
+        return Ok(None);
+    }
+    stack_on(pr, &merged_prs(o, repo, "--base", &pr.base)?)
+}
+
+impl Stack {
+    fn word(&self) -> String {
+        let own = if self.own > 0 {
+            format!("its {} commit(s)", self.own)
+        } else {
+            "its own commits".into()
+        };
+        format!(
+            "stacked on merged #{}: {own} go onto {} without #{}'s (after {})",
+            self.on,
+            self.onto,
+            self.on,
+            &self.old_base[..self.old_base.len().min(10)]
+        )
+    }
 }
 
 // ---------------------------------------------------------------- the order
@@ -587,6 +888,10 @@ pub struct PlanRow {
     pub pr: Pr,
     pub conflict: Conflict,
     pub codex: Vec<CodexNote>,
+    /// Where Codex's review stands.
+    pub review: Review,
+    /// Built on a PR of ours merged by squash.
+    pub stack: Option<Stack>,
     /// Why `--apply` would stop on it now (empty: it would go).
     pub blockers: Vec<String>,
 }
@@ -618,6 +923,32 @@ impl Plan {
     }
 }
 
+/// The conflict of an open PR of the repository itself with what it would
+/// be rebased on; a stack found on the way, or why it could not be told.
+fn conflict_of(o: &Opts, repo: &str, p: &Pr) -> (Conflict, Option<Stack>, Option<String>) {
+    if let Err(e) = fetch(o, &[&p.base, &p.head]) {
+        return (Conflict::Unknown(e), None, None);
+    }
+    let (stack, err) = match find_stack(o, repo, p) {
+        Ok(s) => (s, None),
+        Err(e) => (None, Some(format!("stacked: {e}"))),
+    };
+    let onto = stack.as_ref().map_or(p.base.clone(), |s| s.onto.clone());
+    if onto != p.base {
+        if let Err(e) = fetch(o, &[&onto]) {
+            return (Conflict::Unknown(e), stack, err);
+        }
+    }
+    let c = merge_conflict(
+        o,
+        &o.checkout,
+        &format!("refs/remotes/origin/{onto}"),
+        &format!("refs/remotes/origin/{}", p.head),
+        stack.as_ref().map(|s| s.old_base.as_str()),
+    );
+    (c, stack, err)
+}
+
 pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
     let repo = o.repo_name()?;
     let numbers: Vec<u64> = if numbers.is_empty() {
@@ -641,25 +972,20 @@ pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
     let open: Vec<&Pr> = prs.iter().filter(|p| p.state == "OPEN").collect();
     let mut rows = Vec::new();
     for p in &prs {
-        // Each PR fetches its own two branches: one that cannot be fetched
+        let mut blockers = Vec::new();
+        // Each PR fetches its own branches: one that cannot be fetched
         // leaves the others' conflicts known.
-        let conflict = if p.state != "OPEN" {
-            Conflict::Unknown(format!("the PR is {}", p.state))
+        let (conflict, stack) = if p.state != "OPEN" {
+            (Conflict::Unknown(format!("the PR is {}", p.state)), None)
         } else if p.fork {
-            Conflict::Unknown(FORK.into())
+            (Conflict::Unknown(FORK.into()), None)
         } else {
-            match fetch(o, &[&p.base, &p.head]) {
-                Err(e) => Conflict::Unknown(e),
-                Ok(()) => merge_conflict(
-                    o,
-                    &o.checkout,
-                    &format!("refs/remotes/origin/{}", p.base),
-                    &format!("refs/remotes/origin/{}", p.head),
-                ),
-            }
+            let (c, s, err) = conflict_of(o, &repo, p);
+            blockers.extend(err);
+            (c, s)
         };
         let codex = codex_notes(o, &repo, p.number, &p.last_commit_at)?;
-        let mut blockers = Vec::new();
+        let review = review::review_of(&issue_comments(o, &repo, p.number)?, &p.last_commit_at);
         if p.state != "OPEN" {
             blockers.push(format!("it is {}", p.state.to_lowercase()));
         }
@@ -677,6 +1003,12 @@ pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
             }
             _ => {}
         }
+        // A running review is waited for; the rest is decided now.
+        if !matches!(review, Review::Running { .. }) {
+            if let Err(e) = review_verdict(o, &review) {
+                blockers.push(e);
+            }
+        }
         if let Some(s) = codex_stop(&codex) {
             blockers.push(s);
         }
@@ -684,6 +1016,8 @@ pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
             pr: p.clone(),
             conflict,
             codex,
+            review,
+            stack,
             blockers,
         });
     }
@@ -696,7 +1030,7 @@ pub fn render_plan(p: &Plan) -> String {
     for r in &p.rows {
         let pr = &r.pr;
         s += &format!(
-            "\n#{} {}{}\n  {} → {}   CI: {}   mergeable: {} ({})\n  conflict with {}: {}\n",
+            "\n#{} {}{}\n  {} → {}   CI: {}   mergeable: {} ({})\n",
             pr.number,
             pr.title,
             if pr.draft { " [draft]" } else { "" },
@@ -705,9 +1039,18 @@ pub fn render_plan(p: &Plan) -> String {
             pr.ci.word(),
             pr.mergeable,
             pr.merge_state,
-            pr.base,
-            r.conflict.word()
         );
+        if let Some(st) = &r.stack {
+            s += &format!("  {}\n", st.word());
+        }
+        let onto = r.stack.as_ref().map_or(&pr.base, |s| &s.onto);
+        s += &format!("  conflict with {onto}: {}\n", r.conflict.word());
+        let wait = if matches!(r.review, Review::Running { .. }) {
+            " — --apply waits for it"
+        } else {
+            ""
+        };
+        s += &format!("  Codex review: {}{wait}\n", r.review.word());
         if r.codex.is_empty() {
             s += "  Codex: no unanswered notes\n";
         } else {
@@ -814,15 +1157,28 @@ fn find_worktree(o: &Opts, branch: &str) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
-/// Rebases the worktree's HEAD on `onto`, keeping both sides of a conflict
-/// in `CHANGELOG.md`; any other conflict aborts the rebase and is the error.
-fn rebase(o: &Opts, wt: &Path, onto: &str, scratch: &Path) -> Result<(), String> {
-    let mut r = o.git_in(wt, &["rebase", "--no-autostash", onto])?;
+/// Rebases the worktree's HEAD on `onto` — with `upstream`, only the commits
+/// after it (`git rebase --onto`). A conflict where both sides only added
+/// lines to a list is resolved by keeping both ([`resolve`]); any other
+/// aborts the rebase and is the error. `Ok`: the files resolved so.
+fn rebase(o: &Opts, wt: &Path, onto: &str, upstream: Option<&str>) -> Result<Vec<String>, String> {
+    let mut args = vec![
+        "-c",
+        "merge.conflictStyle=diff3",
+        "rebase",
+        "--no-autostash",
+    ];
+    match upstream {
+        Some(u) => args.extend(["--onto", onto, u]),
+        None => args.push(onto),
+    }
+    let mut r = o.git_in(wt, &args)?;
+    let mut resolved: BTreeSet<String> = BTreeSet::new();
     for _ in 0..10_000 {
         if r.ok {
-            return Ok(());
+            return Ok(resolved.into_iter().collect());
         }
-        let abort = |why: String| -> Result<(), String> {
+        let abort = |why: String| -> Result<Vec<String>, String> {
             let _ = o.git_in(wt, &["rebase", "--abort"]);
             Err(why)
         };
@@ -835,48 +1191,108 @@ fn rebase(o: &Opts, wt: &Path, onto: &str, scratch: &Path) -> Result<(), String>
         if files.is_empty() {
             return abort(format!("rebase failed: {}", first_line(&r)));
         }
-        if files.iter().any(|f| f != CHANGELOG) {
-            return abort(format!("conflict in code: {}", files.join(", ")));
+        let code: Vec<&String> = files
+            .iter()
+            .filter(|f| resolve::kind_of(f).is_none())
+            .collect();
+        if !code.is_empty() {
+            let names: Vec<&str> = code.iter().map(|s| s.as_str()).collect();
+            return abort(format!("conflict in code: {}", names.join(", ")));
         }
-        let stage = |n: u8| o.git_ok(wt, &["show", &format!(":{n}:{CHANGELOG}")]);
-        let (Ok(ours), Ok(theirs)) = (stage(2), stage(3)) else {
-            return abort(format!("{CHANGELOG} is deleted on one side"));
-        };
-        let base = stage(1).unwrap_or_default();
-        std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
-        let put = |name: &str, text: &str| -> Result<String, String> {
-            let p = scratch.join(name);
-            std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))?;
-            Ok(p.to_string_lossy().into_owned())
-        };
-        let (po, pb, pt) = (
-            put("ours", &ours)?,
-            put("base", &base)?,
-            put("theirs", &theirs)?,
-        );
-        let merged = o.git_in(wt, &["merge-file", "-p", "--union", &po, &pb, &pt])?;
-        if merged.code < 0 {
-            return abort(format!("git merge-file: {}", first_line(&merged)));
+        for f in &files {
+            let Ok(text) = std::fs::read_to_string(wt.join(f)) else {
+                return abort(format!("conflict in {f}: one side deleted it"));
+            };
+            match resolve::resolve(f, &text) {
+                Ok(t) => std::fs::write(wt.join(f), t).map_err(|e| format!("{f}: {e}"))?,
+                Err(why) => {
+                    return abort(format!("conflict in {f} is not only added lines: {why}"))
+                }
+            }
+            o.git_ok(wt, &["add", "--", f])?;
+            resolved.insert(f.clone());
         }
-        std::fs::write(wt.join(CHANGELOG), merged.stdout).map_err(|e| e.to_string())?;
-        o.git_ok(wt, &["add", CHANGELOG])?;
-        r = o.git_in(wt, &["rebase", "--continue"])?;
+        r = o.git_in(
+            wt,
+            &["-c", "merge.conflictStyle=diff3", "rebase", "--continue"],
+        )?;
     }
     let _ = o.git_in(wt, &["rebase", "--abort"]);
     Err("rebase did not end".into())
 }
 
-/// Waits until the PR's head is `oid` and its checks are done.
+/// The local checks after a union ([`Opts::check`]); `Err` on red.
+fn run_check(o: &Opts, wt: &Path) -> Result<(), String> {
+    if o.check.trim().is_empty() {
+        return Ok(());
+    }
+    let r = exec("sh", &["-c", &o.check], wt, &[])?;
+    if r.ok {
+        return Ok(());
+    }
+    let all = format!("{}{}", r.stdout, r.stderr);
+    let tail: Vec<&str> = all.lines().filter(|l| !l.trim().is_empty()).collect();
+    for l in &tail[tail.len().saturating_sub(15)..] {
+        log(&format!("  | {l}"));
+    }
+    Err(format!(
+        "the local checks are red (exit {}): {}",
+        r.code,
+        tail.last().copied().unwrap_or("")
+    ))
+}
+
+/// Closes and reopens a PR: a new head whose push started no checks gets
+/// them on `reopened`, one of the events a `pull_request` workflow runs on
+/// by default. Believed only when GitHub shows it open again.
+fn restart_ci(o: &Opts, repo: &str, n: u64) -> Result<(), String> {
+    let num = n.to_string();
+    let closed = o.gh(&["pr", "close", &num, "--repo", repo]);
+    let reopened = o.gh(&["pr", "reopen", &num, "--repo", repo]);
+    let start = Instant::now();
+    loop {
+        if st(&view(o, repo, n, "state")?, "state") == "OPEN" {
+            return Ok(());
+        }
+        if start.elapsed() >= o.mergeable_timeout {
+            let said = [closed.err(), reopened.err()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "closed #{n} to start its CI, but it is not open again — reopen it by hand ({said})"
+            ));
+        }
+        std::thread::sleep(o.poll);
+    }
+}
+
+/// Waits until the PR's head is `oid` and its checks are done. A PR that
+/// had checks and gets none on the new head within `no_checks_grace` is
+/// closed and reopened once to start them.
 fn wait_ci(o: &Opts, repo: &str, n: u64, oid: &str, had_checks: bool) -> Result<Ci, String> {
     let start = Instant::now();
+    let mut since = Instant::now();
+    let mut restarted = false;
     loop {
         let v = view(o, repo, n, "headRefOid,statusCheckRollup,state")?;
         if st(&v, "headRefOid") == oid {
             match ci_of(v.get("statusCheckRollup").unwrap_or(&Value::Null)) {
                 Ci::Red(names) => return Err(format!("CI red: {}", names.join(", "))),
                 Ci::Green(k) => return Ok(Ci::Green(k)),
-                Ci::None if !had_checks && start.elapsed() >= o.no_checks_grace => {
-                    return Ok(Ci::None)
+                Ci::None if since.elapsed() >= o.no_checks_grace => {
+                    if !had_checks {
+                        return Ok(Ci::None);
+                    }
+                    if !restarted {
+                        log(&format!(
+                            "#{n}: no checks on the new head; closing and reopening to start them"
+                        ));
+                        restart_ci(o, repo, n)?;
+                        restarted = true;
+                        since = Instant::now();
+                    }
                 }
                 _ => {}
             }
@@ -894,11 +1310,14 @@ fn wait_ci(o: &Opts, repo: &str, n: u64, oid: &str, had_checks: bool) -> Result<
 fn wait_merged(o: &Opts, repo: &str, n: u64) -> Result<(), String> {
     let start = Instant::now();
     loop {
-        if st(&view(o, repo, n, "state")?, "state") == "MERGED" {
-            return Ok(());
+        // The network may drop one look; only the answer counts.
+        if let Ok(v) = view(o, repo, n, "state") {
+            if st(&v, "state") == "MERGED" {
+                return Ok(());
+            }
         }
         if start.elapsed() >= o.mergeable_timeout {
-            return Err("merge requested, but the PR is not merged".into());
+            return Err("merge requested, but GitHub does not show the PR merged".into());
         }
         std::thread::sleep(o.poll);
     }
@@ -922,7 +1341,56 @@ fn log(msg: &str) {
     eprintln!("land: {msg}");
 }
 
-/// One PR: rebase, push, CI, Codex, merge. `Err` is the reason to stop.
+/// Changes the PR's base on GitHub; believed when GitHub shows it.
+fn set_base(o: &Opts, repo: &str, n: u64, base: &str) -> Result<(), String> {
+    let said = o.gh(&["pr", "edit", &n.to_string(), "--repo", repo, "--base", base]);
+    let start = Instant::now();
+    loop {
+        if let Ok(v) = view(o, repo, n, "baseRefName") {
+            if st(&v, "baseRefName") == base {
+                return Ok(());
+            }
+        }
+        if start.elapsed() >= o.mergeable_timeout {
+            return Err(format!(
+                "the base of #{n} did not become {base}{}",
+                said.err().map(|e| format!(" ({e})")).unwrap_or_default()
+            ));
+        }
+        std::thread::sleep(o.poll);
+    }
+}
+
+/// Pushes `new` over the PR's branch, leased on its old head. A push whose
+/// answer was lost counts when `origin` shows the branch at `new`.
+fn push(o: &Opts, wt: &Path, pr: &Pr, new: &str) -> Result<(), String> {
+    let lease = format!("--force-with-lease=refs/heads/{}:{}", pr.head, pr.head_oid);
+    let dst = format!("HEAD:refs/heads/{}", pr.head);
+    let Err(e) = o.git_ok(wt, &["push", "-q", &lease, "origin", &dst]) else {
+        return Ok(());
+    };
+    let there = fetch(o, &[&pr.head])
+        .and_then(|_| {
+            o.git_ok(
+                &o.checkout,
+                &["rev-parse", &format!("refs/remotes/origin/{}", pr.head)],
+            )
+        })
+        .map(|s| s.trim() == new)
+        .unwrap_or(false);
+    if there {
+        log(&format!(
+            "#{}: push said {e}, but the branch is there",
+            pr.number
+        ));
+        Ok(())
+    } else {
+        Err(e)
+    }
+}
+
+/// One PR: Codex, rebase (or move off a merged base), checks, push, CI,
+/// merge. `Err` is the reason to stop.
 fn land_one(o: &Opts, repo: &str, n: u64) -> Result<(), String> {
     let pr = load_pr(o, repo, n)?;
     if pr.state != "OPEN" {
@@ -937,10 +1405,11 @@ fn land_one(o: &Opts, repo: &str, n: u64) -> Result<(), String> {
     if pr.head.is_empty() || pr.base.is_empty() || pr.head_oid.is_empty() {
         return Err("gh gave no head or base".into());
     }
-    if let Some(s) = codex_stop(&codex_notes(o, repo, n, &pr.last_commit_at)?) {
-        return Err(s);
-    }
-    fetch(o, &[&pr.base, &pr.head])?;
+    log(&format!(
+        "#{n}: {}",
+        codex_gate(o, repo, n, &pr.last_commit_at)?
+    ));
+    fetch(o, &[&pr.head])?;
     let remote_head = o.git_ok(
         &o.checkout,
         &["rev-parse", &format!("refs/remotes/origin/{}", pr.head)],
@@ -951,7 +1420,14 @@ fn land_one(o: &Opts, repo: &str, n: u64) -> Result<(), String> {
             pr.head
         ));
     }
+    let stack = find_stack(o, repo, &pr).map_err(|e| format!("stacked: {e}"))?;
+    let onto = stack.as_ref().map_or(pr.base.clone(), |s| s.onto.clone());
+    fetch(o, &[&onto])?;
+    if let Some(s) = &stack {
+        log(&format!("#{n}: {}", s.word()));
+    }
     let mut own = None;
+    let mut users = false;
     let wt = match find_worktree(o, &pr.head)? {
         Some(dir) => {
             let dirty = o.git_ok(&dir, &["status", "--porcelain", "--untracked-files=no"])?;
@@ -968,6 +1444,7 @@ fn land_one(o: &Opts, repo: &str, n: u64) -> Result<(), String> {
                 ));
             }
             log(&format!("#{n}: using the worktree {}", dir.display()));
+            users = true;
             dir
         }
         None => {
@@ -989,37 +1466,58 @@ fn land_one(o: &Opts, repo: &str, n: u64) -> Result<(), String> {
             dir
         }
     };
-    let scratch = o
-        .work_dir
-        .join(format!("land-merge-{n}-{}", std::process::id()));
-    let rebased = rebase(
+    // A stop after the rebase leaves a person's worktree where it was.
+    let undo = |why: String| -> Result<(), String> {
+        if users {
+            let _ = o.git_in(&wt, &["reset", "-q", "--hard", &pr.head_oid]);
+        }
+        Err(why)
+    };
+    let resolved = rebase(
         o,
         &wt,
-        &format!("refs/remotes/origin/{}", pr.base),
-        &scratch,
-    );
-    let _ = std::fs::remove_dir_all(&scratch);
-    rebased?;
-    let new = o.git_ok(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
-    if new != pr.head_oid {
-        let lease = format!("--force-with-lease=refs/heads/{}:{}", pr.head, pr.head_oid);
-        let dst = format!("HEAD:refs/heads/{}", pr.head);
-        o.git_ok(&wt, &["push", "-q", &lease, "origin", &dst])?;
+        &format!("refs/remotes/origin/{onto}"),
+        stack.as_ref().map(|s| s.old_base.as_str()),
+    )?;
+    if !resolved.is_empty() {
         log(&format!(
-            "#{n}: rebased on {} and pushed {}",
-            pr.base,
+            "#{n}: kept both sides in {}; running the local checks",
+            resolved.join(", ")
+        ));
+        if let Err(e) = run_check(o, &wt) {
+            return undo(e);
+        }
+    }
+    let new = o.git_ok(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
+    // The base first, the push second: the push then starts the CI against
+    // the new base (a base change alone sends only `edited`).
+    if onto != pr.base {
+        if let Err(e) = set_base(o, repo, n, &onto) {
+            return undo(e);
+        }
+        log(&format!("#{n}: base is now {onto}"));
+    }
+    if new != pr.head_oid {
+        if let Err(e) = push(o, &wt, &pr, &new) {
+            return undo(e);
+        }
+        log(&format!(
+            "#{n}: rebased on {onto} and pushed {}",
             &new[..10]
         ));
     } else {
-        log(&format!("#{n}: already on {}", pr.base));
+        log(&format!("#{n}: already on {onto}"));
     }
     drop(own);
     let ci = wait_ci(o, repo, n, &new, pr.ci != Ci::None)?;
     log(&format!("#{n}: CI {}", ci.word()));
-    if let Some(s) = codex_stop(&codex_notes(o, repo, n, &pr.last_commit_at)?) {
-        return Err(s);
-    }
-    o.gh(&[
+    log(&format!(
+        "#{n}: {}",
+        codex_gate(o, repo, n, &pr.last_commit_at)?
+    ));
+    // gh's exit status is not believed either way: the network drops
+    // answers. Only GitHub showing the PR merged counts.
+    let said = o.gh(&[
         "pr",
         "merge",
         &n.to_string(),
@@ -1029,13 +1527,20 @@ fn land_one(o: &Opts, repo: &str, n: u64) -> Result<(), String> {
         "--delete-branch",
         "--match-head-commit",
         &new,
-    ])?;
-    wait_merged(o, repo, n)?;
+    ]);
+    if let Err(e) = &said {
+        log(&format!("#{n}: gh pr merge said: {e}; asking GitHub"));
+    }
+    wait_merged(o, repo, n).map_err(|e| match said {
+        Err(said) => format!("{e} ({said})"),
+        Ok(_) => e,
+    })?;
     log(&format!("#{n}: merged"));
     Ok(())
 }
 
-/// Lands exactly `list`, in its order; the first stop ends the run.
+/// Lands exactly `list`, one by one in its order; the first stop ends the
+/// run.
 pub fn apply(o: &Opts, list: &[u64]) -> Result<Vec<(u64, Outcome)>, String> {
     let repo = o.repo_name()?;
     let mut out: Vec<(u64, Outcome)> = list.iter().map(|n| (*n, Outcome::NotStarted)).collect();
@@ -1089,6 +1594,12 @@ const USAGE: &str = "usage: brighella land --plan [--repo OWNER/REPO] [PR…]
   --checkout DIR     the local clone (default: the current folder)
   --work-dir DIR     where worktrees of our own go (default: ~/build)
   --ci-timeout MIN   wait for the CI at most this long (default: 20)
+  --codex-wait MIN   wait for a running Codex review at most this long (default: 15)
+  --no-codex-ok      the owner's word: merge although Codex made no review
+                     (usage limits, failed, still running after --codex-wait)
+  --check CMD        the local checks after a conflict resolved by keeping
+                     both sides (sh -c, in the worktree; '' for none;
+                     default: fmt --check, clippy -D warnings, tests via heavy-run)
   --poll SECS        between looks at GitHub (default: 20)";
 
 pub fn main(args: &[String]) -> i32 {
@@ -1110,6 +1621,10 @@ pub fn main(args: &[String]) -> i32 {
                 .cloned()
                 .ok_or_else(|| format!("{key} needs a value"))
         };
+        let minutes = |v: String, k: &str| -> Result<Duration, String> {
+            let m: u64 = v.parse().map_err(|_| format!("{k}: minutes"))?;
+            Ok(Duration::from_secs(m * 60))
+        };
         let r: Result<(), String> = (|| {
             match key {
                 "--plan" => plan_mode = true,
@@ -1117,10 +1632,10 @@ pub fn main(args: &[String]) -> i32 {
                 "--repo" => o.repo = Some(value()?),
                 "--checkout" => o.checkout = PathBuf::from(value()?),
                 "--work-dir" => o.work_dir = PathBuf::from(value()?),
-                "--ci-timeout" => {
-                    let m: u64 = value()?.parse().map_err(|_| "--ci-timeout: minutes")?;
-                    o.ci_timeout = Duration::from_secs(m * 60);
-                }
+                "--ci-timeout" => o.ci_timeout = minutes(value()?, key)?,
+                "--codex-wait" => o.codex_wait = minutes(value()?, key)?,
+                "--no-codex-ok" => o.no_codex_ok = true,
+                "--check" => o.check = value()?,
                 "--poll" => {
                     let s: u64 = value()?.parse().map_err(|_| "--poll: seconds")?;
                     o.poll = Duration::from_secs(s);
