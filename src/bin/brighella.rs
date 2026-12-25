@@ -19,6 +19,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("j2me-check") {
         std::process::exit(brighella::j2me::main(&args[1..]));
     }
+    // The name guesser's grades and the corpus stand's tools.
+    if args.first().map(String::as_str) == Some("grade") {
+        std::process::exit(brighella::name_grade::main(&args[1..]));
+    }
     // An automatic player of J2ME games (Go-Explore on a port, or on the original).
     if args.first().map(String::as_str) == Some("autoplay") {
         std::process::exit(brighella::autoplay::main(&args[1..]));

@@ -35,6 +35,7 @@ pub mod j2me;
 pub mod j2me_audit;
 pub mod j2me_parity;
 pub mod j2me_suite;
+pub mod name_grade;
 pub mod palm;
 pub mod pkg_cache;
 pub mod playthrough;

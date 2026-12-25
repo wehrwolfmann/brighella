@@ -18,6 +18,17 @@
   failing, semdiff — by jar (`engine-order.md`) and in total; a variant's
   `claim` (`not-worse`, `better`) must hold. Its built-in negative control
   cuts the reference down to one engine and requires it to be judged worse.
+- `brighella grade …`: the name guesser's grades and the J2ME corpus
+  stand's tools, formerly Python scripts outside the tree: `metrics` (a
+  names.map against the real names of an open-source build), `truth` (that
+  truth from ProGuard's mapping and the debug build), `twin`, `ewj`, `map`
+  (against a person's names of a twin game), `corpus-sum`, `corpus-table`,
+  `code-quality`, `jar-strings`, `version-match`, `antenna-pp`, `mpgram-lang`,
+  and for twin games `twin-truth` (a twin map as a truth), `twin-map` (the
+  person's names written over a port-rust map) and `pack-texts`.
+  `right-wrong` prints the JSON line a `[[grade]]` of `j2me-check --audits`
+  reads; `self-test` spoils a known case and fails when a spoil goes unseen.
+  The outputs are those of the scripts, byte for byte.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
   that no longer replays is recorded again from the same events with the
   midp-rt under test (`replay --hashes-out`); the new file replaces it only
