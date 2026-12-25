@@ -51,14 +51,17 @@ pr_json() {
 case "$1 $2" in
   "repo view") echo o/r ;;
   "pr list")
+    limit=$(arg_after --limit "$@"); limit=${limit:-30}; got=0
     want_state=$(arg_after --state "$@" | tr a-z A-Z); want_head=$(arg_after --head "$@"); want_base=$(arg_after --base "$@")
     printf '['; sep=''
-    for p in "$D"/pr/*; do
+    for p in $(ls -d "$D"/pr/* | sort -t/ -k1,1 -V -r); do
       n=$(basename "$p")
+      [ "$got" -lt "$limit" ] || break
       [ -z "$want_state" ] || [ "$(cat "$p/state")" = "$want_state" ] || continue
       [ -z "$want_head" ] || [ "$(cat "$p/head")" = "$want_head" ] || continue
       [ -z "$want_base" ] || [ "$(cat "$p/base")" = "$want_base" ] || continue
       printf '%s' "$sep"; pr_json "$n"; sep=','
+      got=$((got + 1))
     done
     echo ']' ;;
   "pr view")
@@ -316,6 +319,7 @@ impl Lab {
             codex_wait: Duration::from_secs(3),
             no_codex_ok: false,
             check: String::new(),
+            merged_limit: 1000,
         }
     }
 
@@ -1417,5 +1421,74 @@ fn a_commit_alike_in_headline_and_date_but_another_change_stops_the_stack() {
         o => panic!("{o:?}"),
     }
     assert_eq!(lab.head_of("n"), before, "nothing pushed, nothing dropped");
+    assert!(!lab.gh_log().contains("pr merge 2"));
+}
+
+// ---------------------------------------------------------------- whitespace, long lists
+
+#[test]
+fn commits_that_differ_only_in_whitespace_are_not_the_same_change() {
+    let lab = Lab::new("whitespace");
+    lab.commit("w1", "main", &[("src/b.rs", "b1 x\nb2\nb3\n".into())]);
+    lab.commit("w2", "main", &[("src/b.rs", "b1  x\nb2\nb3\n".into())]);
+    let (a, b) = (lab.head_of("w1"), lab.head_of("w2"));
+    let o = lab.opts();
+    git(&lab.work, &["fetch", "-q", "origin"]);
+    assert!(!same_commit_patch(&o, 0, &a, &b).unwrap());
+    assert!(
+        same_commit_patch(&o, 0, &a, &a).unwrap(),
+        "the control: one commit is itself"
+    );
+    // The whole PR too: a review of one is not a review of the other.
+    assert!(!same_pr_change(&o, 0, "refs/remotes/origin/main", &a, &b));
+    assert!(same_pr_change(&o, 0, "refs/remotes/origin/main", &a, &a));
+}
+
+/// Thirty merged PRs into main newer than PR 1 (records only).
+fn thirty_newer_merged(lab: &Lab) {
+    for n in 3..=32 {
+        lab.pr(n, "main", "green");
+        lab.put(n, "state", "MERGED\n");
+        lab.put(
+            n,
+            "merged_oid",
+            "0000000000000000000000000000000000000000\n",
+        );
+        lab.put(n, "commits.json", "");
+        lab.put(n, "head", &format!("gone-{n}\n"));
+    }
+}
+
+#[test]
+fn a_stack_s_parent_past_the_first_thirty_merged_prs_is_found() {
+    let lab = stacked_lab("stack-31st");
+    lab.commit("main", "main", &[("src/d.rs", "d1 main\nd2\nd3\n".into())]);
+    assert_eq!(apply(&lab.opts(), &[1]).unwrap(), [(1, Outcome::Merged)]);
+    thirty_newer_merged(&lab);
+
+    let out = apply(&lab.opts(), &[2]).unwrap();
+    assert_eq!(out, [(2, Outcome::Merged)], "{}", lab.gh_log());
+    assert_eq!(
+        lab.origin(&["diff", "--name-only", "main~1", "main"]),
+        "src/c.rs"
+    );
+}
+
+#[test]
+fn a_list_of_merged_prs_that_may_be_cut_stops() {
+    let lab = stacked_lab("stack-cut");
+    lab.commit("main", "main", &[("src/d.rs", "d1 main\nd2\nd3\n".into())]);
+    assert_eq!(apply(&lab.opts(), &[1]).unwrap(), [(1, Outcome::Merged)]);
+    thirty_newer_merged(&lab);
+    let before = lab.head_of("n");
+    let mut o = lab.opts();
+    o.merged_limit = 10;
+
+    let out = apply(&o, &[2]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => assert!(why.contains("the list may be cut"), "{why}"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(lab.head_of("n"), before);
     assert!(!lab.gh_log().contains("pr merge 2"));
 }

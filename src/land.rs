@@ -77,6 +77,9 @@ pub struct Opts {
     /// The local checks run (`sh -c`, in the worktree) after a conflict was
     /// resolved by keeping both sides; empty: none.
     pub check: String,
+    /// The most merged PRs read when looking for a stack's parent; a
+    /// list this long counts as cut.
+    pub merged_limit: usize,
 }
 
 impl Default for Opts {
@@ -95,6 +98,7 @@ impl Default for Opts {
             codex_wait: Duration::from_secs(15 * 60),
             no_codex_ok: false,
             check: DEFAULT_CHECK.into(),
+            merged_limit: 1000,
         }
     }
 }
@@ -854,7 +858,7 @@ const STACK_FIELDS: &str = "number,state,headRefName,baseRefName,headRefOid,comm
 /// made only of such commits is an error.
 ///
 /// A headline and author date alike under another id is only a hint:
-/// `same_patch(theirs, ours)` must confirm it (`git patch-id --stable`).
+/// `same_patch(theirs, ours)` must confirm it (`git patch-id --verbatim`).
 /// Two different changes that look alike would otherwise make a commit of
 /// this PR the old base, and `rebase --onto` would drop it without a word;
 /// so a hint not confirmed is an error, not a guess.
@@ -949,7 +953,7 @@ fn have_commit(o: &Opts, pr: Option<u64>, oid: &str) -> bool {
     has(o)
 }
 
-/// `git patch-id --stable` of the diff `git <args>` prints; `None` for an
+/// `git patch-id --verbatim` (whitespace kept: it can matter) of the diff `git <args>` prints; `None` for an
 /// empty diff.
 fn patch_id(o: &Opts, args: &[&str]) -> Result<Option<String>, String> {
     use std::io::Write;
@@ -958,7 +962,7 @@ fn patch_id(o: &Opts, args: &[&str]) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let mut child = Command::new(&o.git)
-        .args(["patch-id", "--stable"])
+        .args(["patch-id", "--verbatim"])
         .current_dir(&o.checkout)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1002,7 +1006,11 @@ fn is_ancestor(o: &Opts, a: &str, b: &str) -> bool {
         .is_ok_and(|r| r.code == 0)
 }
 
+/// Our merged PRs with `key branch` (`--head` or `--base`), all of them: `gh`
+/// pages up to `merged_limit`; a list that long may be cut, and a parent
+/// past the cut would pass for none — so that is an error, not a guess.
 fn merged_prs(o: &Opts, repo: &str, key: &str, branch: &str) -> Result<Vec<Value>, String> {
+    let limit = o.merged_limit.to_string();
     let v = o.gh_json(&[
         "pr",
         "list",
@@ -1015,9 +1023,19 @@ fn merged_prs(o: &Opts, repo: &str, key: &str, branch: &str) -> Result<Vec<Value
         "--json",
         STACK_FIELDS,
         "--limit",
-        "30",
+        &limit,
     ])?;
-    Ok(v.as_array().cloned().unwrap_or_default())
+    let all = v
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "gh pr list: not a list".to_string())?;
+    if all.len() >= o.merged_limit {
+        return Err(format!(
+            "{} or more merged PRs with {key} {branch}: the list may be cut, a merged parent past it would be missed",
+            o.merged_limit
+        ));
+    }
+    Ok(all)
 }
 
 /// Whether `pr` stands on a PR of ours merged by squash. Two ways it shows:

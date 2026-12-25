@@ -3124,9 +3124,11 @@ rebase of B on main replays them on top of their squash and conflicts.
   on merge), and B's commits (`gh pr view --json commits`) carry A's: the
   same commit, or the same commit rebased — the same headline and author
   date, which a rebase keeps (`land` itself rebases A before merging it).
-  The candidates are our PRs merged into B's base (`--state merged --base`).
+  The candidates are our PRs merged into B's base (`--state merged --base`),
+  read in full up to 1000; a list that long may be cut, and a parent past
+  the cut would pass for none, so it stops.
   A headline and date alike under another id is only a hint: it counts
-  when `git patch-id --stable` of the two commits is equal (A's commit is
+  when `git patch-id --verbatim` of the two commits is equal (A's commit is
   fetched by id or from `refs/pull/<A>/head` into `refs/land/` if it is not
   here). Two different changes that look alike, or a hint that cannot be
   checked, stop — otherwise a commit of B's own could be taken for the old
@@ -3170,7 +3172,8 @@ page of the PR's comments and takes the state edited last:
 - **completed for another commit** than the head (a push since; Codex
   reviews by itself only when a PR is opened, after that only when asked):
   if the whole PR is the same change at both — equal `git patch-id
-  --stable` of each against where it left the base, as after `land`'s own
+  --verbatim` (whitespace kept) of each against where it left the base,
+  as after `land`'s own
   rebase — the review stands and the log says so. Otherwise `--apply`
   comments ` review` once (only on a PR whose author is the `gh`
   user) and waits for a review of the head, at most `--codex-wait`; none by
