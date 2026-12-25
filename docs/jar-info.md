@@ -1,8 +1,8 @@
 # `brighella jar-info` — where a J2ME jar lies and what it is
 
 ```
-brighella jar-info [--reindex] [--json] [--risk] [--config FILE] NAME_OR_PATH…
-brighella jar-info [--reindex] [--json] --summary
+brighella jar-info [--reindex] [--json] [--risk] [--config FILE] [--arlecchino BIN | --no-arlecchino] NAME_OR_PATH…
+brighella jar-info [--reindex] [--json] [--arlecchino BIN | --no-arlecchino] --summary
 ```
 
 `NAME` is a part of a jar's file name, its `MIDlet-Name` or its
@@ -30,6 +30,13 @@ For every jar found it prints:
   * **Java** otherwise; *obfuscated* when most of its classes have one- or
     two-letter names — then the maker and the frameworks are
     "undetermined", not guessed;
+* **answered by** — who said whether it is MIDletPascal (below: *Arlecchino
+  answers*); with Arlecchino's verdict also **pascal** (the compiler's
+  version, obfuscated or not, and why), **roles** (the classes Arlecchino
+  identified and what each plays: `FW midlet, g program`), and **disagree**
+  when Brighella's own check said otherwise; when Arlecchino's verdict
+  changes the maker, `made with` is its verdict and the own check's line
+  follows as **own check**;
 * **framework** — by package names only: Mobile Processing
   (`processing.core`, `PMIDlet`), Hecl (`org.hecl`), Kahlua
   (`se.krka.kahlua`), J2ME Polish (`de.enough.polish`), LWUIT
@@ -50,6 +57,31 @@ framework and 3D API, and lists the names under each (but the plain and the
 undetermined Java ones): which engine is worth taking on next.
 
 `--json` prints the same as JSON.
+
+## Arlecchino answers: MIDletPascal or not
+
+Whether a jar is a MIDletPascal program is Arlecchino's question:
+`arlecchino pascal-check` reads the compiler's frame and templates in the
+bytecode, and so also knows a program whose runtime an obfuscator renamed
+(`kaleostra.jar`: `M` is `g`, found through the type of a field of `FW`).
+`jar-info` runs `ARLECCHINO pascal-check JAR… --json FILE` (one run for all
+the jars of a report or of `--summary`, 200 paths at a time; the JSON and
+the log go to `~/.cache/brighella/jar-info-arl/` and are removed) and lets
+its verdict decide: MIDletPascal when Arlecchino says so, not MIDletPascal
+when it says not (a MobileBASIC jar stays MobileBASIC).
+
+Which `arlecchino`: `--arlecchino BIN`, then `[tools] arlecchino` of the
+jar-index config, then `[tools] arlecchino` of the corpus it names (the
+binary `j2me-check` and the other J2ME subcommands run), then `arlecchino`
+in `PATH`.
+
+Brighella's own check (the runtime's class names, above) is the fallback:
+with `--no-arlecchino`, when no `arlecchino` is found, when it fails (its
+error is shown), and for a jar its answer leaves out. A report always says
+who answered (`answered  by …`; `--summary` ends with `MIDletPascal answered
+by …`), and every jar where the two differ is listed as `disagree`
+(`disagreement` and `disagreements` in `--json`; `answered_by` and the
+whole `arlecchino` verdict per jar too).
 
 ## `--risk` — what it could do to the phone bill or privacy
 
@@ -146,6 +178,9 @@ With `--json` every jar has a `risk` object: `sites` (`category` — `sms`,
 corpus = "~/.config/brighella/j2me-corpus.toml"   # its jars are indexed too
 catalog = "~/build/arlecchino-queue/catalog.tsv"  # file, name, vendor, version, classes, KB, API
 # cache = "~/.cache/brighella/jar-index.json"
+
+[tools]                # optional: the arlecchino asked (default: the corpus's, then PATH)
+arlecchino = "~/Projects/arlecchino/target/release/arlecchino"
 
 [[root]]               # where jars lie
 path = "~/Загрузки"
