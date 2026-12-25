@@ -15,6 +15,18 @@
   there, not a check in each binary plus a usage line; `brighella --help`
   now lists `grade` and `autoplay` too, a project's robot all the
   subcommands it knows.
+- `jar-info` asks Arlecchino whether a jar is a MIDletPascal program
+  (`arlecchino pascal-check --json`, one run for a report or the whole
+  `--summary`) instead of deciding it alone: its verdict decides, with the
+  compiler's version, obfuscated or not, and the roles of the classes it
+  identified (`roles  FW midlet, g program`), so an obfuscated program whose
+  runtime was renamed (`kaleostra.jar`) is MIDletPascal now. The arlecchino:
+  `--arlecchino BIN`, `[tools] arlecchino` of the jar-index config, of the
+  corpus, then `PATH`. The own check by the runtime's class names stays as
+  the fallback (`--no-arlecchino`, no arlecchino, an arlecchino that fails);
+  every report says who answered, and a jar where the two differ is shown
+  as `disagree`. On our index: 8 MIDletPascal jars before, 9 after
+  (kaleostra), no other change.
 - `land`: a stack of our own pull requests. `--plan` only looks: CI,
   mergeable, the conflict with the current base found locally (`git
   merge-tree`; only `CHANGELOG.md` or in code, with the files), Codex notes

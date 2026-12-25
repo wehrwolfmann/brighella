@@ -8,7 +8,10 @@
 //! * the path, sha256 and size, other copies of the same bytes;
 //! * the manifest (MIDlet-Name/Vendor/Version, MIDlet-1, profile and
 //!   configuration), the number of classes and their size;
-//! * what made it: MIDletPascal (its runtime: `FW` extends `MIDlet`, `M`
+//! * what made it — MIDletPascal or not is asked of Arlecchino
+//!   (`pascal-check`, [`arl`]), Brighella's own check below being the
+//!   fallback (see the next item);
+//! * Brighella's own check: MIDletPascal (its runtime: `FW` extends `MIDlet`, `M`
 //!   extends a `Canvas`, both in the default package; often `S`, `RS`, `P`,
 //!   `F`, `H`, `FS`, `Lib_*` too), MobileBASIC (a tokenized program in the
 //!   jar), or plain Java; the runtimes and frameworks it carries or calls
@@ -46,16 +49,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::j2me::{expand, parse_class, parse_manifest};
 
+pub mod arl;
 pub mod risk;
 
 const USAGE: &str =
-    "usage: brighella jar-info [--reindex] [--json] [--risk] [--config FILE] NAME_OR_PATH…
-       brighella jar-info [--reindex] [--json] --summary
+    "usage: brighella jar-info [--reindex] [--json] [--risk] [--config FILE] [ASK] NAME_OR_PATH…
+       brighella jar-info [--reindex] [--json] [ASK] --summary
        brighella jar-info --reindex            (only rebuild the index)
   NAME  a part of a jar's file name, MIDlet-Name or MIDlet-Vendor (any case)
   PATH  a jar file (analysed even when it is outside the index)
   --risk  also tell, without running it, where it sends SMS, opens the
-          network, calls or reads contacts, files or the location";
+          network, calls or reads contacts, files or the location
+  ASK   --arlecchino BIN  the arlecchino asked whether a jar is MIDletPascal
+                          (default: [tools] arlecchino of the config, of the
+                          corpus, then PATH)
+        --no-arlecchino   only Brighella's own check (the runtime's class names)";
 
 /// Bumped when the cached analysis changes shape or meaning.
 const CACHE_VERSION: u32 = 3;
@@ -126,6 +134,17 @@ pub struct IndexConfig {
     /// The index file (default `~/.cache/brighella/jar-index.json`).
     #[serde(default)]
     pub cache: Option<String>,
+    /// The tools asked (`[tools] arlecchino`).
+    #[serde(default)]
+    pub tools: IndexTools,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct IndexTools {
+    /// The `arlecchino` asked whether a jar is a MIDletPascal program
+    /// (default: the corpus's `[tools] arlecchino`, then `PATH`).
+    #[serde(default)]
+    pub arlecchino: Option<String>,
 }
 
 impl IndexConfig {
@@ -977,12 +996,28 @@ fn status_of(
 /// Kind → file names of the jars under it, one jar per distinct sha256 (the
 /// first path in order stands for its copies).
 pub fn summary(ix: &Index) -> BTreeMap<String, Vec<String>> {
+    summary_with(ix, &BTreeMap::new())
+}
+
+/// The jars `--summary` counts: one per distinct sha256, the first path in
+/// order standing for its copies.
+pub fn distinct_jars(ix: &Index) -> Vec<&JarInfo> {
     let mut seen = BTreeSet::new();
+    ix.jars
+        .values()
+        .filter(|j| j.sha256.is_empty() || seen.insert(j.sha256.clone()))
+        .collect()
+}
+
+/// [`summary`] with Arlecchino's answers (by path) deciding MIDletPascal.
+pub fn summary_with(
+    ix: &Index,
+    answers: &BTreeMap<String, arl::Answer>,
+) -> BTreeMap<String, Vec<String>> {
     let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for j in ix.jars.values() {
-        if !j.sha256.is_empty() && !seen.insert(j.sha256.clone()) {
-            continue;
-        }
+    for own in distinct_jars(ix) {
+        let applied = answers.get(&own.path).map(|a| arl::apply(own, a));
+        let j = applied.as_ref().unwrap_or(own);
         let file = Path::new(&j.path)
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -1112,6 +1147,8 @@ pub fn main(args: &[String]) -> i32 {
     let mut json = false;
     let mut want_summary = false;
     let mut want_risk = false;
+    let mut no_arl = false;
+    let mut given_arl: Option<String> = None;
     let mut config = expand("~/.config/brighella/jar-index.toml");
     let mut queries = Vec::new();
     let mut it = args.iter();
@@ -1121,6 +1158,14 @@ pub fn main(args: &[String]) -> i32 {
             "--json" => json = true,
             "--summary" => want_summary = true,
             "--risk" => want_risk = true,
+            "--no-arlecchino" => no_arl = true,
+            "--arlecchino" => match it.next() {
+                Some(p) => given_arl = Some(p.clone()),
+                None => {
+                    eprintln!("jar-info: --arlecchino needs a file\n{USAGE}");
+                    return 2;
+                }
+            },
             "--config" => match it.next() {
                 Some(p) => config = expand(p),
                 None => {
@@ -1167,37 +1212,79 @@ pub fn main(args: &[String]) -> i32 {
             eprintln!("jar-info: {e}");
         }
     }
+    let corpus = load_corpus(&cfg);
+    let tool = if no_arl {
+        None
+    } else {
+        arl::find(
+            given_arl.as_deref(),
+            cfg.tools.arlecchino.as_deref(),
+            corpus.as_ref(),
+            std::env::var_os("PATH").as_deref(),
+        )
+    };
+    let scratch = cache
+        .parent()
+        .map(|p| p.join("jar-info-arl"))
+        .unwrap_or_else(|| expand("~/.cache/brighella/jar-info-arl"));
+    let ask = |paths: Vec<String>| answers(tool.as_ref(), no_arl, &paths, &scratch);
     if want_summary {
-        let s = summary(&ix);
-        let distinct = ix
-            .jars
-            .values()
-            .map(|j| j.sha256.as_str())
-            .collect::<BTreeSet<_>>()
-            .len();
+        let own = distinct_jars(&ix);
+        let distinct = own.len();
+        let answers = ask(own.iter().map(|j| j.path.clone()).collect());
+        let s = summary_with(&ix, &answers);
+        let by = answered_by(&answers, tool.as_ref());
+        let disagree: Vec<String> = own
+            .iter()
+            .filter_map(|j| {
+                let d = arl::disagreement(j, answers.get(&j.path)?)?;
+                let file = Path::new(&j.path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                Some(format!("{file}: {d}"))
+            })
+            .collect();
         if json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"distinct": distinct, "kinds": s})
-                )
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "distinct": distinct, "kinds": s,
+                    "midletpascal_answered_by": by, "disagreements": disagree,
+                }))
                 .unwrap_or_default()
             );
         } else {
             print!("{}", render_summary(&s, distinct));
+            println!("MIDletPascal answered by {by}");
+            for d in &disagree {
+                println!("  disagree  {d}");
+            }
         }
         if queries.is_empty() {
             return 0;
         }
     }
-    let corpus = load_corpus(&cfg);
     let catalog = load_catalog(&cfg);
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut found_all = true;
     let mut out_json = Vec::new();
+    // every jar of every query first: Arlecchino is asked once
+    let mut found: Vec<(&String, Vec<JarInfo>)> = Vec::new();
     for q in &queries {
-        let owned = lookup(&ix, q, &cwd);
-        let hits: Vec<&JarInfo> = owned.iter().collect();
+        let mut shown = BTreeSet::new();
+        // a copy of a jar already shown is one of its `copy` lines
+        let hits: Vec<JarInfo> = lookup(&ix, q, &cwd)
+            .into_iter()
+            .filter(|j| j.sha256.is_empty() || shown.insert(j.sha256.clone()))
+            .collect();
+        found.push((q, hits));
+    }
+    let answers = ask(found
+        .iter()
+        .flat_map(|(_, h)| h.iter().map(|j| j.path.clone()))
+        .collect());
+    for (q, hits) in &found {
         if hits.is_empty() {
             found_all = false;
             if json {
@@ -1207,12 +1294,12 @@ pub fn main(args: &[String]) -> i32 {
             }
             continue;
         }
-        let mut shown = BTreeSet::new();
-        for j in hits {
-            // a copy of a jar already shown is one of its `copy` lines
-            if !j.sha256.is_empty() && !shown.insert(j.sha256.clone()) {
-                continue;
-            }
+        for own in hits {
+            let a = answers
+                .get(&own.path)
+                .cloned()
+                .unwrap_or_else(|| arl::Answer::Own("not asked".into()));
+            let j = &arl::apply(own, &a);
             let s = status_of(j, &ix, corpus.as_ref(), &catalog);
             // read from the file when asked: the index keeps no bytecode
             let rk = want_risk.then(|| match std::fs::read(&j.path) {
@@ -1225,12 +1312,25 @@ pub fn main(args: &[String]) -> i32 {
             });
             if json {
                 let mut v = serde_json::json!({"query": q, "found": true, "jar": j, "status": s});
+                match &a {
+                    arl::Answer::Arlecchino(verdict) => {
+                        v["answered_by"] = serde_json::json!({"arlecchino": tool});
+                        v["arlecchino"] = serde_json::json!(verdict);
+                    }
+                    arl::Answer::Own(why) => {
+                        v["answered_by"] = serde_json::json!({"own_check": why});
+                    }
+                }
+                if let Some(d) = arl::disagreement(own, &a) {
+                    v["disagreement"] = serde_json::json!(d);
+                }
                 if let Some(r) = &rk {
                     v["risk"] = serde_json::json!(r);
                 }
                 out_json.push(v);
             } else {
-                let mut text = render(j, &s);
+                let mut text = render(own, &s);
+                text = with_answer(&text, own, &a, tool.as_ref());
                 if let Some(r) = &rk {
                     text.push_str(&risk::render(r));
                 }
@@ -1249,6 +1349,94 @@ pub fn main(args: &[String]) -> i32 {
     } else {
         1
     }
+}
+
+/// Who answers whether each jar is MIDletPascal: Arlecchino's verdict, or
+/// Brighella's own check with the reason Arlecchino did not answer.
+fn answers(
+    tool: Option<&arl::Tool>,
+    no_arl: bool,
+    paths: &[String],
+    scratch: &Path,
+) -> BTreeMap<String, arl::Answer> {
+    let own = |why: String| -> BTreeMap<String, arl::Answer> {
+        paths
+            .iter()
+            .map(|p| (p.clone(), arl::Answer::Own(why.clone())))
+            .collect()
+    };
+    if paths.is_empty() {
+        return BTreeMap::new();
+    }
+    let Some(t) = tool else {
+        return own(if no_arl {
+            "--no-arlecchino".into()
+        } else {
+            "no arlecchino (none in --arlecchino, [tools] of the config or of the corpus, or PATH)"
+                .into()
+        });
+    };
+    match arl::ask(&t.bin, paths, scratch) {
+        Err(e) => own(format!("arlecchino did not answer: {e}")),
+        Ok(v) => paths
+            .iter()
+            .map(|p| {
+                let a = match v.get(p) {
+                    Some(x) => arl::Answer::Arlecchino(x.clone()),
+                    None => arl::Answer::Own("arlecchino gave no verdict on this jar".into()),
+                };
+                (p.clone(), a)
+            })
+            .collect(),
+    }
+}
+
+/// "Arlecchino: BIN (from)", the own check with its reason, or both counted.
+fn answered_by(answers: &BTreeMap<String, arl::Answer>, tool: Option<&arl::Tool>) -> String {
+    let by_arl = answers
+        .values()
+        .filter(|a| matches!(a, arl::Answer::Arlecchino(_)))
+        .count();
+    let own_why = answers.values().find_map(|a| match a {
+        arl::Answer::Own(w) => Some(w.as_str()),
+        arl::Answer::Arlecchino(_) => None,
+    });
+    let arl_name = tool
+        .map(|t| format!("Arlecchino: {} ({})", t.bin, t.from))
+        .unwrap_or_else(|| "Arlecchino".into());
+    match own_why {
+        None => arl_name,
+        Some(w) if by_arl == 0 => format!("Brighella's own check (runtime class names): {w}"),
+        Some(w) => format!(
+            "{arl_name} for {by_arl} jars, Brighella's own check for {} ({w})",
+            answers.len() - by_arl
+        ),
+    }
+}
+
+/// The text of [`render`] with who answered on MIDletPascal: when
+/// Arlecchino's verdict changes the maker, `made with` is its verdict and the
+/// own check's line follows as `own check`.
+pub fn with_answer(text: &str, own: &JarInfo, a: &arl::Answer, tool: Option<&arl::Tool>) -> String {
+    let applied = arl::apply(own, a);
+    let mut o = String::new();
+    for line in text.lines() {
+        match line.strip_prefix("  made with ") {
+            Some(rest) if applied.maker != own.maker => {
+                let _ = writeln!(o, "  made with {}", applied.maker.label());
+                let _ = writeln!(o, "  own check {rest}");
+                o.push_str(&arl::render(own, a, tool));
+            }
+            Some(_) => {
+                let _ = writeln!(o, "{line}");
+                o.push_str(&arl::render(own, a, tool));
+            }
+            None => {
+                let _ = writeln!(o, "{line}");
+            }
+        }
+    }
+    o
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1756,6 +1944,106 @@ mod tests {
         std::fs::write(jars.join("new.jar"), &k).unwrap();
         let ix3 = update_index(&cfg, &ix, false, true);
         assert_eq!(ix3.jars.len(), 4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The index with an obfuscated MIDletPascal program (no `FW`/`M`
+    /// runtime names: Brighella's own check cannot tell) and a plain one.
+    fn arl_index(root: &Path) -> (Index, String, String) {
+        std::fs::create_dir_all(root).unwrap();
+        let obf = jar(&[
+            ("FW.class", class("FW", MIDLET, &["g"])),
+            ("g.class", class("g", CANVAS, &[])),
+            ("a.class", class("a", OBJECT, &[])),
+            ("b.class", class("b", OBJECT, &[])),
+            manifest("1.1.0_00 (MIDletPascal)"),
+        ]);
+        let kaleo = root.join("kaleostra.jar");
+        std::fs::write(&kaleo, &obf).unwrap();
+        let mut e = pascal_runtime();
+        e.push(manifest("JavaME"));
+        let kisa = root.join("KISA.JAR");
+        std::fs::write(&kisa, jar(&e)).unwrap();
+        let cfg =
+            IndexConfig::parse(&format!("[[root]]\npath = \"{}\"\n", root.display())).unwrap();
+        let ix = update_index(&cfg, &Index::default(), false, true);
+        (
+            ix,
+            kaleo.to_string_lossy().into_owned(),
+            kisa.to_string_lossy().into_owned(),
+        )
+    }
+
+    /// A fake `pascal-check --json FILE`: a jar named `*kaleo*` is an
+    /// obfuscated program, every other one is not MIDletPascal at all (so
+    /// it disagrees with the own check on KISA).
+    const FAKE_ARL: &str = r#"#!/bin/sh
+[ "$1" = pascal-check ] || exit 9
+shift
+out=""; sep=""; json=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --json) json="$2"; shift 2; continue ;;
+    *kaleo*) out="$out$sep{\"path\":\"$1\",\"pascal\":true,\"version\":\"2.0x\",\"obfuscated\":true,\"classes\":{\"FW\":\"midlet\",\"g\":\"program\"}}" ;;
+    *) out="$out$sep{\"path\":\"$1\",\"pascal\":false,\"why\":\"no fixed frame\"}" ;;
+  esac
+  sep=","; shift
+done
+echo "[$out]" > "$json"
+"#;
+
+    #[test]
+    fn arlecchino_answers_the_summary_and_the_report() {
+        let root =
+            std::env::temp_dir().join(format!("brighella-jarinfo-arl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (ix, kaleo, kisa) = arl_index(&root.join("jars"));
+        // the own check: KISA yes, the obfuscated one undetermined
+        let own = summary(&ix);
+        assert_eq!(own["MIDletPascal"], ["KISA.JAR"]);
+        assert_eq!(own["undetermined (obfuscated)"], ["kaleostra.jar"]);
+
+        let bin = root.join("arlecchino");
+        crate::test_support::write_script(&bin, FAKE_ARL);
+        let tool = arl::Tool {
+            bin: bin.to_string_lossy().into_owned(),
+            from: "jar-index [tools]".into(),
+        };
+        let paths = vec![kaleo.clone(), kisa.clone()];
+        let a = answers(Some(&tool), false, &paths, &root.join("scratch"));
+        let s = summary_with(&ix, &a);
+        assert_eq!(s["MIDletPascal"], ["kaleostra.jar"]);
+        assert!(s["plain Java"].contains(&"KISA.JAR".to_string()), "{s:?}");
+        assert!(answered_by(&a, Some(&tool)).starts_with("Arlecchino: "));
+
+        let j = &ix.jars[&kaleo];
+        let text = with_answer(&render(j, &Status::default()), j, &a[&kaleo], Some(&tool));
+        assert!(text.contains("  made with MIDletPascal\n"), "{text}");
+        assert!(text.contains("  own check Java, obfuscated"), "{text}");
+        assert!(text.contains("  answered  by Arlecchino: "), "{text}");
+        assert!(text.contains("  roles     FW midlet, g program"), "{text}");
+        assert!(text.contains("  disagree  "), "{text}");
+        // the order of the report stays: made with, then the corpus
+        assert!(text.find("made with").unwrap() < text.find("corpus").unwrap());
+
+        // no arlecchino: the own check answers and says so
+        let none = answers(None, false, &paths, &root.join("scratch"));
+        assert_eq!(summary_with(&ix, &none), own);
+        let by = answered_by(&none, None);
+        assert!(
+            by.starts_with("Brighella's own check") && by.contains("no arlecchino"),
+            "{by}"
+        );
+        let off = answers(None, true, &paths, &root.join("scratch"));
+        assert_eq!(off[&kisa], arl::Answer::Own("--no-arlecchino".into()));
+        // an arlecchino that fails: the own check, with its error
+        let bad = arl::Tool {
+            bin: root.join("missing").to_string_lossy().into_owned(),
+            from: "PATH".into(),
+        };
+        let failed = answers(Some(&bad), false, &paths, &root.join("scratch"));
+        assert_eq!(summary_with(&ix, &failed), own);
+        assert!(answered_by(&failed, Some(&bad)).contains("did not answer"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
