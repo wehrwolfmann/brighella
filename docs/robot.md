@@ -2853,3 +2853,97 @@ through the state file, red CI against red on the base branch, a hanging
 and a failing source next to a working one, a login named like a bot
 (`something-bot`) landing in "needs a look", closed without a merge, a
 changed title, the last line adding up.
+
+## A stack of our pull requests: `land`
+
+When several of our pull requests wait in one repository, `land` tells what
+stands in the way of each and, for a list the owner names, does the routine
+of merging them one after another: rebase on the fresh base, push, wait for
+the CI, merge. It never chooses PRs by itself.
+
+```text
+brighella land --plan [--repo OWNER/REPO] [--checkout DIR] [PR…]
+brighella land --apply 32,34,35 [--repo OWNER/REPO] [--checkout DIR]
+               [--work-dir DIR] [--ci-timeout MIN] [--poll SECS]
+```
+
+`--repo` defaults to the repository of the checkout (`gh repo view`);
+`--checkout` (default: the current folder) is a local clone whose `origin`
+is that repository. All of GitHub goes through `gh` (`BRIGHELLA_GH` names
+another one), run outside any checkout.
+
+### `--plan`: only looks
+
+For our open PRs (`gh pr list --author @me`), or the ones named, one block
+each:
+
+- **CI** of the head commit: green, red (which checks), running, no checks;
+- **mergeable** as GitHub has it (`UNKNOWN` while it still computes);
+- **conflict with the base**, found locally: `git fetch origin` of the base
+  and head branches (only `origin/*` refs move), then `git merge-tree
+  --write-tree` of the two — no worktree, nothing on disk changes. *none*,
+  *only CHANGELOG.md* (`--apply` keeps both sides), or *in code* with the
+  files;
+- **Codex**: review threads started by `chatgpt-codex-connector` that are not
+  resolved and that nobody else has answered, each marked newer or older
+  than the PR's last commit, every page of threads read. A newer one is a
+  stop for `--apply`;
+- **files** shared with the other PRs (`CHANGELOG.md` not counted).
+
+Then the **order**: a PR whose base is another listed PR's branch comes after
+it; otherwise the one sharing fewer files with the others first, then the
+lower number. **Ready now** is the `--apply` line for the PRs that would not
+stop now (not a draft, not from a fork, CI not red, no conflict in code, no
+newer unanswered Codex note, not stacked on a PR that would stop). The
+conflicts are against the base as it is now: after the first merge a later
+PR may conflict where it did not.
+
+A PR from a fork (`isCrossRepository`) is left alone: its branch is not in
+`origin`, and a same-named branch there would be another one. Each PR
+fetches its own two branches, so one that cannot be fetched leaves the
+others' conflicts known.
+
+### `--apply`: exactly the list, in its order
+
+Nothing outside the list is touched. For each PR:
+
+1. stop if it is not open, is a draft, comes from a fork, or has an
+   unanswered Codex note newer than its last commit;
+2. `git fetch origin` of its base and head; the worktree of the checkout that
+   holds its branch is used (it must be clean and at the PR's head), else a
+   detached worktree of our own in `--work-dir` (default `~/build`), removed
+   afterwards;
+3. `git rebase origin/<base>`. A conflict only in `CHANGELOG.md` is resolved
+   by keeping both sides (`git merge-file --union`: the base's lines, then
+   the PR's) and the rebase goes on; any other conflict aborts the rebase and
+   stops with the files;
+4. `git push --force-with-lease=refs/heads/<head>:<the PR's head>` (nothing
+   is pushed when the branch was already on its base);
+5. wait until GitHub shows the new head and its checks are done
+   (`--ci-timeout`, default 20 minutes; a PR that had no checks and gets
+   none within 2 minutes counts as one without CI). Red stops;
+6. the Codex check again (a note may have come while waiting);
+7. `gh pr merge --squash --delete-branch --match-head-commit <new head>`,
+   and wait until the PR shows merged;
+8. wait while GitHub still computes whether the next PR of the list is
+   mergeable (`UNKNOWN`).
+
+The first stop ends the run. At the end, a table:
+
+```text
+PR     result
+#43    merged
+#37    stopped: CI red: Build and test
+#38    not started
+```
+
+Exit status: 0 when all merged, 1 on a stop, 2 on a wrong command line.
+
+The tests (`src/land/tests.rs`) run real git on a bare `origin` in
+`target/land-tests` with a fake `gh` that answers from files and from that
+repository and merges by squashing into it: the plan (green, red, conflict
+only in CHANGELOG, conflict in code, Codex unanswered, the order), the
+CHANGELOG union and merging, the stops on a conflict in code, on red CI and on
+an unanswered Codex note (also one on a later page of threads), on a PR from a
+fork (the others planned as usual), and that a PR outside the list is not
+touched.
