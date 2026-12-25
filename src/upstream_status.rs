@@ -79,9 +79,9 @@ pub struct Config {
     pub bugzilla: Vec<Bugzilla>,
     /// Whether a PR in conflict, or long quiet, is still needed.
     pub staleness: StalenessConfig,
-    /// Trackers to search for look-alikes before filing, by project name
-    /// (`brighella upstream-dupes --from-config NAME`): `linux = ["gitlab:…", "archflyspray"]`.
-    pub dupes: BTreeMap<String, Vec<String>>,
+    /// For `brighella upstream-dupes`: trackers by project name and extra
+    /// synonyms.
+    pub dupes: Dupes,
 }
 
 impl Default for Config {
@@ -97,9 +97,20 @@ impl Default for Config {
             gitlab: GitLab::default(),
             bugzilla: Vec::new(),
             staleness: StalenessConfig::default(),
-            dupes: BTreeMap::new(),
+            dupes: Dupes::default(),
         }
     }
+}
+
+/// `[dupes]`: `linux = ["gitlab:…", "archflyspray"]` — the trackers to search
+/// for look-alikes before filing (`--from-config linux`); `synonyms = [["hidpi",
+/// "scaling"], …]` — groups of words that count as one, besides the built-in.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Dupes {
+    #[serde(default)]
+    pub synonyms: Vec<Vec<String>>,
+    #[serde(flatten)]
+    pub projects: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

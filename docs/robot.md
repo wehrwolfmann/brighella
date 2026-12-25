@@ -3102,21 +3102,38 @@ each):
 
 How it searches: the query's significant words (English stop words and
 "bug", "issue", "problem" dropped; at most six, the longest) are searched
-all together first; while fewer than 10 candidates are found, every set
-with one word left out, then with two…, down to half the words (at most 7
-searches per GitHub tracker — its search allows 30 a minute — and 16
-elsewhere, per kind). GitLab and Bugzilla match a word as a substring, so
-they get rough stems (`modul`, `remov`); GitHub stems by itself and gets the
-words as they are. Each search reads at most 50 results; when a tracker has
-more, a note says so.
+all together first; while fewer than 10 good candidates are found (found by
+a search with more than 60 % of the words), every set with one word left
+out, then with two…, down to half the words (at most 7 searches per GitHub
+tracker — its search allows 30 a minute — and 16 elsewhere, per kind).
+Then come searches with one word swapped for a synonym (at most 3 on
+GitHub, 8 elsewhere): the smallest word sets first, and among them the
+words with the fewest synonyms first. GitLab and Bugzilla match a word as a
+substring, so they get rough stems (`modul`, `remov`); GitHub stems by
+itself and gets the words as they are. Each search reads at most 50
+results; when a tracker has more, a note says so. A query of five words can
+take some 50 searches on GitLab (issues and merge requests), two or three
+minutes.
 
-How it ranks: each candidate scores the share of the query's significant
-words found in its title (a full point) or only in its text (half a point),
-compared by the same rough stem (`modules` = `module`, `removed` =
-`remove`), plus 0.25 when the whole query stands in the title or text as a
-phrase. Best first; on a tie open before closed, newer first. Each line:
-score, kind and number, state (`open`, `closed` with its resolution or
-reason, `merged`), the day it was filed, the tracker, the title, the link.
+Synonyms — words that say the same in a report, compared by stem: built in
+are upgrade/update; remove/delete/missing/gone/erase/wipe;
+crash/segfault/SIGSEGV/segmentation/coredump;
+translation/translatable/translate/i18n/l10n/localization; icon/pixmap;
+startup/autostart; hang/freeze/unresponsive; install/installer/installation.
+More groups come from `[dupes] synonyms` (single words only).
+
+How it ranks: a query word in a candidate's title counts 1, only in its
+text ½; a synonym in its place counts 0.8 of that. A Bugzilla bug brings no
+text (the summary only), so there a word of a search that found it counts
+½ too — the tracker saw it, in a comment we do not read. Each word weighs
+by how rare it is among the candidates found, `ln((N+1)/(df+1))` (at least
+0.1), with no outside data: a word few of them have (`msagent`) outweighs
+one most have (`characters`). The score is the weighted share of the words,
+plus 0.25 when the whole query stands in the title or text as a phrase; so
+a score compares candidates of one run, not of two. Best first; on a tie
+open before closed, newer first. Each line: score, kind and number, state
+(`open`, `closed` with its resolution or reason, `merged`), the day it was
+filed, the tracker, the title, the link.
 
 **Incomplete is not "nothing found".** Every call has a timeout and is tried
 again with a growing pause (the network to GitHub drops at times; a 404 or
@@ -3134,6 +3151,7 @@ upstream-status config (`~/.config/brighella/upstream-status.toml`, or
 [dupes]
 linux = ["gitlab:gitlab.archlinux.org/archlinux/packaging/packages/linux", "archflyspray"]
 cachyos-installer = ["github:CachyOS/cachyos-calamares", "github:CachyOS/New-Cli-Installer"]
+synonyms = [["hidpi", "scaling"], ["wallpaper", "background"]]
 ```
 
 `--json` prints the query, its words, `complete`, every tracker with its

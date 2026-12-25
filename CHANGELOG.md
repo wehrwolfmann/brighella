@@ -51,8 +51,12 @@
   bugs, with the upstream-status API key from the keyring), and
   `archflyspray`, told as not supported (bugs.archlinux.org is a static
   copy without a search) with where to look instead. Candidates are ranked
-  by the share of the query's significant words in the title or text, plus
-  a bonus for the whole phrase; an Arch GitLab issue moved from Flyspray
+  by the weighted share of the query's significant words in the title or
+  text — a word rare among the candidates weighs more (IDF), a synonym
+  counts too (built-in groups such as upgrade/update, remove/delete/missing,
+  crash/segfault/SIGSEGV, plus `[dupes] synonyms`), and searches with a
+  synonym swapped in find reports in other words — plus a bonus for the
+  whole phrase; an Arch GitLab issue moved from Flyspray
   shows its old `FS#`. A tracker that did not answer every search makes the
   result `INCOMPLETE` (exit 3), never "nothing found". `--from-config NAME`
   takes the trackers from `[dupes]` of the upstream-status config. Read

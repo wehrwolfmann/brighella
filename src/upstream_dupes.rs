@@ -20,11 +20,12 @@
 //!
 //! The query's significant words (stop words dropped) are searched all
 //! together first; when that finds little, every set with one word left out
-//! is searched too (a report says "update" where we say "upgrade"). Each
-//! candidate is scored by the share of the query's words found in its title
-//! (a full point) or only in its text (half a point), plus a bonus when the
-//! whole query stands in it as a phrase; words are compared by a rough stem
-//! (`modules` = `module`, `removed` = `remove`).
+//! is searched too, and then sets with a synonym swapped in (a report says
+//! "update" where we say "upgrade"). Each candidate is scored by the share of
+//! the query's words (or their synonyms) found in its title (a full point) or
+//! only in its text (half a point), each word weighed by how rare it is among
+//! the candidates, plus a bonus when the whole query stands in it as a
+//! phrase; words are compared by a rough stem (`modules` = `module`).
 //!
 //! A tracker that did not answer every search is `incomplete`, and so is the
 //! whole result: then the absence of a candidate means nothing, and the
@@ -32,7 +33,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -113,6 +114,34 @@ pub const ENOUGH_HITS: usize = 10;
 /// minute) and elsewhere.
 pub const GITHUB_ROUNDS: usize = 7;
 pub const MAX_ROUNDS: usize = 16;
+/// Searches with a synonym swapped in, at most, after the plain ones.
+pub const GITHUB_SYNONYM_ROUNDS: usize = 3;
+pub const SYNONYM_ROUNDS: usize = 8;
+
+/// Every search of a tracker: the plain rounds, then the synonym ones; for a
+/// tracker that matches substrings (`stemmed`), each word as its stem.
+pub fn plan(
+    terms: &[String],
+    syn: &Synonyms,
+    max: usize,
+    syn_max: usize,
+    stemmed: bool,
+) -> Vec<Vec<String>> {
+    let plain = rounds(terms, max);
+    let mut all = synonym_rounds(&plain, syn, syn_max);
+    all.splice(0..0, plain);
+    if !stemmed {
+        return all;
+    }
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for r in all {
+        let s: Vec<String> = r.iter().map(|w| stem(w)).collect();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
 
 /// The word sets to search, at most `max`: all of them first, then each set
 /// with one word left out, then with two…, down to half the words (and never
@@ -158,33 +187,127 @@ pub fn rounds(terms: &[String], max: usize) -> Vec<Vec<String>> {
 /// Added to the score when the whole query stands in the title or the text.
 pub const PHRASE_BONUS: f64 = 0.25;
 
-/// How much a candidate looks like the query: the share of the query's
-/// significant words in its title (1) or only in its text (½), plus
-/// [`PHRASE_BONUS`] for the whole query as a phrase.
-pub fn score(query: &str, title: &str, body: &str) -> f64 {
-    let terms = significant(query);
-    if terms.is_empty() {
-        return 0.0;
+/// Words that say the same in a report, compared by stem. More come from
+/// `[dupes] synonyms` of the config.
+pub const BUILTIN_SYNONYMS: &[&[&str]] = &[
+    &["upgrade", "update"],
+    &["remove", "delete", "missing", "gone", "erase", "wipe"],
+    &["crash", "segfault", "sigsegv", "segmentation", "coredump"],
+    &[
+        "translation",
+        "translatable",
+        "translate",
+        "i18n",
+        "l10n",
+        "localization",
+        "localisation",
+    ],
+    &["icon", "pixmap"],
+    &["startup", "autostart"],
+    &["hang", "freeze", "unresponsive"],
+    &["install", "installer", "installation"],
+];
+
+/// Groups of words that count as one (each word stemmed).
+#[derive(Debug, Clone)]
+pub struct Synonyms {
+    groups: Vec<Vec<String>>,
+}
+
+impl Synonyms {
+    pub fn builtin() -> Self {
+        Self::with(&[])
     }
-    let tw: HashSet<String> = words(title).iter().map(|w| stem(w)).collect();
-    let bw: HashSet<String> = words(body).iter().map(|w| stem(w)).collect();
-    let mut sum = 0.0;
-    for t in &terms {
-        let s = stem(t);
-        if tw.contains(&s) {
-            sum += 1.0;
-        } else if bw.contains(&s) {
-            sum += 0.5;
+
+    /// The built-in groups and `extra` ones (`[dupes] synonyms`).
+    pub fn with(extra: &[Vec<String>]) -> Self {
+        let mut groups: Vec<Vec<String>> = BUILTIN_SYNONYMS
+            .iter()
+            .map(|g| g.iter().map(|w| w.to_string()).collect())
+            .collect();
+        groups.extend(extra.iter().filter(|g| g.len() > 1).cloned());
+        Synonyms { groups }
+    }
+
+    /// The stems that count as `word`: its own first, then its synonyms'.
+    pub fn alts(&self, word: &str) -> Vec<String> {
+        let mut out = vec![stem(word)];
+        for o in self.others(word) {
+            let s = stem(&o);
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    /// The other words of every group `word` is in, as written there.
+    pub fn others(&self, word: &str) -> Vec<String> {
+        let s = stem(word);
+        let mut out: Vec<String> = Vec::new();
+        for g in &self.groups {
+            if g.iter().any(|w| stem(w) == s) {
+                for w in g {
+                    if stem(w) != s && !out.contains(w) {
+                        out.push(w.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Searches with one word swapped for a synonym, at most `max`, added after
+/// the plain rounds: the smallest word sets first (they find the most), and
+/// among them the words with the fewest synonyms first (the closest ones).
+pub fn synonym_rounds(plain: &[Vec<String>], syn: &Synonyms, max: usize) -> Vec<Vec<String>> {
+    let full = plain.first().map_or(0, |r| r.len());
+    let mut extra: Vec<(usize, usize, Vec<String>)> = Vec::new();
+    for r in plain {
+        // the whole set only when it is small: its smaller sets come anyway
+        if r.len() == full && full >= 3 {
+            continue;
+        }
+        for (i, w) in r.iter().enumerate() {
+            let others = syn.others(w);
+            for o in &others {
+                let mut v = r.clone();
+                v[i] = o.clone();
+                extra.push((r.len(), others.len(), v));
+            }
         }
     }
-    let mut v = sum / terms.len() as f64;
-    let phrase = words(query).join(" ");
-    if !phrase.is_empty()
-        && (words(title).join(" ").contains(&phrase) || words(body).join(" ").contains(&phrase))
-    {
-        v += PHRASE_BONUS;
+    extra.sort_by_key(|(len, n, _)| (*len, *n));
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for (_, _, v) in extra {
+        if out.len() >= max {
+            break;
+        }
+        if !plain.contains(&v) && !out.contains(&v) {
+            out.push(v);
+        }
     }
-    (v * 100.0).round() / 100.0
+    out
+}
+
+/// How much one candidate alone looks like the query (with one candidate
+/// every word weighs the same): see [`rank`].
+pub fn score(query: &str, title: &str, body: &str) -> f64 {
+    let c = Candidate {
+        tracker: String::new(),
+        kind: Kind::Issue,
+        id: String::new(),
+        title: title.to_string(),
+        state: String::new(),
+        detail: None,
+        date: String::new(),
+        url: String::new(),
+        score: 0.0,
+        body: body.to_string(),
+        evidence: Vec::new(),
+    };
+    rank(query, vec![c], &Synonyms::builtin())[0].score
 }
 
 // ---------------------------------------------------------------- results
@@ -229,6 +352,9 @@ pub struct Candidate {
     pub score: f64,
     #[serde(skip)]
     pub body: String,
+    /// The words of every search that found it.
+    #[serde(skip)]
+    pub evidence: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -325,6 +451,7 @@ pub fn github_page(tracker: &str, v: &Value) -> Result<Page, String> {
             url: text(it, "html_url"),
             score: 0.0,
             body: text(it, "body"),
+            evidence: Vec::new(),
         });
     }
     if let Some(total) = v["total_count"].as_u64() {
@@ -370,6 +497,7 @@ pub fn gitlab_page(tracker: &str, kind: Kind, v: &Value) -> Result<Page, String>
             url: text(it, "web_url"),
             score: 0.0,
             body: text(it, "description"),
+            evidence: Vec::new(),
         });
     }
     // A full page: there may be more than were read.
@@ -406,6 +534,7 @@ pub fn bugzilla_page(tracker: &str, base: &str, v: &Value) -> Result<Page, Strin
             url: format!("{}/show_bug.cgi?id={n}", base.trim_end_matches('/')),
             score: 0.0,
             body: String::new(),
+            evidence: Vec::new(),
         });
     }
     if bugs.len() >= PER_PAGE {
@@ -425,26 +554,35 @@ fn short(t: &str, n: usize) -> String {
 /// One search of one tracker: the words to look for → its answer.
 pub type Search<'a> = dyn Fn(&[String]) -> Result<Page, String> + 'a;
 
+/// A candidate counts towards [`ENOUGH_HITS`] when a search with more than
+/// this share of the first round's words found it.
+pub const GOOD_SHARE: f64 = 0.6;
+
 /// Runs the rounds of searches through `kinds` (issues, merge requests…: a
-/// search each) and collects distinct candidates. A failed search makes the
-/// tracker incomplete; all failed, failed.
+/// search each) and collects distinct candidates, each with the words of
+/// every search that found it (the tracker saw them in it, maybe in a
+/// comment we do not read). Stops when [`ENOUGH_HITS`] good candidates are
+/// found. A failed search makes the tracker incomplete; all failed, failed.
 pub fn search_tracker(
     tracker: &str,
     rounds: &[Vec<String>],
     kinds: &[&Search],
 ) -> (TrackerResult, Vec<Candidate>) {
     let mut res = TrackerResult::new(tracker);
-    let mut seen = HashSet::new();
-    let mut found = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut found: Vec<Candidate> = Vec::new();
+    let mut good: HashSet<String> = HashSet::new();
+    let full = rounds.first().map_or(0, |r| r.len()).max(1) as f64;
     let mut partial = false;
     let mut truncated = false;
     for (i, words) in rounds.iter().enumerate() {
-        if i > 0 && found.len() >= ENOUGH_HITS {
+        if i > 0 && good.len() >= ENOUGH_HITS {
             break;
         }
         if words.is_empty() {
             continue;
         }
+        let is_good = words.len() as f64 / full > GOOD_SHARE;
         for search in kinds {
             res.searches += 1;
             match search(words) {
@@ -452,9 +590,17 @@ pub fn search_tracker(
                     res.answered += 1;
                     partial |= p.partial;
                     truncated |= p.more > 0;
-                    for c in p.hits {
-                        if seen.insert(c.url.clone()) {
-                            found.push(c);
+                    for mut c in p.hits {
+                        if is_good {
+                            good.insert(c.url.clone());
+                        }
+                        match seen.get(&c.url) {
+                            Some(&k) => found[k].evidence.extend(words.iter().cloned()),
+                            None => {
+                                c.evidence.extend(words.iter().cloned());
+                                seen.insert(c.url.clone(), found.len());
+                                found.push(c);
+                            }
                         }
                     }
                 }
@@ -486,10 +632,76 @@ pub fn search_tracker(
     (res, found)
 }
 
+/// A synonym in place of the word counts this much of the word itself.
+pub const SYNONYM_FACTOR: f64 = 0.8;
+
+/// The least weight of a query word, however common among the candidates.
+pub const MIN_WEIGHT: f64 = 0.1;
+
 /// Scores and sorts: best first; on a tie open before closed, newer first.
-pub fn rank(query: &str, mut c: Vec<Candidate>) -> Vec<Candidate> {
-    for x in &mut c {
-        x.score = score(query, &x.title, &x.body);
+///
+/// A query word in the title counts 1, only in the text ½ (with no text, as a
+/// Bugzilla summary has none: in a search that found the candidate); a synonym of it counts [`SYNONYM_FACTOR`] of that. Each word weighs by how
+/// rare it is among these candidates — `ln((N+1)/(df+1))`, at least
+/// [`MIN_WEIGHT`] — so a word few of them have (`msagent`) outweighs one most
+/// have (`characters`). The score is the weighted share, plus
+/// [`PHRASE_BONUS`] for the whole query as a phrase.
+pub fn rank(query: &str, mut c: Vec<Candidate>, syn: &Synonyms) -> Vec<Candidate> {
+    let terms = significant(query);
+    let alts: Vec<Vec<String>> = terms.iter().map(|t| syn.alts(t)).collect();
+    let phrase = words(query).join(" ");
+    // m[i][t]: how word t stands in candidate i.
+    let m: Vec<Vec<f64>> = c
+        .iter()
+        .map(|x| {
+            let tw: HashSet<String> = words(&x.title).iter().map(|w| stem(w)).collect();
+            let mut ow: HashSet<String> = words(&x.body).iter().map(|w| stem(w)).collect();
+            // What the searches matched speaks only when there is no text to go
+            // by (a Bugzilla summary): elsewhere a substring match ("run" in
+            // "runtime") would only add noise.
+            if x.body.trim().is_empty() {
+                ow.extend(x.evidence.iter().flat_map(|e| words(e)).map(|w| stem(&w)));
+            }
+            alts.iter()
+                .map(|a| {
+                    // the word itself, else a synonym (worth a little less)
+                    let place = |s: &String| {
+                        if tw.contains(s) {
+                            1.0
+                        } else if ow.contains(s) {
+                            0.5
+                        } else {
+                            0.0
+                        }
+                    };
+                    let own = place(&a[0]);
+                    let other = a[1..].iter().map(place).fold(0.0, f64::max) * SYNONYM_FACTOR;
+                    own.max(other)
+                })
+                .collect()
+        })
+        .collect();
+    let n = c.len() as f64;
+    let weights: Vec<f64> = (0..terms.len())
+        .map(|t| {
+            let df = m.iter().filter(|row| row[t] > 0.0).count() as f64;
+            ((n + 1.0) / (df + 1.0)).ln().max(MIN_WEIGHT)
+        })
+        .collect();
+    let total: f64 = weights.iter().sum();
+    for (x, row) in c.iter_mut().zip(&m) {
+        let mut v = if total > 0.0 {
+            row.iter().zip(&weights).map(|(p, w)| p * w).sum::<f64>() / total
+        } else {
+            0.0
+        };
+        if !phrase.is_empty()
+            && (words(&x.title).join(" ").contains(&phrase)
+                || words(&x.body).join(" ").contains(&phrase))
+        {
+            v += PHRASE_BONUS;
+        }
+        x.score = (v * 100.0).round() / 100.0;
     }
     c.sort_by(|a, b| {
         b.score
@@ -611,6 +823,7 @@ const TRIES: usize = 3;
 
 fn live_tracker(
     cfg: &Config,
+    syn: &Synonyms,
     r: &Runner,
     query: &str,
     spec_text: &str,
@@ -652,7 +865,11 @@ fn live_tracker(
                 github_page(spec_text, &v)
             };
             // GitHub stems words itself: the words go as they are.
-            search_tracker(spec_text, &rounds(&terms, GITHUB_ROUNDS), &[&search])
+            search_tracker(
+                spec_text,
+                &plan(&terms, syn, GITHUB_ROUNDS, GITHUB_SYNONYM_ROUNDS, false),
+                &[&search],
+            )
         }
         Spec::GitLab { host, project } => {
             let mut token: Option<Secret> = None;
@@ -698,9 +915,11 @@ fn live_tracker(
             let issues = |w: &[String]| get(Kind::Issue, "issues", w);
             let mrs = |w: &[String]| get(Kind::Mr, "merge_requests", w);
             // GitLab matches each word as a substring: stems catch more forms.
-            let stems: Vec<String> = terms.iter().map(|t| stem(t)).collect();
-            let (mut t, c) =
-                search_tracker(spec_text, &rounds(&stems, MAX_ROUNDS), &[&issues, &mrs]);
+            let (mut t, c) = search_tracker(
+                spec_text,
+                &plan(&terms, syn, MAX_ROUNDS, SYNONYM_ROUNDS, true),
+                &[&issues, &mrs],
+            );
             pre.notes.append(&mut t.notes);
             t.notes = pre.notes;
             (t, c)
@@ -747,8 +966,11 @@ fn live_tracker(
                 let v = patient(TRIES, pause, || api.get(&path, &[]))?;
                 bugzilla_page(spec_text, &base, &v)
             };
-            let stems: Vec<String> = terms.iter().map(|t| stem(t)).collect();
-            let (mut t, c) = search_tracker(spec_text, &rounds(&stems, MAX_ROUNDS), &[&search]);
+            let (mut t, c) = search_tracker(
+                spec_text,
+                &plan(&terms, syn, MAX_ROUNDS, SYNONYM_ROUNDS, true),
+                &[&search],
+            );
             notes.append(&mut t.notes);
             t.notes = notes;
             (t, c)
@@ -768,7 +990,11 @@ pub struct Report {
     pub candidates: Vec<Candidate>,
 }
 
-pub fn build_report(query: &str, parts: Vec<(TrackerResult, Vec<Candidate>)>) -> Report {
+pub fn build_report(
+    query: &str,
+    parts: Vec<(TrackerResult, Vec<Candidate>)>,
+    syn: &Synonyms,
+) -> Report {
     let mut trackers = Vec::new();
     let mut all = Vec::new();
     for (t, c) in parts {
@@ -781,7 +1007,7 @@ pub fn build_report(query: &str, parts: Vec<(TrackerResult, Vec<Candidate>)>) ->
         words: significant(query),
         complete,
         trackers,
-        candidates: rank(query, all),
+        candidates: rank(query, all, syn),
     }
 }
 
@@ -924,10 +1150,10 @@ pub fn main(args: &[String]) -> i32 {
         Config::default()
     };
     for name in &from {
-        match cfg.dupes.get(name) {
+        match cfg.dupes.projects.get(name) {
             Some(list) => wheres.extend(list.iter().cloned()),
             None => {
-                let known: Vec<&String> = cfg.dupes.keys().collect();
+                let known: Vec<&String> = cfg.dupes.projects.keys().collect();
                 eprintln!(
                     "upstream-dupes: no [dupes] {name} in {} (known: {known:?})",
                     path.display()
@@ -950,17 +1176,18 @@ pub fn main(args: &[String]) -> i32 {
         timeout: Duration::from_secs(cfg.timeout_s.max(1)),
         retry_delay: Duration::from_secs(cfg.retry_delay_s),
     };
-    let (cfg, r, q) = (&cfg, &r, query.as_str());
+    let syn = Synonyms::with(&cfg.dupes.synonyms);
+    let (cfg, r, q, syn) = (&cfg, &r, query.as_str(), &syn);
     let parts: Vec<(TrackerResult, Vec<Candidate>)> = std::thread::scope(|sc| {
         let hs: Vec<_> = wheres
             .iter()
-            .map(|(_, w)| sc.spawn(move || live_tracker(cfg, r, q, w)))
+            .map(|(_, w)| sc.spawn(move || live_tracker(cfg, syn, r, q, w)))
             .collect();
         hs.into_iter()
             .map(|h| h.join().expect("a tracker thread"))
             .collect()
     });
-    let report = build_report(&query, parts);
+    let report = build_report(&query, parts, syn);
     if json {
         println!(
             "{}",
@@ -1064,7 +1291,7 @@ mod tests {
             "total_count": 3, "incomplete_results": false,
             "items": [
                 {"number": 7, "title": "Docs typo", "state": "open", "created_at": "2025-01-02T00:00:00Z",
-                 "html_url": "https://github.com/o/r/issues/7", "body": "kernel"},
+                 "html_url": "https://github.com/o/r/issues/7", "body": "kernel modules upgrade"},
                 {"number": 9, "title": "Keep modules of the running kernel on upgrade", "state": "closed",
                  "created_at": "2024-05-06T00:00:00Z", "html_url": "https://github.com/o/r/pull/9", "body": null,
                  "pull_request": {"merged_at": "2024-05-07T00:00:00Z"}},
@@ -1083,8 +1310,12 @@ mod tests {
             vec![search_tracker(
                 "github:o/r",
                 &rounds(&significant(Q), MAX_ROUNDS),
-                &[&|_: &[String]| github_page("github:o/r", &gh_answer())],
+                &[&fake(
+                    github_page("github:o/r", &gh_answer()).unwrap().hits,
+                    &[],
+                )],
             )],
+            &Synonyms::builtin(),
         );
         let ids: Vec<&str> = r.candidates.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["#8", "#9", "#7"]);
@@ -1137,7 +1368,11 @@ mod tests {
             ("closed", Some("DUPLICATE"))
         );
         assert_eq!(p.hits[1].state, "open");
-        let r = build_report(Q, vec![(TrackerResult::new("bugzilla:b"), p.hits)]);
+        let r = build_report(
+            Q,
+            vec![(TrackerResult::new("bugzilla:b"), p.hits)],
+            &Synonyms::builtin(),
+        );
         assert_eq!(r.candidates[0].id, "50881");
         assert!(r.candidates[0].score >= 1.0);
     }
@@ -1162,7 +1397,7 @@ mod tests {
         assert!(c.is_empty());
         assert_eq!(t.status, Status::Incomplete);
         assert!(t.answered < t.searches);
-        let r = build_report(Q, vec![(t, c)]);
+        let r = build_report(Q, vec![(t, c)], &Synonyms::builtin());
         assert!(!r.complete);
         let text = render_text(&r, 20);
         assert!(text.contains("INCOMPLETE"), "{text}");
@@ -1189,7 +1424,7 @@ mod tests {
         // a tracker that cannot be searched makes the whole result incomplete
         let mut fs = TrackerResult::new("archflyspray");
         fs.status = Status::Unsupported;
-        let r = build_report(Q, vec![(fs, vec![])]);
+        let r = build_report(Q, vec![(fs, vec![])], &Synonyms::builtin());
         assert!(!r.complete);
     }
 
@@ -1208,6 +1443,7 @@ mod tests {
                     url: format!("u{i}"),
                     score: 0.0,
                     body: String::new(),
+                    evidence: Vec::new(),
                 })
                 .collect();
             Ok(Page {
@@ -1259,6 +1495,176 @@ mod tests {
     fn the_config_names_trackers_per_project() {
         let c: Config =
             toml::from_str("[dupes]\nlinux = [\"archflyspray\", \"github:o/r\"]\n").unwrap();
-        assert_eq!(c.dupes["linux"], w(&["archflyspray", "github:o/r"]));
+        assert_eq!(
+            c.dupes.projects["linux"],
+            w(&["archflyspray", "github:o/r"])
+        );
+    }
+
+    /// A tracker on canned candidates: a search finds those that hold every
+    /// word (as a stem substring, the way GitLab and Bugzilla match) in the
+    /// title, the text or `hidden` (comments the command never reads).
+    fn fake<'a>(
+        all: Vec<Candidate>,
+        hidden: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(&[String]) -> Result<Page, String> + 'a {
+        move |ws: &[String]| {
+            let hits = all
+                .iter()
+                .filter(|c| {
+                    let extra = hidden
+                        .iter()
+                        .filter(|(id, _)| *id == c.id)
+                        .map(|(_, t)| *t)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let hay = format!("{} {} {extra}", c.title, c.body).to_lowercase();
+                    ws.iter().all(|w| hay.contains(&stem(w)))
+                })
+                .cloned()
+                .collect();
+            Ok(Page {
+                hits,
+                ..Page::default()
+            })
+        }
+    }
+
+    fn cand(id: &str, title: &str, body: &str, state: &str, date: &str) -> Candidate {
+        Candidate {
+            tracker: "t".into(),
+            kind: Kind::Issue,
+            id: id.into(),
+            title: title.into(),
+            state: state.into(),
+            detail: None,
+            date: date.into(),
+            url: format!("u{id}"),
+            score: 0.0,
+            body: body.into(),
+            evidence: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn synonyms_count_as_the_word() {
+        let s = Synonyms::builtin();
+        assert!(s.alts("upgrading").contains(&stem("update")));
+        assert!(s.alts("removed").contains(&stem("missing")));
+        assert!(s.alts("crashes").contains(&stem("SIGSEGV")));
+        assert_eq!(s.alts("kernel"), w(&["kernel"]));
+        let mine = Synonyms::with(&[w(&["hidpi", "scaling"])]);
+        assert!(mine.alts("HiDPI").contains(&"scal".to_string()));
+        let syn_only = score(Q, "Modules of the running kernel deleted on update", "");
+        assert!(syn_only > 0.9 && syn_only < 1.0, "{syn_only}");
+        // the synonym rounds: smaller sets first, the closest synonyms first
+        let plain = rounds(&w(&["kernel", "modules", "upgrade"]), MAX_ROUNDS);
+        let extra = synonym_rounds(&plain, &s, 8);
+        assert_eq!(extra[0], w(&["kernel", "update"]));
+        assert!(extra.iter().all(|r| r.len() == 2));
+        let c: Config = toml::from_str(
+            "[dupes]\nsynonyms = [[\"hidpi\", \"scaling\"]]\nlinux = [\"archflyspray\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.dupes.synonyms, vec![w(&["hidpi", "scaling"])]);
+        assert_eq!(c.dupes.projects["linux"], w(&["archflyspray"]));
+    }
+
+    /// FS#79441, moved to linux#13: its title says "kernel-modules-hook", its
+    /// text "after an update" — not "running", "removed" or "upgrade".
+    #[test]
+    fn a_report_in_other_words_still_comes_up() {
+        let mut all =
+            vec![
+            cand(
+                "#13",
+                "Add \"kernel-modules-hook\" as optional dependency or integrate",
+                "The package kernel-modules-hook allows to keep the kernel and module loading functional after kernel updates by using hooks that copy modules.",
+                "open",
+                "2023-08-21",
+            ),
+            cand("#55", "Kernel upgrade breaks yarn", "", "open", "2024-05-21"),
+            cand("#10", "Versioned Kernel installs", "modules", "open", "2009-10-16"),
+        ];
+        for i in 0..6 {
+            all.push(cand(
+                &format!("#{}", 100 + i),
+                "Kernel panic on boot",
+                "the kernel crashed",
+                "closed",
+                "2025-01-01",
+            ));
+        }
+        let syn = Synonyms::builtin();
+        let terms = significant(Q);
+        let (t, c) = search_tracker(
+            "gitlab:a/b",
+            &plan(&terms, &syn, MAX_ROUNDS, SYNONYM_ROUNDS, true),
+            &[&fake(all, &[])],
+        );
+        assert_eq!(t.status, Status::Complete);
+        assert!(c.iter().any(|x| x.id == "#13"), "linux#13 not found at all");
+        let r = build_report(Q, vec![(t, c)], &syn);
+        assert_eq!(r.candidates[0].id, "#13", "{:#?}", r.candidates);
+    }
+
+    /// Bug 60177: "Microsoft Agent 2.0: Characters.Load fails…" — "msagent"
+    /// only in its comments, which the search sees and we do not read.
+    #[test]
+    fn a_rare_word_outweighs_common_ones() {
+        let q = "msagent character not shown";
+        let all = vec![
+            cand(
+                "60177",
+                "Microsoft Agent 2.0: Characters.Load fails with 0x80042001",
+                "",
+                "open",
+                "2026-08-16",
+            ),
+            cand(
+                "5336",
+                "Special characters are not shown in message log",
+                "",
+                "closed",
+                "2006-06-02",
+            ),
+            cand(
+                "7379",
+                "Special characters dont shown in Finale",
+                "",
+                "closed",
+                "2007-02-08",
+            ),
+            cand(
+                "10505",
+                "characters of each line are shown over each other",
+                "",
+                "closed",
+                "2007-11-19",
+            ),
+            cand(
+                "9892",
+                "Inventory view instead of character portrait",
+                "",
+                "closed",
+                "2007-10-04",
+            ),
+            cand(
+                "8000",
+                "Unicode characters missing in dialogs",
+                "",
+                "closed",
+                "2008-01-01",
+            ),
+        ];
+        let hidden = [("60177", "comment: the msagent sample shows nothing")];
+        let syn = Synonyms::builtin();
+        let (t, c) = search_tracker(
+            "bugzilla:b",
+            &plan(&significant(q), &syn, MAX_ROUNDS, SYNONYM_ROUNDS, true),
+            &[&fake(all, &hidden)],
+        );
+        let r = build_report(q, vec![(t, c)], &syn);
+        assert_eq!(r.candidates[0].id, "60177", "{:#?}", r.candidates);
     }
 }
