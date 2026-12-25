@@ -1,0 +1,115 @@
+# Checks for `brighella upstream-main --config docs/upstream-main.example.toml`:
+# one [[check]] per merged pull request of ours, and what its branch must hold
+# because of it. Light checks (contains, commit) read the forge's API; a
+# [check.build] runs only with --build (or `auto = true`, or `build = true`
+# at the top of this file). See docs/upstream-main.md.
+
+# [tools]
+# heavy_run = "heavy-run"              # the build queue; "" runs builds directly
+# work_dir = "~/build/upstream-main"   # where the clones are kept
+
+[[check]]
+name = "dde-calendar-545"
+repo = "https://github.com/linuxdeepin/dde-calendar"
+ref = "master"
+pr = "https://github.com/linuxdeepin/dde-calendar/pull/545"
+
+[[check.contains]]
+file = "src/calendar-service/assets/dde-calendar-service.desktop"
+text = "OnlyShowIn=Deepin;DDE;"
+
+[[check.commit]]
+sha = "066eaf81c8bf6e804f29c385b1f23e8a95b6a054"
+
+# The heavy part, cheap here: a shallow clone and the file validated as a
+# menu reads it. On 2026-12-25 this verify fails: desktop-file-validate
+# rejects "Deepin" in OnlyShowIn (only "DDE" is a registered desktop name).
+[check.build]
+command = "true"
+verify = "desktop-file-validate src/calendar-service/assets/dde-calendar-service.desktop"
+expect_exit = 0
+timeout_s = 600
+
+[[check]]
+name = "lwe-gui-67"
+repo = "https://github.com/AzPepoze/linux-wallpaperengine-gui"
+pr = "https://github.com/AzPepoze/linux-wallpaperengine-gui/pull/67"
+
+[[check.contains]]
+file = "packaging/shared/assets/io.github.AzPepoze.linux-wallpaperengine-gui.desktop"
+regex = '(?m)^Keywords\[ru\]=.+'
+
+[[check.commit]]
+sha = "98df94c"
+
+[[check]]
+name = "vui-embed-icon"
+repo = "https://github.com/vecren/vui"
+pr = "https://github.com/vecren/vui/pull/6 /pull/8 /pull/10"
+
+[[check.contains]]
+file = "host/src/application.cppm"
+text = "embed_parent"
+
+[[check.contains]]
+file = "host/src/application.cppm"
+text = "embed_socket"
+
+[[check.contains]]
+dir = "host/src/platform/x11"
+text = "_NET_WM_ICON"
+
+[[check.commit]]
+sha = "d507857b377086f92e82ee6187069ba561c1dd36"   # #6 embed into a foreign parent
+
+[[check.commit]]
+sha = "d846e0a4678a4fa2e6fcac75d456b7dbfe40fcf5"   # #8 offscreen for an embedder
+
+[[check.commit]]
+sha = "fd52678ff8f5365725ed72bb3902b2f8fd721a6a"   # #10 _NET_WM_ICON
+
+[[check]]
+name = "waywallen-518"
+repo = "https://github.com/waywallen/waywallen"
+pr = "https://github.com/waywallen/waywallen/pull/518"
+
+[[check.contains]]
+file = "ui/l10n/remote_ru.arb"
+text = "\"control_timed_out\""
+
+[[check.commit]]
+sha = "75c9e12"
+
+[[check]]
+name = "waywallen-520"
+repo = "https://github.com/waywallen/waywallen"
+pr = "https://github.com/waywallen/waywallen/pull/520"
+
+# The field starts at search_width and grows up to search_max_width.
+[[check.contains]]
+file = "ui/src/discover/page.cppm"
+regex = 'constexpr Scalar search_max_width = \d+;'
+
+[[check.contains]]
+file = "ui/src/discover/page.cppm"
+text = "min(search_max_width, width + grow)"
+
+[[check.commit]]
+title = "ui: let the Discover search field use the free toolbar space"
+
+[[check]]
+name = "cachyos-installer-68"
+repo = "https://github.com/CachyOS/New-Cli-Installer"
+pr = "https://github.com/CachyOS/New-Cli-Installer/pull/68"
+
+[[check.contains]]
+file = "net-profiles.toml"
+text = "\"haruna\""
+
+[[check.contains]]
+file = "net-profiles.toml"
+text = "baka-mplayer"
+absent = true
+
+[[check.commit]]
+title = "profiles: replace baka-mplayer with haruna in LXQt"

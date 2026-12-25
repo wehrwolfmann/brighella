@@ -48,6 +48,7 @@ pub mod session_stand;
 pub mod stand_network;
 pub mod stand_system;
 pub mod tray;
+pub mod upstream_main;
 pub mod upstream_status;
 pub mod visual_compare;
 pub mod vm_stand;

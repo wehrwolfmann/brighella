@@ -31,6 +31,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("autoplay") {
         std::process::exit(brighella::autoplay::main(&args[1..]));
     }
+    // Merged changes in other projects' branches (docs/upstream-main.md).
+    if args.first().map(String::as_str) == Some("upstream-main") {
+        std::process::exit(brighella::upstream_main::main(&args[1..]));
+    }
     let window = args
         .iter()
         .enumerate()
@@ -53,6 +57,7 @@ fn main() {
         );
         eprintln!("       brighella j2me-check [--config FILE] [--scout JAR…] (see docs/robot.md)");
         eprintln!("       brighella upstream-status [--config FILE] [--since-state FILE] [--json] [--all]");
+        eprintln!("       brighella upstream-main --config FILE [--only NAME] [--build] [--json]");
         std::process::exit(2);
     };
     let exe = Path::new(&window)

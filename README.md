@@ -100,6 +100,8 @@ Everything in detail is in [docs/robot.md](docs/robot.md): how to run it, how
 to write scenarios, how stands and picture comparison work, and what the exit
 codes mean. The automatic player for J2ME games is described in
 [docs/autoplay.md](docs/autoplay.md).
+Checking that changes merged into other projects are still in their branches,
+and work there, is in [docs/upstream-main.md](docs/upstream-main.md).
 
 ## License
 
