@@ -103,7 +103,11 @@ pub fn markers(path: &str, text: &str) -> Vec<Finding> {
             open = true;
             true
         } else {
-            is("|||||||") || is(">>>>>>>") || (open && l.trim_end() == "=======")
+            let close = is(">>>>>>>");
+            if close {
+                open = false; // a `=======` further down is a heading underline again
+            }
+            close || is("|||||||") || (open && l.trim_end() == "=======")
         };
         if m {
             out.push(finding(
@@ -548,6 +552,15 @@ mod tests {
         assert_eq!(kinds(&check_file("x", &diff3)), [(1, "conflict-marker")]);
     }
 
+    #[test]
+    fn a_heading_after_a_closed_conflict_is_no_marker() {
+        let (o, m, c) = ("<".repeat(7), "=".repeat(7), ">".repeat(7));
+        let text = format!("{o} HEAD\na\n{c} topic\n\nTitle\n{m}\n");
+        assert_eq!(
+            kinds(&check_file("docs/a.md", &text)),
+            [(1, "conflict-marker"), (3, "conflict-marker")]
+        );
+    }
     #[test]
     fn markdown_repeats_lines_paragraphs_and_items() {
         let line = "Codex review notes on the stack are answered before merging";

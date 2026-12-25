@@ -417,6 +417,33 @@ fn pages(g: &Gh, path: &str, o: &Opts) -> Result<Vec<Value>, String> {
         .map_err(|c| c.error)
 }
 
+/// Every check run of a commit, page by page (the answer is an object with
+/// `total_count` and `check_runs`, not a list). A page that fails, or more
+/// pages than allowed, is an error: CI cut half-way is unknown, never green.
+fn check_runs(g: &Gh, path: &str, o: &Opts) -> Result<Value, String> {
+    let mut runs: Vec<Value> = Vec::new();
+    for page in 1..=o.max_pages {
+        let v = g.api(&format!("{path}?per_page={}&page={page}", o.per_page))?;
+        let Some(items) = v["check_runs"].as_array() else {
+            return Err(format!(
+                "{path}: no check_runs: {}",
+                short(&v.to_string(), 120)
+            ));
+        };
+        runs.extend(items.iter().cloned());
+        let all = v["total_count"]
+            .as_u64()
+            .is_some_and(|t| runs.len() as u64 >= t);
+        if items.len() < o.per_page || all {
+            return Ok(serde_json::json!({ "check_runs": runs }));
+        }
+    }
+    Err(format!(
+        "{path}: more than {} pages of {}; the rest is not read",
+        o.max_pages, o.per_page
+    ))
+}
+
 /// The items of one repository; an error means the repository could not be
 /// read whole (what was read is not reported as its whole).
 fn read_repo(
@@ -464,11 +491,7 @@ fn read_repo(
                 .api(&format!("repos/{repo}/pulls/{n}"))
                 .map_err(|e| format!("#{n}: {e}"))?;
             let sha = pull["head"]["sha"].as_str().unwrap_or("");
-            let checks = g
-                .api(&format!(
-                    "repos/{repo}/commits/{sha}/check-runs?per_page={}",
-                    o.per_page
-                ))
+            let checks = check_runs(g, &format!("repos/{repo}/commits/{sha}/check-runs"), o)
                 .map_err(|e| format!("#{n} checks: {e}"))?;
             let status = g
                 .api(&format!("repos/{repo}/commits/{sha}/status"))
@@ -1019,16 +1042,27 @@ mod tests {
             }
         }
 
-        fn green_pr(&self, repo: &str, n: u64, mergeable: bool, checks: Value) {
+        /// A PR's own object, its check runs in pages of 2 (`total_count`
+        /// as GitHub gives it; the unpaged path answers page 1, as GitHub
+        /// does) and an empty combined status.
+        fn green_pr(&self, repo: &str, n: u64, mergeable: bool, runs: &[Value]) {
             let sha = format!("sha{n}");
             self.put(
                 &format!("repos/{repo}/pulls/{n}"),
                 &json!({"mergeable": mergeable, "head": {"sha": sha}}),
             );
-            self.put(
-                &format!("repos/{repo}/commits/{sha}/check-runs?per_page=2"),
-                &checks,
-            );
+            let path = format!("repos/{repo}/commits/{sha}/check-runs");
+            let mut chunks: Vec<&[Value]> = runs.chunks(2).collect();
+            if runs.len() % 2 == 0 {
+                chunks.push(&[]);
+            }
+            for (i, c) in chunks.iter().enumerate() {
+                let page = json!({"total_count": runs.len(), "check_runs": c});
+                if i == 0 {
+                    self.put(&format!("{path}?per_page=2"), &page);
+                }
+                self.put(&format!("{path}?per_page=2&page={}", i + 1), &page);
+            }
             self.put(
                 &format!("repos/{repo}/commits/{sha}/status"),
                 &json!({"statuses": []}),
@@ -1036,8 +1070,47 @@ mod tests {
         }
     }
 
-    fn ok_checks() -> Value {
-        json!({"check_runs": [{"name": "test", "conclusion": "success"}]})
+    fn ok_checks() -> Vec<Value> {
+        vec![json!({"name": "test", "conclusion": "success"})]
+    }
+
+    fn run(name: &str, conclusion: &str) -> Value {
+        json!({"name": name, "conclusion": conclusion})
+    }
+
+    #[test]
+    fn a_red_check_on_the_second_page_is_caught_and_a_cut_list_is_not_green() {
+        let f = Fake::new("checks");
+        f.list(
+            "repos/o/a/issues?state=open",
+            &[pr(1, "bob", "2026-12-20T10:00:00Z", "CONTRIBUTOR")],
+        );
+        f.list("repos/o/a/pulls/1/comments", &[]);
+        f.list("repos/o/a/pulls/1/reviews", &[]);
+        let runs = [
+            run("fmt", "success"),
+            run("build", "success"),
+            run("test", "failure"),
+        ];
+        f.green_pr("o/a", 1, true, &runs);
+        let r = collect(&f.gh(), &["o/a".into()], &people(), &opts());
+        assert!(r.complete, "{:?}", r.errors);
+        assert_eq!(r.items[0].help, ["CI red: test"]);
+
+        // Page 2 does not answer: the repository is INCOMPLETE, not green.
+        std::fs::remove_file(
+            f.dir
+                .join("repos_o_a_commits_sha1_check-runs_per_page_2_page_2.json"),
+        )
+        .unwrap();
+        let r = collect(&f.gh(), &["o/a".into()], &people(), &opts());
+        assert!(!r.complete);
+        assert!(
+            r.errors[0].starts_with("o/a: #1 checks: "),
+            "{:?}",
+            r.errors
+        );
+        assert!(r.items.is_empty(), "no item reported from half its checks");
     }
 
     #[test]
@@ -1085,13 +1158,8 @@ mod tests {
             f.list(&format!("repos/o/a/pulls/{n}/comments"), &[]);
             f.list(&format!("repos/o/a/pulls/{n}/reviews"), &[]);
         }
-        f.green_pr("o/a", 33, true, ok_checks());
-        f.green_pr(
-            "o/a",
-            34,
-            false,
-            json!({"check_runs": [{"name": "clippy", "conclusion": "failure"}]}),
-        );
+        f.green_pr("o/a", 33, true, &ok_checks());
+        f.green_pr("o/a", 34, false, &[run("clippy", "failure")]);
         // o/b fails as a whole: nothing for its issues.
         let g = f.gh();
         let repos = vec!["o/a".to_string(), "o/b".to_string()];
