@@ -993,10 +993,13 @@ pub(crate) fn run(s: &Suite, r: &Runner, dir: &Path, vars: &BTreeMap<&str, Strin
         // preprocessor (a `uses` may come from an `{$I …}`)
         let compiled = ctx.prepare(src, &sdir).and_then(|p| {
             let seen = parse_twin(&p.text);
+            // the units go through the preprocessor in a folder of their own:
+            // one named like the program must not overwrite its prepared file
+            let udir = sdir.join("units");
             let mut deps = Vec::new();
-            ctx.units_of(&seen, &sdir, &mut BTreeSet::new(), &mut deps)?;
+            ctx.units_of(&seen, &udir, &mut BTreeSet::new(), &mut deps)?;
             for u in &deps {
-                ctx.compile(u, &sdir, &classes, seen.mode.as_deref())?;
+                ctx.compile(u, &udir, &classes, seen.mode.as_deref())?;
             }
             ctx.compile_prepared(&p, &sdir, &classes, None)
         });
@@ -1524,5 +1527,46 @@ mod tests {
             order[0].contains("/uone.mpsrc") && order[1].contains("/p.mpsrc"),
             "{args}"
         );
+    }
+
+    /// A unit whose file is named like the program (from another source
+    /// folder): preparing it must not overwrite the program's prepared text.
+    #[test]
+    fn a_unit_named_like_the_program_keeps_the_program_text() {
+        let f = fake("same-stem", false);
+        std::fs::create_dir_all(f.root.join("src2")).unwrap();
+        std::fs::write(f.root.join("src2/p.mpsrc"), "unit uone;\ninterface\n").unwrap();
+        f.src(
+            "p.pas",
+            "program p;\n{ expect: version 3.x }\nuses uone;\nbegin end.\n",
+        );
+        let s = Suite {
+            name: "pt".into(),
+            kind: "pascal-twins".into(),
+            compiler: Some(f.root.join("mpc").to_string_lossy().into_owned()),
+            libs: Some(f.root.join("libs").to_string_lossy().into_owned()),
+            sources: vec![
+                f.root.join("src/p.pas").to_string_lossy().into_owned(),
+                f.root.join("src2").to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "arlecchino",
+            f.root.join("arl").to_string_lossy().into_owned(),
+        );
+        let lines = run(&s, &f.r, &f.root.join("work"), &vars);
+        assert_eq!(verdict_of(&lines, "p"), "OK", "{lines:?}");
+        let args = std::fs::read_to_string(f.root.join("mpc.args")).unwrap();
+        let order: Vec<&str> = args.lines().collect();
+        assert_eq!(order.len(), 2, "{args}");
+        // the program's compile got the program's text, not the unit's
+        let src = order[1]
+            .split_whitespace()
+            .find_map(|a| a.strip_prefix("-s"))
+            .unwrap();
+        let text = std::fs::read_to_string(src).unwrap();
+        assert!(text.starts_with("program p;"), "{src}: {text}");
     }
 }
