@@ -136,7 +136,8 @@ pub fn thread_of(n: &Value) -> Thread {
 pub struct Facts {
     /// `issues/N/timeline` of a PR or an issue.
     pub timeline: Vec<Value>,
-    /// `pulls/N/comments` of a PR (read when someone reviewed in the window).
+    /// `pulls/N/comments` of a PR (always read: a reply in an old thread
+    /// need not show in the timeline).
     pub review_comments: Vec<Value>,
     /// The object `latest_comment_url` points to (a release, a comment).
     pub latest: Option<Value>,
@@ -594,11 +595,10 @@ pub fn fetch_facts(g: &Gh, t: &Thread, start: Option<&str>) -> (Facts, Option<St
                     errs.push(format!("timeline: {}", c.error));
                 }
             }
-            let reviewed = f
-                .timeline
-                .iter()
-                .any(|e| e["event"] == "reviewed" && in_window(e, start));
-            if t.kind == "PR" && reviewed {
+            // Always, for a PR: a reply in an old review thread may leave no
+            // "reviewed" event of its own in the window, and other timeline
+            // activity would then hide it (and --mark-read clear it).
+            if t.kind == "PR" {
                 match g.api_pages(
                     &format!("repos/{}/pulls/{n}/comments", t.repo),
                     ITEMS_PER_PAGE,
@@ -1105,6 +1105,7 @@ mod tests {
         let g = f.gh(&[
             ("*notifications*page=1*", list),
             ("*issues/40/timeline*page=1*", timeline),
+            ("*pulls/40/comments*page=1*", "[]"),
         ]);
         let r = collect(
             &g,
@@ -1119,5 +1120,48 @@ mod tests {
         assert!(r.entries[1].incomplete.is_some());
         assert_eq!(r.entries[1].group, Weight::Action);
         assert!(!r.complete);
+    }
+
+    /// A reply in an old review thread leaves no "reviewed" event in the
+    /// window; other activity there (a label) must not hide it.
+    #[test]
+    fn through_a_fake_gh_a_reply_in_an_old_review_thread_is_seen() {
+        let f = Fake::new("reply");
+        let list = r#"[
+          {"id":"12","unread":true,"reason":"author","updated_at":"2026-12-25T02:00:00Z","last_read_at":null,
+           "subject":{"title":"land","type":"PullRequest","url":"https://api.github.com/repos/o/r/pulls/44","latest_comment_url":null},
+           "repository":{"full_name":"o/r"}}
+        ]"#;
+        let timeline = r#"[
+          {"event":"reviewed","user":{"login":"maint","type":"User"},"submitted_at":"2026-12-20T01:00:00Z","state":"commented","body":""},
+          {"event":"labeled","actor":{"login":"maint"},"created_at":"2026-12-25T01:00:00Z","label":{"name":"later"}}
+        ]"#;
+        let comments = r#"[
+          {"id":1,"user":{"login":"maint","type":"User"},"path":"src/a.rs","line":3,"in_reply_to_id":null,"created_at":"2026-12-20T01:00:00Z","body":"Why this?"},
+          {"id":2,"user":{"login":"maint","type":"User"},"path":"src/a.rs","line":3,"in_reply_to_id":1,"created_at":"2026-12-25T01:30:00Z","body":"Still wrong here."}
+        ]"#;
+        let g = f.gh(&[
+            ("*notifications*page=1*", list),
+            ("*issues/44/timeline*page=1*", timeline),
+            ("*pulls/44/comments*page=1*", comments),
+        ]);
+        let r = collect(
+            &g,
+            ME,
+            &Options {
+                since: Some("2026-12-24T00:00:00Z".into()),
+                all: false,
+            },
+        );
+        let e = &r.entries[0];
+        assert!(e.incomplete.is_none(), "{:?}", e.incomplete);
+        assert!(
+            e.findings
+                .iter()
+                .any(|x| x.what == "answer" && x.text.contains("Still wrong here.")),
+            "{:?}",
+            e.findings
+        );
+        assert_eq!(e.group, Weight::Action);
     }
 }
