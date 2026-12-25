@@ -795,6 +795,19 @@ pub fn check(cfg: &Config, ctx: &Ctx) -> Result<Report, String> {
         if now.is_empty() {
             line.status = "not-installed".into();
             line.detail = format!("none of {} is installed", w.package.items().join(", "));
+            // Remember that they went away: the same versions installed
+            // again are then a change, and the check runs.
+            if moved && !ctx.dry_run {
+                state.watches.insert(
+                    w.name.clone(),
+                    Last {
+                        versions: now.clone(),
+                        result: "not-installed".into(),
+                        detail: line.detail.clone(),
+                        at: now_secs(),
+                    },
+                );
+            }
             report.lines.push(line);
             continue;
         }
@@ -1316,6 +1329,12 @@ mod tests {
             ("1.001", "1.1", Equal),
             ("1.0", "1..0", Less),
             ("r3461.abc-1", "r3462.abd-1", Less),
+            // libalpm finishes on separator runs of different lengths (the
+            // longer is newer); it does not skip them: pacman 7.1 vercmp.
+            ("1.0rc1", "1.0+rc1", Less),
+            ("1.0.1", "1.0..1", Less),
+            ("1.0a", "1.0.a", Less),
+            ("1.0", "1.0+", Less),
         ];
         for (a, b, want) in cases {
             assert_eq!(vercmp(a, b), want, "{a} vs {b}");
@@ -1337,6 +1356,11 @@ mod tests {
             ("1.0~rc1", "1.0"),
             ("1.0.a", "1.0"),
             ("1.0", "1.0.0"),
+            ("1.0rc1", "1.0+rc1"),
+            ("1.0+rc1", "1.0rc1"),
+            ("1.0.1", "1.0..1"),
+            ("1.0_1", "1.0.1"),
+            ("1.0a", "1.0.a"),
         ];
         for (a, b) in pairs {
             let Ok(o) = Command::new("vercmp").args([a, b]).output() else {
@@ -1481,6 +1505,49 @@ mod tests {
         assert_eq!(status(&r, "crash").status, "unchanged");
         let s = render(&r);
         assert!(s.contains("still failing"), "{s}");
+    }
+
+    #[test]
+    fn a_package_removed_and_installed_again_runs_again() {
+        let d = scratch("reinstall");
+        set_installed(&d, "foo 1.0-1\nbar 1\n");
+        let (c, ctx) = cfg(
+            &d,
+            "[[watch]]\nname='w'\npackage='foo'\nrun='echo ran >> ../count'\n\
+             expect_exit=0\nheavy=false\n",
+        );
+        let count = || {
+            std::fs::read_to_string(d.join("work/count"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        assert_eq!(status(&check(&c, &ctx).unwrap(), "w").status, "pass");
+        assert_eq!(count(), 1);
+        // removed for one run
+        set_installed(&d, "bar 1\n");
+        assert_eq!(
+            status(&check(&c, &ctx).unwrap(), "w").status,
+            "not-installed"
+        );
+        // the same version back: a change, it runs again
+        set_installed(&d, "foo 1.0-1\nbar 1\n");
+        let r = check(&c, &ctx).unwrap();
+        let l = status(&r, "w");
+        assert_eq!(l.status, "pass");
+        assert!(l.before.as_ref().unwrap().is_empty(), "{:?}", l.before);
+        assert_eq!(count(), 2);
+        // a dry run while it is gone records nothing
+        set_installed(&d, "bar 1\n");
+        let mut dry = Ctx::from(&c, None);
+        dry.dry_run = true;
+        assert_eq!(
+            status(&check(&c, &dry).unwrap(), "w").status,
+            "not-installed"
+        );
+        set_installed(&d, "foo 1.0-1\nbar 1\n");
+        assert_eq!(status(&check(&c, &ctx).unwrap(), "w").status, "unchanged");
+        assert_eq!(count(), 2);
     }
 
     #[test]
