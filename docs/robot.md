@@ -2947,3 +2947,82 @@ CHANGELOG union and merging, the stops on a conflict in code, on red CI and on
 an unanswered Codex note (also one on a later page of threads), on a PR from a
 fork (the others planned as usual), and that a PR outside the list is not
 touched.
+## GitHub notifications: `notifications`
+
+`brighella notifications` reads what GitHub notified us about, so that the
+mails need not be forwarded or read by hand. Reading only: nothing is
+commented, nothing is marked read unless `--mark-read` is given.
+
+```sh
+brighella notifications                # unread, updated in the last 24 hours
+brighella notifications --since 12h    # 30m, 12h, 3d, 2w, a date (2026-12-24), or all
+brighella notifications --all          # read notifications too
+brighella notifications --json         # the same, as JSON
+brighella notifications --mark-read    # afterwards, mark the threads read in full as read
+```
+
+For each notification it gives the kind (PR, Issue, CI — a check suite —,
+Release, Discussion), the repository, the number, the title, the reason
+(author, mention, review_requested, subscribed, ci_activity…) and what
+actually happened in the window: since we last read the thread (when it is
+unread) and since `--since`, whichever is later. That is read from the
+thread's timeline (`issues/N/timeline`), its review comments (`pulls/N/comments`,
+read when someone reviewed in the window) and the object
+`latest_comment_url` points to (a release; a comment when the timeline has
+nothing new):
+
+| what | group |
+| --- | --- |
+| merged (by whom) | for information |
+| our PR closed without merging | to act on |
+| closed / reopened / ready for review | for information |
+| Codex findings: how many, P1/P2 (from the badge), file:line | to act on; for information when we answered every one |
+| "Codex: no findings" | for information |
+| a person's comment or review: who, the first ~150 characters | to act on (an approval: for information) |
+| a bot asking for a rebase (deepin's TAG Bot: "synchronizing this PR through rebase") | to act on |
+| a failed check suite | to act on |
+| our review requested | to act on |
+| a release, a discussion, another bot's comment | for information |
+
+Noise is not shown, only counted on one line: Codex's "Review Summary"
+comment (Running / Completed / Failed — the findings themselves are the
+review comments), its "usage limits" comment, the approval notifier
+(`[APPROVALNOTIFIER]`), and our own actions (comments, pushes, merges of the
+signed-in `gh` user). Labels, subscriptions, commits and force pushes are not
+events worth a word. A notification left with nothing is hidden
+("nothing new" when it had no event at all in the window).
+
+The output has three parts: "To act on", "For information", and the line
+"Hidden N (noise filtered: …)".
+
+The network to GitHub sometimes drops a call: each call is tried three
+times with a pause. A list or a thread that still could not be read in full
+is never reported as empty: the thread goes to "To act on" with
+`! incomplete: …`, the summary starts with `INCOMPLETE`, `complete` is false
+in the JSON, and the exit status is 1 (2: wrong arguments). `--mark-read`
+marks only the threads read in full.
+
+## Codex findings on our pull requests: `codex-review`
+
+`brighella codex-review` lists the review comments of the Codex reviewer
+(`chatgpt-codex-connector[bot]`) on our OPEN pull requests — those whose
+author is the signed-in `gh` user — in our repositories. Reading only.
+
+```sh
+brighella codex-review                                  # wehrwolfmann/brighella, rexon, arlecchino
+brighella codex-review --repo wehrwolfmann/brighella   # these repositories only (repeatable)
+brighella codex-review --json
+```
+
+For each finding: its priority (P1, P2… from the badge), file:line, its gist
+(the bold first phrase), whether we answered in its thread (a reply of ours
+whose `in_reply_to_id` is the finding), and whether it is **maybe fixed**: a
+commit newer than the comment, between the commit the finding was made on
+and the PR's head (`compare/BASE...HEAD`), and that comparison changes the
+finding's file. "Maybe" because touching the file is not fixing the line;
+when the comparison cannot be read the answer is "unknown", not "no".
+
+The summary line counts the open PRs, the findings and those without an
+answer; the findings follow in two groups, "Without an answer" first, then
+"Answered". A list that could not be read in full makes the report
+`INCOMPLETE` and the exit status 1, as with `notifications`.
