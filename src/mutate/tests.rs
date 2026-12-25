@@ -40,6 +40,25 @@ fn comments_strings_and_chars_are_not_code() {
 }
 
 #[test]
+fn every_kind_of_string_literal_is_not_code() {
+    let src = r####"fn f() {
+    let a = cr#"x == "y" && true"#;
+    let b = c"a == b || !c";
+    let c = br##"p < q "# true"##;
+    let d = b"x >= 1";
+    let e = b'!';
+    let g = r"m != n";
+    let h = cr"false";
+}
+"####;
+    let got = shapes(src);
+    assert!(got.is_empty(), "{got:#?}");
+    // and the code after them is code again
+    let after = format!("{src}fn k(a: bool) -> bool {{ !a }}\n");
+    assert_eq!(shapes(&after), vec![s("not", "!", "", 10)]);
+}
+
+#[test]
 fn the_simple_rules() {
     let src = "fn f(a: u32, b: u32, v: &[u8], ok: bool) -> u32 {
     if a == b && !ok {

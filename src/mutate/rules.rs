@@ -94,7 +94,7 @@ pub fn code_mask(src: &str) -> Vec<bool> {
             }
             off(&mut m, i, j);
             i = j;
-        } else if (c == b'r' || c == b'b') && !prev_ident && raw_start(b, i).is_some() {
+        } else if matches!(c, b'r' | b'b' | b'c') && !prev_ident && raw_start(b, i).is_some() {
             let (quote, hashes) = raw_start(b, i).unwrap();
             let mut j = quote + 1;
             let end = loop {
@@ -138,11 +138,11 @@ pub fn code_mask(src: &str) -> Vec<bool> {
     m
 }
 
-/// At `i` a raw string starts (`r"`, `r#"`, `br"` …): where its opening
+/// At `i` a raw string starts (`r"`, `r#"`, `br"`, `cr#"` …): where its opening
 /// quote is and how many `#` it has.
 fn raw_start(b: &[u8], i: usize) -> Option<(usize, usize)> {
     let mut j = i;
-    if b[j] == b'b' {
+    if b[j] == b'b' || b[j] == b'c' {
         j += 1;
     }
     if b.get(j) != Some(&b'r') {
