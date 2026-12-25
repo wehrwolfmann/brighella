@@ -3155,7 +3155,11 @@ and the file is one of these lists:
 
 Anything else — another file, a changed line, code among the `pub mod`
 lines or the table rows, a side that deleted the file — aborts the rebase
-and stops.
+and stops. A hunk ends only at the real delimiter (the marker length it
+opened with — git's 7 or a `conflict-marker-size` — and the same label as
+every other hunk of the file); a line inside a hunk that looks like a
+delimiter, such as a doc showing a conflict, is an "ambiguous conflict" and
+stops too, so no added line can be lost.
 
 ### Codex's review
 

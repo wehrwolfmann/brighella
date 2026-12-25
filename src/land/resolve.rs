@@ -70,8 +70,41 @@ fn with_newline(l: &str) -> String {
     }
 }
 
+/// A conflict delimiter: `size` times `ch`, then the end of the line or a
+/// space and a label (`=` has no label). `Some(label)` when `line` is one.
+fn delimiter(line: &str, ch: char, size: usize) -> Option<&str> {
+    let run = line.chars().take_while(|c| *c == ch).count();
+    if run != size {
+        return None;
+    }
+    let rest = &line[size..];
+    if ch == '=' {
+        return rest.is_empty().then_some("");
+    }
+    if rest.is_empty() {
+        Some("")
+    } else {
+        rest.strip_prefix(' ')
+    }
+}
+
+/// A line that looks like a delimiter of a conflict with markers of `size`.
+fn marker_like(line: &str, size: usize) -> bool {
+    ['<', '|', '>']
+        .iter()
+        .any(|c| line.starts_with(&c.to_string().repeat(size)))
+        || line == "=".repeat(size)
+}
+
 /// Resolves every conflict hunk of `text` (the file `path`, with diff3
 /// markers) by keeping both sides; `Err` tells why it may not.
+///
+/// A hunk ends only at the real delimiter: the marker length the hunk
+/// opened with (git's 7, or a `conflict-marker-size`) and, as every hunk
+/// of one file has, one label for each side. A line inside a hunk that
+/// looks like a delimiter — a doc showing a conflict, say — leaves the end
+/// of the hunk unclear: that is "ambiguous conflict", never a guess that
+/// could lose a line.
 pub fn resolve(path: &str, text: &str) -> Result<String, String> {
     let kind =
         kind_of(path).ok_or_else(|| "not a file whose added lines may be united".to_string())?;
@@ -82,30 +115,64 @@ pub fn resolve(path: &str, text: &str) -> Result<String, String> {
         Base,
         Theirs,
     }
+    let ambiguous = |why: &str| Err(format!("ambiguous conflict: {why}"));
     let mut at = At::Out;
     let (mut ours, mut base, mut theirs) = (Vec::new(), Vec::new(), Vec::new());
     let mut out: Vec<String> = Vec::new();
     // Indices in `out` of the lines that came from a hunk.
     let mut united: Vec<usize> = Vec::new();
     let mut hunks = 0;
+    let mut size = 7;
+    // The labels of the two sides, the same in every hunk of a file.
+    let (mut ours_label, mut theirs_label): (Option<String>, Option<String>) = (None, None);
     for line in text.split_inclusive('\n') {
         let bare = line.trim_end_matches(['\n', '\r']);
         match at {
             At::Out if bare.starts_with("<<<<<<<") => {
+                let n = bare.chars().take_while(|c| *c == '<').count();
+                let Some(label) = delimiter(bare, '<', n) else {
+                    return ambiguous("a line of `<` that is not a delimiter");
+                };
+                if hunks > 0 && n != size {
+                    return ambiguous("hunks with markers of different lengths");
+                }
+                match &ours_label {
+                    Some(l) if l != label => {
+                        return ambiguous("a `<<<<<<<` line with another label than the others")
+                    }
+                    _ => ours_label = Some(label.to_string()),
+                }
+                size = n;
                 at = At::Ours;
                 ours.clear();
                 base.clear();
                 theirs.clear();
             }
+            At::Out if bare.starts_with(">>>>>>>") || bare.starts_with("|||||||") => {
+                return ambiguous("a delimiter outside a hunk (a hunk ended early)")
+            }
             At::Out => out.push(line.to_string()),
-            At::Ours if bare.starts_with("|||||||") => at = At::Base,
-            At::Ours if bare == "=======" => {
+            At::Ours if delimiter(bare, '|', size).is_some() => at = At::Base,
+            At::Ours if delimiter(bare, '=', size).is_some() => {
                 return Err("a conflict without its base (not diff3 markers)".into())
             }
+            At::Ours if marker_like(bare, size) => {
+                return ambiguous("a line like a delimiter among the base branch's lines")
+            }
             At::Ours => ours.push(line),
-            At::Base if bare == "=======" => at = At::Theirs,
+            At::Base if delimiter(bare, '=', size).is_some() => at = At::Theirs,
+            At::Base if marker_like(bare, size) => {
+                return ambiguous("a line like a delimiter in the base")
+            }
             At::Base => base.push(line),
-            At::Theirs if bare.starts_with(">>>>>>>") => {
+            At::Theirs if delimiter(bare, '>', size).is_some() => {
+                let label = delimiter(bare, '>', size).unwrap_or("");
+                match &theirs_label {
+                    Some(l) if l != label => {
+                        return ambiguous("a `>>>>>>>` line with another label than the others")
+                    }
+                    _ => theirs_label = Some(label.to_string()),
+                }
                 hunks += 1;
                 if !base.is_empty() {
                     return Err("both sides changed the same lines (not only added)".into());
@@ -128,8 +195,8 @@ pub fn resolve(path: &str, text: &str) -> Result<String, String> {
                 }
                 at = At::Out;
             }
-            At::Theirs if bare.starts_with("<<<<<<<") || bare.starts_with("|||||||") => {
-                return Err("conflict markers do not parse".into())
+            At::Theirs if marker_like(bare, size) => {
+                return ambiguous("a line like a delimiter among the PR's lines")
             }
             At::Theirs => theirs.push(line),
         }
@@ -271,6 +338,47 @@ mod tests {
         assert!(resolve("src/commands.rs", &t)
             .unwrap_err()
             .contains("two different lines for `land`"));
+    }
+
+    #[test]
+    fn a_line_like_a_delimiter_inside_a_hunk_is_ambiguous_not_lost() {
+        // The PR adds a doc line showing a conflict marker: taken for the
+        // end of the hunk, "- c" would be lost and the union called a success.
+        let t = format!(
+            "## Unreleased\n\n{}- old\n",
+            hunk("- a\n", "", "- b\n>>>>>>> example\n- c\n")
+        );
+        let e = resolve("CHANGELOG.md", &t).unwrap_err();
+        assert!(e.contains("ambiguous conflict"), "{e}");
+        // The same as the last added line.
+        let t = hunk("- a\n", "", "- b\n>>>>>>> example\n");
+        assert!(resolve("CHANGELOG.md", &t)
+            .unwrap_err()
+            .contains("ambiguous"));
+        // Among the base branch's lines, and in the base.
+        let t = hunk("<<<<<<< shown\n", "", "- b\n");
+        assert!(resolve("docs/x.md", &t).unwrap_err().contains("ambiguous"));
+        let t = hunk("- a\n", "|||||||\n", "- b\n");
+        assert!(resolve("docs/x.md", &t).unwrap_err().contains("ambiguous"));
+        // Another label on a later closer.
+        let t = format!(
+            "{}x\n{}",
+            hunk("a\n", "", "b\n"),
+            hunk("c\n", "", "d\n").replace("abc (pr)", "zzz")
+        );
+        assert!(resolve("docs/x.md", &t)
+            .unwrap_err()
+            .contains("another label"));
+        // With longer markers (conflict-marker-size=9) the line is plain text
+        // and both sides are kept whole.
+        let long = "<<<<<<<<< HEAD\n- a\n||||||||| base\n=========\n- b\n>>>>>>> example\n- c\n>>>>>>>>> abc (pr)\n";
+        assert_eq!(
+            resolve("CHANGELOG.md", long).unwrap(),
+            "- a\n- b\n>>>>>>> example\n- c\n"
+        );
+        // A setext heading underline outside a hunk is no delimiter.
+        let t = format!("Title\n=======\n{}", hunk("a\n", "", "b\n"));
+        assert_eq!(resolve("docs/x.md", &t).unwrap(), "Title\n=======\na\nb\n");
     }
 
     #[test]

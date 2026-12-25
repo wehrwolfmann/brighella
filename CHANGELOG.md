@@ -10,7 +10,8 @@
   push so the push starts the CI; a new head without checks is closed and
   reopened once. Conflicts where both sides only added lines are kept from
   both: `CHANGELOG.md`, `docs/*.md`, the `pub mod` list of `src/lib.rs`
-  and the table of `src/commands.rs` (sorted, no repeats); then fmt,
+  and the table of `src/commands.rs` (sorted, no repeats; a line inside a
+  hunk shaped like a conflict marker is an ambiguous conflict and stops); then fmt,
   clippy `-D warnings` and the tests run locally (`--check`, through
   `heavy-run`), red stops before the push; a conflict in code stops.
   Codex's review state (`codex-review-state:v1`) is waited for while it

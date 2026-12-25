@@ -1492,3 +1492,29 @@ fn a_list_of_merged_prs_that_may_be_cut_stops() {
     assert_eq!(lab.head_of("n"), before);
     assert!(!lab.gh_log().contains("pr merge 2"));
 }
+
+#[test]
+fn a_pr_line_shaped_like_a_conflict_marker_stops_the_union() {
+    let lab = Lab::new("union-marker");
+    lab.commit(
+        "p1",
+        "main",
+        &[(
+            CHANGELOG,
+            changelog(&["one"]).replace("- one\n", "- one\n>>>>>>> shown in the docs\n- two\n"),
+        )],
+    );
+    lab.pr(1, "p1", "green");
+    lab.commit("main", "main", &[(CHANGELOG, changelog(&["landed"]))]);
+    let before = lab.head_of("p1");
+
+    let out = apply(&lab.opts(), &[1]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => assert!(why.contains("ambiguous conflict"), "{why}"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(lab.head_of("p1"), before, "nothing pushed");
+    assert!(!lab.gh_log().contains("pr merge"));
+    let p = plan(&lab.opts(), &[1]).unwrap();
+    assert_eq!(p.rows[0].conflict, Conflict::Code(vec![CHANGELOG.into()]));
+}
