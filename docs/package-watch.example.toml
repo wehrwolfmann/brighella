@@ -1,0 +1,123 @@
+# `brighella package-watch` — an example configuration (docs/package-watch.md).
+# Copy it to ~/.config/brighella/package-watch.toml and adapt the paths.
+#
+# The entries are real cases of the Rexon project that wait for a package:
+# a compiler crash waiting for its fix, a Wine regression fixed upstream,
+# a daemon whose new versions must pass Rexon's scenarios, and updates of
+# packages that carry (or should carry) our upstream work.
+
+[settings]
+state = "~/.local/state/brighella/package-watch.json"
+work = "~/build/package-watch"     # <work>/<watch name>/: cwd and last.log
+heavy_run = "heavy-run"            # the queue for heavy commands; "" = none
+pacman = "pacman"
+
+# ─── Checks that run when their package changes ──────────────────────────────
+
+# Clang 23 crashes (SIGSEGV) emitting an implicit destructor of a class
+# defined with a qualified-id at global scope in another module interface
+# (llvm/llvm-project#235320, #246162; fixed by 408a649 on main). waywallen
+# pins vui-material3 to a revision that avoids the pattern. Four `-cc1`
+# steps, no standard library: a few seconds.
+[[watch]]
+name = "clang-modules-segv"
+package = ["clang", "llvm"]
+run = '"$HOME/build/clang-nightly/i235320/run-nostd.sh" /usr/bin/clang++ "$PW_WORK/out"'
+timeout = "5m"
+expect_exit = 0
+expect_no_output = ["PLEASE submit a bug report", "Segmentation fault"]
+on_pass = "the system clang builds the reproducer: the vui-material3 pin in waywallen can go (a PR to hypengw)"
+on_fail = "the fix is not in this clang yet; the pin stays"
+
+# The same with `import std` (libstdc++'s std.cc as a module): a 37 MB BMI,
+# a minute of CPU.
+[[watch]]
+name = "clang-modules-segv-std"
+package = ["clang", "llvm", "gcc-libs"]
+run = '"$HOME/build/clang-nightly/i235320/run-std.sh" /usr/bin/clang++ "$PW_WORK/out"'
+timeout = "20m"
+expect_exit = 0
+expect_no_output = ["PLEASE submit a bug report", "Segmentation fault"]
+on_pass = "the std variant builds too: the vui-material3 pin in waywallen can go"
+
+# Wine bug 60177: Microsoft Agent's out-of-process server cannot load a
+# character since Wine 10.17 (bisected to 120db075 "winex11: Call
+# window_set_wm_state instead of map_window"; fixed by MR !13014). The
+# reproducer is a VBScript (Agent.Control.2 → Connected → Characters.Load →
+# Show) run by `wine cscript` in a fresh prefix with the MS Agent 2.0 files
+# registered. The script that builds that prefix with the system Wine is not
+# written yet (see docs/package-watch.md), so the watch is off.
+[[watch]]
+name = "wine-60177-msagent"
+package = ["wine", "wine-staging"]
+run = '"$HOME/build/package-watch/wine-60177.sh"'
+timeout = "30m"
+enabled = false
+match = "regex"
+expect_output = 'step 3: Characters\.Load\s+ok'
+expect_no_output = "FAIL Load"
+on_pass = "Characters.Load works with the system Wine: BonziBuddy no longer needs wine-cachyos-opt (Wine 10.0); tell the Wine bug 60177"
+
+# A new waywallen must pass Rexon's Wallpaper Engine scenarios (the robot is
+# Brighella with Rexon's facts, rexon-a11y-robot, built in a Rexon tree).
+[[watch]]
+name = "waywallen-scenarios"
+package = ["waywallen", "waywallen-bin"]
+run = '''
+T="$HOME/build/wt-integrate-015"
+R="$T/rust/target/release/rexon-a11y-robot"
+W="$T/rust/target/release/rexon-main-window"
+rc=0
+for s in we-daemon-restart we-leftover-copy we-tab-rail we-tab-translations desktop-we-wallpapers-packaged; do
+  "$R" --scenario "$T/tools/robot-scenarios/$s.toml" --window "$W" --out "$PW_WORK/$s" || rc=$?
+  echo "scenario $s: exit $rc"
+done
+exit $rc
+'''
+timeout = "1h"
+expect_exit = 0
+on_pass = "Rexon's Wallpaper Engine tab works with this waywallen"
+on_fail = "read <work>/waywallen-scenarios/<scenario>/report.txt: a regression in waywallen or a scenario to update"
+
+# ─── Updates that concern us (`--updates`) ───────────────────────────────────
+
+[[relevant]]
+package = "treeland"
+note = "our PR linuxdeepin/treeland#1524 is not merged: check whether this release carries it"
+
+[[relevant]]
+package = "deepin-session-ui"
+note = "our PR #493 (deepin session UI): check whether this release carries it"
+
+[[relevant]]
+package = "deepin-fcitx5configtool-plugin"
+note = "our PR #191 (fcitx5 config tool plugin): check whether this release carries it"
+
+[[relevant]]
+package = "faugus-launcher"
+note = "check whether our Russian translation is in this release"
+
+[[relevant]]
+package = ["clang", "llvm"]
+note = "a 23.1.x with the fix 408a649 lets the vui-material3 pin in waywallen go (watch clang-modules-segv re-runs)"
+
+[[relevant]]
+package = ["waywallen", "waywallen-bin"]
+note = "new waywallen: Rexon's scenarios re-run (watch waywallen-scenarios); check hypengw's main after our merged PRs"
+
+[[relevant]]
+package = ["wine", "wine-staging"]
+note = "Wine bug 60177 (MS Agent Characters.Load) is fixed by MR !13014: check it in this release"
+
+[[relevant]]
+package = "mate-panel"
+note = "our PR mate-desktop/mate-panel#1634: check whether this release carries it"
+
+[[relevant]]
+package = "caja"
+note = "our PR mate-desktop/caja#1941: check whether this release carries it"
+
+[[relevant]]
+package = "cachyos-hooks"
+note = "the release with our translation (PR #22, merged 26.10) is awaited; the repository had 2026.10.23"
+min_version = "2026.10.24"
