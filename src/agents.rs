@@ -504,7 +504,8 @@ pub struct Machine {
     pub cpu_temp_c: Option<f64>,
     /// Where it came from (`k10temp Tctl`).
     pub cpu_temp_sensor: Option<String>,
-    pub mem_available_mib: u64,
+    /// `None` when `/proc/meminfo` has no readable `MemAvailable`.
+    pub mem_available_mib: Option<u64>,
     pub mem_total_mib: u64,
 }
 
@@ -580,7 +581,7 @@ pub fn machine(roots: &Roots) -> Machine {
             .lines()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
             .and_then(|r| r.split_whitespace().next()?.parse::<u64>().ok())
-            .map_or(0, |kib| kib / 1024)
+            .map(|kib| kib / 1024)
     };
     let load1 = load.first().copied().unwrap_or(0.0);
     let temp = cpu_temp(roots);
@@ -592,7 +593,7 @@ pub fn machine(roots: &Roots) -> Machine {
         cpu_temp_c: temp.as_ref().map(|t| t.0),
         cpu_temp_sensor: temp.map(|t| t.1),
         mem_available_mib: mem("MemAvailable"),
-        mem_total_mib: mem("MemTotal"),
+        mem_total_mib: mem("MemTotal").unwrap_or(0),
     }
 }
 
@@ -1013,12 +1014,13 @@ pub fn render(r: &Report, all: bool) -> String {
         )
     });
     out.push_str(&format!(
-        "machine: load {:.2} on {} cores ({:.2} per core), {}, memory available {:.1} of {:.1} GiB\n\n",
+        "machine: load {:.2} on {} cores ({:.2} per core), {}, memory available {} of {:.1} GiB\n\n",
         m.load1,
         m.cores,
         m.load_per_core,
         temp,
-        m.mem_available_mib as f64 / 1024.0,
+        m.mem_available_mib
+            .map_or("unknown".into(), |a| format!("{:.1}", a as f64 / 1024.0)),
         m.mem_total_mib as f64 / 1024.0
     ));
     let recent = r.recent_hours * 60;
@@ -1518,7 +1520,7 @@ mod tests {
         assert!((m.load_per_core - 1.6).abs() < 1e-9);
         assert_eq!(m.cpu_temp_c, Some(61.375));
         assert_eq!(m.cpu_temp_sensor.as_deref(), Some("k10temp Tctl"));
-        assert_eq!((m.mem_available_mib, m.mem_total_mib), (2048, 8192));
+        assert_eq!((m.mem_available_mib, m.mem_total_mib), (Some(2048), 8192));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1688,7 +1690,7 @@ mod tests {
                 cpu_temp_sensor: Some("k10temp Tctl".into()),
                 load1: 123.45,
                 cores: 128,
-                mem_available_mib: 999_999,
+                mem_available_mib: Some(999_999),
                 mem_total_mib: 999_999,
                 ..Default::default()
             },

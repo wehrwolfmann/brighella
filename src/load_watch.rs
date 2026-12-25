@@ -100,7 +100,8 @@ pub struct Sample {
     pub temp_c: Option<f64>,
     /// `k10temp Tctl`, `coretemp Package id 0`.
     pub temp_sensor: Option<String>,
-    pub mem_available_mib: u64,
+    /// `None` when MemAvailable could not be read (`mem=unknown`).
+    pub mem_available_mib: Option<u64>,
     /// Heavy jobs by kind (`cargo`, `rustc`, `ld`, `javac`, `qemu`), sorted.
     pub heavy: Vec<(String, u32)>,
     pub mark: Mark,
@@ -117,11 +118,14 @@ impl Sample {
             Some(t) => format!("{t:+.1}°C"),
             None => "unknown".into(),
         };
+        let mem = match self.mem_available_mib {
+            Some(m) => format!("{:.1}G", m as f64 / 1024.0),
+            None => "unknown".into(),
+        };
         let mut s = format!(
-            "{} load={:.2} temp={temp} mem={:.1}G heavy={}",
+            "{} load={:.2} temp={temp} mem={mem} heavy={}",
             self.time,
             self.load1,
-            self.mem_available_mib as f64 / 1024.0,
             self.heavy_total()
         );
         if !self.heavy.is_empty() {
@@ -660,21 +664,40 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
-/// Appends a line to the log, if there is one.
-fn append(log: &Option<PathBuf>, line: &str) {
-    let Some(path) = log else { return };
+/// Appends a line to the log, if there is one. A failed open or write (a
+/// full disk) is an error: the log and its morning summary would lie.
+fn append(log: &Option<PathBuf>, line: &str) -> Result<(), String> {
+    let Some(path) = log else { return Ok(()) };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    match std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-    {
-        Ok(mut f) => {
-            let _ = writeln!(f, "{line}");
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    writeln!(f, "{line}")
+        .and_then(|()| f.flush())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Says on stderr when writing the log starts failing and when it works
+/// again (not on every tick); whether this line was written.
+fn log_line(log: &Option<PathBuf>, line: &str, failing: &mut bool) -> bool {
+    match append(log, line) {
+        Ok(()) => {
+            if std::mem::take(failing) {
+                eprintln!("brighella load-watch: the log is written again");
+            }
+            true
         }
-        Err(e) => eprintln!("brighella load-watch: cannot write {}: {e}", path.display()),
+        Err(e) => {
+            if !*failing {
+                eprintln!("brighella load-watch: {e}; the log misses lines from here on");
+            }
+            *failing = true;
+            false
+        }
     }
 }
 
@@ -711,6 +734,7 @@ pub fn main(args: &[String]) -> i32 {
     let mut streak = HotStreak::default();
     let mut before = read_proc_times(&roots);
     let mut before_at = std::time::Instant::now();
+    let mut log_failing = false;
     loop {
         let now = read_proc_times(&roots);
         let s = sample(&roots, &now, local_hm(), &o.limits);
@@ -719,9 +743,9 @@ pub fn main(args: &[String]) -> i32 {
         } else {
             println!("{}", s.line());
         }
-        append(&o.log, &s.line());
+        let logged = log_line(&o.log, &s.line(), &mut log_failing);
         if o.once {
-            return 0;
+            return if logged { 0 } else { 1 };
         }
         if let Some(report) = streak.report(s.mark, o.every) {
             let elapsed = before_at.elapsed().as_secs_f64();
@@ -750,7 +774,7 @@ pub fn main(args: &[String]) -> i32 {
             } else {
                 println!("{line}");
             }
-            append(&o.log, &line);
+            log_line(&o.log, &line, &mut log_failing);
         }
         before = now;
         before_at = std::time::Instant::now();
@@ -1099,5 +1123,48 @@ not a sample line
         );
         assert_eq!(summarize(OLD_LOG, &L).crit_samples, 0);
         assert!(!render_summary(&summarize(OLD_LOG, &L)).contains("crit"));
+    }
+
+    /// A log that opens but cannot be written (a full disk: `/dev/full`)
+    /// is an error, not a silent gap in the morning summary.
+    #[test]
+    fn a_failed_write_to_the_log_is_reported() {
+        let full = Some(PathBuf::from("/dev/full"));
+        if std::path::Path::new("/dev/full").exists() {
+            let e = append(&full, "03:51 load=1.00").unwrap_err();
+            assert!(e.contains("cannot write /dev/full"), "{e}");
+            let mut failing = false;
+            assert!(!log_line(&full, "x", &mut failing));
+            assert!(failing);
+        }
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/load-watch-tests")
+            .join(format!("log-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ok = Some(dir.join("night.log"));
+        let mut failing = true;
+        assert!(log_line(&ok, "03:53 load=2.00", &mut failing));
+        assert!(!failing);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("night.log")).unwrap(),
+            "03:53 load=2.00\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(append(&None, "x"), Ok(()));
+    }
+
+    /// No MemAvailable: `mem=unknown`, not `mem=0.0G`.
+    #[test]
+    fn unread_memory_is_unknown_in_the_line() {
+        let s = Sample {
+            time: "03:51".into(),
+            load1: 1.0,
+            temp_c: None,
+            temp_sensor: None,
+            mem_available_mib: None,
+            heavy: vec![],
+            mark: Mark::Ok,
+        };
+        assert_eq!(s.line(), "03:51 load=1.00 temp=unknown mem=unknown heavy=0");
     }
 }
