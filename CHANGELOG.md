@@ -64,6 +64,27 @@
   reads, `on`/`jobs`, `runs-on` and `steps` per job or a reusable `uses`,
   `run` or `uses` per step, `needs` known, `${{ }}` closed); the report says
   which of the two checked. New dependency: `yaml-rust2`.
+- `release-check --config FILE`: everything to check before a release, one
+  command for every project (docs/release-check.md): a clean tree on the
+  right branch, pushed, with the `must_merge` branches merged; one version in
+  the Cargo.toml files of the workspace, the PKGBUILD and the metainfo (a
+  conflict names its files); a dated CHANGELOG section of the version with
+  nothing left under Unreleased; the tag not there yet (or, `--after`, there,
+  annotated and signed, here and on the remote); `merge-sanity` when this
+  brighella has it; the project's commands through heavy-run, each with a time
+  limit and a log. One table and the exit code; `--dry-run`, `--only`,
+  `--json`. A working config for Arlecchino 2.1.0 in
+  docs/release-check.arlecchino.example.toml.
+- `po-status --dir PO_DIR [--pot FILE]`: by language, all strings,
+  translated, fuzzy, untranslated, obsolete, `msgfmt -c`, and what the
+  template has that a file lacks; the suspicious entries: placeholders
+  (printf, Qt, braces), rich-text tags, endings and newlines, a translation
+  far longer or shorter than its source, and msgmerge's guesses (a fuzzy
+  entry far from its old source, a neighbour's translation copied, the
+  English of another string as in «Allow» → «yellow»). Our own .po parser; a
+  control catalog makes a check that misses its case BLIND
+  (docs/po-status.md). On Rexon: 9 languages complete, 16 suspicious, among
+  them «Switch to SDDM…» translated with another sentence in de, es, fr.
 - Codex review notes on #34–#54 checked on main and the real ones fixed:
   `notifications` reads a PR's review comments always (a reply in an old
   thread was missed); `machine-health` and `load-watch` take an unread

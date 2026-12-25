@@ -1,0 +1,87 @@
+# Before releasing Arlecchino 2.1.0:
+#
+#   brighella release-check --config docs/release-check.arlecchino.example.toml --dry-run
+#   brighella release-check --config docs/release-check.arlecchino.example.toml
+#   brighella release-check --config … --only tree,versions,changelog,tag   # the quick part
+#
+# and right after `git tag -s v2.1.0` and the push:
+#
+#   brighella release-check --config … --after --only tag
+#
+# The steps of the project are the jobs of its CI (.github/workflows/ci.yml)
+# plus `cargo brighella`; each runs in the build queue (heavy-run) with its
+# time limit, its output in log_dir/<step>.log. See docs/release-check.md.
+
+[project]
+name = "Arlecchino"
+repo = "~/Projects/arlecchino"
+version = "2.1.0"
+branch = "main"
+remote = "origin"
+# tag = "v{version}"                 # the default
+# fetch = true                       # git fetch first (default: as of the last fetch)
+# Releases are tagged with a signed tag since 2.0.1 (key 32159A72):
+# `--after` checks the signature with git tag -v.
+# Every feature branch that is meant for the release must be merged into main;
+# list them here (globs allowed), e.g. ["feat/midletpascal", "feature/can-fail"].
+must_merge = []
+log_dir = "~/build/release-check/arlecchino-2.1.0"
+# heavy_run = "heavy-run"            # the default; "" runs the commands directly
+timeout = "30m"
+
+[versions]
+# arlecchino-jrt and arlecchino-media are internal (publish = false) and keep
+# their own 0.1.0: only the published crate carries the release's version.
+# "workspace" would hold every member to it.
+cargo = "published"
+changelog = "CHANGELOG.md"
+pkgbuild = "packaging/arch/PKGBUILD"
+
+[merge_sanity]
+since = "v2.0.0"                     # only the files changed since the last release
+
+[[step]]
+name = "fmt"
+run = "cargo fmt --all -- --check"
+timeout = "5m"
+heavy = false                        # reads the sources only
+
+[[step]]
+name = "clippy"
+run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
+timeout = "40m"
+
+[[step]]
+name = "build-gui"
+run = "cargo build --locked --features gui,tray"
+timeout = "40m"
+
+# The test helpers the CI installs first (ASM, the MIDP stub, midp-rt):
+# without them the javac/java tests skip instead of running.
+[[step]]
+name = "helpers"
+run = """
+cargo build --locked --workspace &&
+target/debug/arlecchino setup --only asm,midp-stub,midp-rt --no-freej2me &&
+ls "$HOME"/.arlecchino/engines/asm/*.jar &&
+test -s "$HOME/.arlecchino/midp-stub.jar"
+"""
+timeout = "40m"
+
+[[step]]
+name = "test"
+run = "cargo test --locked --workspace --no-fail-fast"
+timeout = "90m"
+
+[[step]]
+name = "brighella"
+run = "cargo brighella"
+timeout = "90m"
+env = { BRIGHELLA_STRICT = "1" }
+
+# The package is built from the tag's tarball (packaging/arch/PKGBUILD's
+# source), so before the tag only the release build of the binary it ships:
+[[step]]
+name = "release-build"
+run = "cargo build --locked --release --features gui,tray"
+timeout = "60m"
