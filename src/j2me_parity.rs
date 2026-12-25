@@ -77,7 +77,9 @@ pub fn run(
     dir: &Path,
     vars: &BTreeMap<&str, String>,
 ) -> Vec<Line> {
-    let root = expand(golden);
+    // absolute before they are substituted: the case runs in its own folder
+    let root = absolute(&expand(golden));
+    let dir = &absolute(dir);
     let mut out = Vec::new();
     for c in cases {
         let want = root.join(&c.name);
@@ -221,6 +223,51 @@ pub fn compare_dirs(want: &Path, got: &Path, numbers: bool, tol: f64) -> Result<
     Ok(format!("{} files, {bytes} bytes {how}", wf.len()))
 }
 
+/// `p` from the current folder when it is relative.
+fn absolute(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// An integer token (decimal or `0x` hex, no point, no exponent) without loss:
+/// its value when it fits an i128, else its digits with the sign and leading
+/// zeros normalised. None for a fractional token.
+fn exact_int(s: &str) -> Option<Result<i128, String>> {
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    let (digits, radix) = match body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        Some(h) => (h, 16),
+        None => (body, 10),
+    };
+    let ok = !digits.is_empty()
+        && digits.bytes().all(|c| match radix {
+            16 => c.is_ascii_hexdigit(),
+            _ => c.is_ascii_digit(),
+        });
+    if !ok {
+        return None;
+    }
+    Some(match i128::from_str_radix(digits, radix) {
+        Ok(v) => Ok(if neg { -v } else { v }),
+        Err(_) => {
+            let d = digits.trim_start_matches('0').to_ascii_lowercase();
+            Err(format!("{}{radix}:{d}", if neg { "-" } else { "" }))
+        }
+    })
+}
+
+/// Two number tokens within `tol`: integers compared without loss, f64 only for
+/// fractions (and integers too long for an i128 that differ, under a tolerance).
+fn numbers_match(sa: &str, sb: &str, x: f64, y: f64, tol: f64) -> bool {
+    match (exact_int(sa), exact_int(sb)) {
+        (Some(Ok(a)), Some(Ok(b))) => a == b || (tol > 0.0 && a.abs_diff(b) as f64 <= tol),
+        (Some(a), Some(b)) if a == b => true,
+        (Some(_), Some(_)) if tol == 0.0 => false,
+        _ => (x - y).abs() <= tol && x.is_nan() == y.is_nan(),
+    }
+}
+
 /// The golden `a` against `b`: Ok, or where they part.
 pub fn compare_bytes(a: &[u8], b: &[u8], numbers: bool, tol: f64) -> Result<(), String> {
     if a == b {
@@ -244,12 +291,13 @@ pub fn compare_bytes(a: &[u8], b: &[u8], numbers: bool, tol: f64) -> Result<(), 
     let line = |t: &str, at: usize| t[..at].matches('\n').count() + 1;
     for (i, (p, q)) in xa.iter().zip(&xb).enumerate() {
         match (p, q) {
-            (Tok::Num(s, e, x), Tok::Num(_, _, y)) => {
-                if (x - y).abs() > tol || x.is_nan() != y.is_nan() {
+            (Tok::Num(s, e, x), Tok::Num(s2, e2, y)) => {
+                if !numbers_match(&ta[*s..*e], &tb[*s2..*e2], *x, *y, tol) {
                     return Err(format!(
-                        "line {}: {} vs {y} (token {i})",
+                        "line {}: {} vs {} (token {i})",
                         line(&ta, *s),
-                        &ta[*s..*e]
+                        &ta[*s..*e],
+                        &tb[*s2..*e2]
                     ));
                 }
             }
@@ -515,6 +563,62 @@ mod tests {
         }
         assert!(validate("s", &Some(g), &[good]).is_ok());
         assert!(validate("s", &None, &[case("true")]).is_err());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn integers_past_2_53_are_compared_without_loss() {
+        // 2^53 + 1 and 2^53 are one f64
+        let (a, b) = (
+            &b"hash 9007199254740993\n"[..],
+            &b"hash 9007199254740992\n"[..],
+        );
+        assert!(compare_bytes(a, b, true, 0.0).is_err());
+        assert!(compare_bytes(a, a, true, 0.0).is_ok());
+        assert!(compare_bytes(a, b, true, 1.0).is_ok());
+        // past i128 and in hex too
+        let big = "1".repeat(45);
+        let big2 = format!("{}2", "1".repeat(44));
+        assert!(compare_bytes(big.as_bytes(), big2.as_bytes(), true, 0.0).is_err());
+        assert!(compare_bytes(b"0x20000000000001", b"0x20000000000000", true, 0.0).is_err());
+        // fractions keep the tolerance
+        assert!(compare_bytes(b"x 0.5", b"x 0.75", true, 0.3).is_ok());
+        assert!(compare_bytes(b"x 0.5", b"x 0.75", true, 0.1).is_err());
+    }
+
+    #[test]
+    fn a_relative_out_and_golden_point_where_they_say() {
+        let d = scratch("relative");
+        let golden = d.join("golden/rel");
+        std::fs::create_dir_all(golden.join("out")).unwrap();
+        std::fs::write(golden.join("stdout.txt"), "pairs: 14\n").unwrap();
+        std::fs::write(golden.join("stderr.txt"), "").unwrap();
+        std::fs::write(golden.join("exit.txt"), "exit 0\n").unwrap();
+        std::fs::write(golden.join("out/a.tsv"), "x\t1\n").unwrap();
+        // both given relative to the current folder (the crate's, under cargo test)
+        let cwd = std::env::current_dir().unwrap();
+        let rel = |p: &Path| p.strip_prefix(&cwd).unwrap().to_string_lossy().into_owned();
+        let c = Case {
+            name: "rel".into(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "cat {golden}/rel/stdout.txt; mkdir -p {out}/out; printf 'x\\t1\\n' > {out}/out/a.tsv"
+                    .into(),
+            ],
+            compare: None,
+            tolerance: None,
+        };
+        let work = PathBuf::from(rel(&d.join("work")));
+        let rows = run(
+            &rel(&d.join("golden")),
+            &[c],
+            &[],
+            Duration::from_secs(20),
+            &work,
+            &BTreeMap::new(),
+        );
+        assert_eq!(rows[0].1, "OK", "{rows:?}");
         let _ = std::fs::remove_dir_all(d);
     }
 }
