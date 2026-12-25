@@ -249,6 +249,19 @@ const MB_MAGICS: [[u8; 4]; 2] = [[0x4D, 0x42, 0x00, 0x01], [0x4D, 0x42, 0x01, 0x
 /// The runtime classes of MIDletPascal besides `FW` and `M`.
 const MP_RUNTIME: &[&str] = &["S", "RS", "P", "F", "H", "FS"];
 
+/// A manifest attribute by name, in any case: attribute names are
+/// case-insensitive (JAR File Specification), and phones accept
+/// `MIDlet-name` as well as `MIDlet-Name`.
+pub fn manifest_value<'a>(m: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    m.get(key)
+        .or_else(|| {
+            m.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
+        })
+        .map(String::as_str)
+}
+
 /// The simple name of a dotted class name.
 fn simple(c: &str) -> &str {
     c.rsplit('.').next().unwrap_or(c)
@@ -344,7 +357,9 @@ pub fn analyse_bytes(bytes: &[u8]) -> JarInfo {
         .filter(|c| simple(c).chars().count() <= 2)
         .count();
     info.obfuscated = own.len() >= 3 && short * 2 > own.len();
-    let created_by = info.manifest.get("Created-By").cloned().unwrap_or_default();
+    let created_by = manifest_value(&info.manifest, "Created-By")
+        .unwrap_or_default()
+        .to_string();
     let fw_midlet = matches!(root_classes.get("FW"),
         Some(Some(s)) if s == "javax.microedition.midlet.MIDlet");
     let m_canvas = matches!(root_classes.get("M"),
@@ -727,6 +742,24 @@ fn first_word_key(name: &str) -> Option<String> {
     (k.chars().count() >= 4).then_some(k)
 }
 
+/// The jars a query means. An existing file — `foo.jar` in `cwd` as well as
+/// `dir/foo.jar` — is that file: its index entry when it has one, else
+/// analysed on the spot. Anything else is a name searched in the index
+/// ([`find`]).
+pub fn lookup(ix: &Index, query: &str, cwd: &Path) -> Vec<JarInfo> {
+    let p = cwd.join(query);
+    if p.is_file() {
+        let abs = std::fs::canonicalize(&p).unwrap_or(p);
+        let key = abs.to_string_lossy().into_owned();
+        return vec![ix
+            .jars
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| analyse_file(&abs))];
+    }
+    find(ix, query).into_iter().cloned().collect()
+}
+
 /// The jars of the index a query names: a path (exact) or a part of the
 /// file name, MIDlet-Name or MIDlet-Vendor, case-insensitive.
 pub fn find<'a>(ix: &'a Index, query: &str) -> Vec<&'a JarInfo> {
@@ -744,7 +777,7 @@ pub fn find<'a>(ix: &'a Index, query: &str) -> Vec<&'a JarInfo> {
             file.contains(&q)
                 || ["MIDlet-Name", "MIDlet-Vendor"]
                     .iter()
-                    .filter_map(|k| j.manifest.get(*k))
+                    .filter_map(|k| manifest_value(&j.manifest, k))
                     .any(|v| v.to_lowercase().contains(&q))
         })
         .collect()
@@ -987,7 +1020,7 @@ pub fn render(j: &JarInfo, s: &Status) -> String {
     let _ = writeln!(o, "  sha256    {}", j.sha256);
     let _ = writeln!(o, "  size      {} bytes", j.size);
     for k in MANIFEST_KEYS {
-        if let Some(v) = j.manifest.get(*k) {
+        if let Some(v) = manifest_value(&j.manifest, k) {
             let _ = writeln!(o, "  {k:<27}{v}");
         }
     }
@@ -1149,23 +1182,12 @@ pub fn main(args: &[String]) -> i32 {
     }
     let corpus = load_corpus(&cfg);
     let catalog = load_catalog(&cfg);
+    let cwd = std::env::current_dir().unwrap_or_default();
     let mut found_all = true;
     let mut out_json = Vec::new();
     for q in &queries {
-        let as_path = Path::new(q);
-        let direct;
-        let hits: Vec<&JarInfo> = if q.contains('/') && as_path.is_file() {
-            let key = as_path.to_string_lossy().into_owned();
-            match ix.jars.get(&key) {
-                Some(j) => vec![j],
-                None => {
-                    direct = analyse_file(as_path);
-                    vec![&direct]
-                }
-            }
-        } else {
-            find(&ix, q)
-        };
+        let owned = lookup(&ix, q, &cwd);
+        let hits: Vec<&JarInfo> = owned.iter().collect();
         if hits.is_empty() {
             found_all = false;
             if json {
@@ -1523,6 +1545,66 @@ mod tests {
                 PathBuf::from("/j/Other.jar")
             ]
         );
+    }
+
+    #[test]
+    fn a_bare_file_name_is_a_path() {
+        let dir =
+            std::env::temp_dir().join(format!("brighella-jarinfo-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = pascal_runtime();
+        e.push(manifest("1.1.0_00 (MIDletPascal)"));
+        std::fs::write(dir.join("foo.jar"), jar(&e)).unwrap();
+        // not in the index, no slash in the argument: still that file
+        let hits = lookup(&Index::default(), "foo.jar", &dir);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].path.ends_with("/foo.jar"), "{}", hits[0].path);
+        assert_eq!(hits[0].maker, Maker::MidletPascal);
+        // an indexed copy of that file is its index entry
+        let abs = std::fs::canonicalize(dir.join("foo.jar")).unwrap();
+        let mut ix = Index::default();
+        let mut cached = hits[0].clone();
+        cached.evidence = vec!["from the index".into()];
+        ix.jars.insert(abs.to_string_lossy().into_owned(), cached);
+        assert_eq!(lookup(&ix, "foo.jar", &dir)[0].evidence, ["from the index"]);
+        // no such file: a name searched in the index, as before
+        assert!(lookup(&Index::default(), "bar.jar", &dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_attribute_names_ignore_case() {
+        let mut e = pascal_runtime();
+        e.push((
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nmidlet-name: Kisa\r\nMIDLET-VENDOR: Danil\r\n\
+              MIDlet-version: 1.0.0\r\ncreated-by: 1.1.0_00 (MIDletPascal)\r\n"
+                .to_vec(),
+        ));
+        let mut j = analyse_bytes(&jar(&e));
+        j.path = "/j/k.jar".into();
+        assert_eq!(manifest_value(&j.manifest, "MIDlet-Name"), Some("Kisa"));
+        assert!(j
+            .evidence
+            .iter()
+            .any(|x| x == "Created-By: 1.1.0_00 (MIDletPascal)"));
+        let mut ix = Index::default();
+        ix.jars.insert(j.path.clone(), j.clone());
+        assert_eq!(find(&ix, "kisa").len(), 1);
+        assert_eq!(find(&ix, "danil").len(), 1);
+        let text = render(&j, &Status::default());
+        assert!(text.contains("MIDlet-Name"), "{text}");
+        assert!(text.contains("Kisa"), "{text}");
+        assert!(text.contains("1.0.0"), "{text}");
+        // the exact spelling wins when both are there
+        let m: BTreeMap<String, String> = [
+            ("midlet-name".to_string(), "low".to_string()),
+            ("MIDlet-Name".to_string(), "exact".to_string()),
+        ]
+        .into();
+        assert_eq!(manifest_value(&m, "MIDlet-Name"), Some("exact"));
+        assert_eq!(manifest_value(&m, "MIDlet-Vendor"), None);
     }
 
     #[test]

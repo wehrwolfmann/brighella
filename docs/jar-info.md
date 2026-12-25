@@ -6,8 +6,10 @@ brighella jar-info [--reindex] [--json] --summary
 ```
 
 `NAME` is a part of a jar's file name, its `MIDlet-Name` or its
-`MIDlet-Vendor`, in any case (`kisa`, `mymidlet`, `doom_story`). `PATH` is a
-jar file; one outside the index is analysed all the same. The exit code is 0
+`MIDlet-Vendor`, in any case (`kisa`, `mymidlet`, `doom_story`); manifest
+attribute names are matched in any case too. `PATH` is a
+jar file, a bare `foo.jar` of the current folder too; one outside the index
+is analysed all the same. The exit code is 0
 when every query found a jar, 1 when one did not, 2 on a usage error.
 
 For every jar found it prints:
