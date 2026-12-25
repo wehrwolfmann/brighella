@@ -21,6 +21,7 @@
 
 pub mod rules;
 
+use crate::util::shell_quote;
 use rules::Mutant;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -29,12 +30,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
-
-/// Quotes a word for `sh -c`. (The same as `vm_stand`'s; moves to one shared
-/// place together with it.)
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
 
 // ---------------------------------------------------------------- options
 
