@@ -1,0 +1,16 @@
+program t05real;
+{ compile twice: -m1 (F fixed point: F.fI(II)I literal, F.M, F.D, F.tI) and -m2 (Real objects) ; runtime: random, delay, getKeyPressed, repaint, record store }
+{ expect: version 3.x; builtin random; builtin delay; builtin getKeyPressed; builtin repaint }
+var x: real; k: integer; rs: recordstore;
+begin
+  x := 0.8;
+  x := x * 3 / 2;
+  k := trunc(x);
+  k := random(6) + 112;
+  Delay(100);
+  k := GetKeyPressed;
+  Repaint;
+  rs := OpenRecordStore('t');
+  k := AddRecordStoreEntry(rs, 'v');
+  CloseRecordStore(rs);
+end.

@@ -61,6 +61,17 @@
   result `INCOMPLETE` (exit 3), never "nothing found". `--from-config NAME`
   takes the trackers from `[dupes]` of the upstream-status config. Read
   only: nothing is created or commented.
+- `j2me-check --suite`: a `pascal-twins` suite compiles our own Pascal
+  programs (`.pas` / `.mpsrc`) with the MIDletPascal compiler of this
+  machine, feeds the class files to Arlecchino's `pascal-check --json` and
+  checks what each source's `expect:` comments say: the compiler version,
+  the classes' roles, functions and their result slots, procedures, the
+  counters of a method (booleans, string copies, …), the built-ins inlined,
+  or `not-pascal`. A unit a program uses is compiled first; `{ mode: -m2 }`
+  gives a source its compiler options. Its built-in controls spoil the
+  class files of a source that passed — an `iinc` in `M.R`, `M` moved into a
+  package — which must not be recognised, and turn its version, which must
+  fail. Our twins are in `tests/fixtures/pascal-twins/`.
 - `[stand] vm`: `uefi = true` in a machine's description boots it with the
   OVMF firmware from a per-run copy of its variable store (`ovmf-vars.fd`
   of the machine's folder, or the firmware's empty one): installed

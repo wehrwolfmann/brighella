@@ -1,0 +1,25 @@
+program t06v3;
+{ 3.x only: exit (mid-method return), shl/shr/ushr (<< >> >>>), repeat..forever, uses unit }
+{ expect: version 3.x; role uone unit; function f result-slot 1; procedure p }
+{ expect: function sq result-slot 1 }
+uses uone;
+var k: integer;
+function f(a: integer): integer;
+begin
+  f := a shl 2;
+  if a > 10 then exit;
+  f := (a shr 1) + (a >>> 3) + (a << 1);
+end;
+procedure p;
+begin
+  if k = 0 then exit;
+  k := k - 1;
+end;
+begin
+  k := f(3) + sq(g);
+  p;
+  repeat
+    k := k + 1;
+    if k > 5 then break;
+  forever;
+end.

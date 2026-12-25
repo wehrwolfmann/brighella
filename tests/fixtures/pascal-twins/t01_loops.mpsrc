@@ -1,0 +1,12 @@
+program t01loops;
+{ expect: for-to (if_icmplt), for-downto (if_icmpgt), while, repeat-until, break }
+{ expect: version 3.x; role M program; role FW midlet }
+{ expect: method R booleans 3; method R endless-loops 0 }
+var i, s: integer;
+begin
+  s := 0;
+  for i := 1 to 10 do s := s + i;
+  for i := 10 downto 1 do s := s - i;
+  while s < 100 do begin s := s + 7; if s = 50 then break; end;
+  repeat s := s - 1 until s <= 0;
+end.

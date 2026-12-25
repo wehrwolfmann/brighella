@@ -1,0 +1,11 @@
+program r1;
+{ 3.3+: result as assignment target -> same slot N as the function name; reading result is rejected (E204), result after exit crashed 3.5 }
+{ expect: version 3.x; function f result-slot 1 }
+var k: integer;
+function f(a: integer): integer;
+begin
+  result := a + 1;
+end;
+begin
+  k := f(3);
+end.

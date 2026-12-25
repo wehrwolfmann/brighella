@@ -1,0 +1,15 @@
+program t04str;
+{ expect: String copy on store, StringBuffer concat with swap, getChar=S.gc, copy=substring, result slot N=params, iload N ireturn; var param has no effect }
+{ expect: version 3.x; function twice result-slot 2; procedure inc1 }
+{ expect: method R string-copies 3 }
+var s, t: string; n: integer;
+function twice(a: integer; b: integer): integer; begin twice := a * 2 + b; end;
+procedure inc1(var k: integer); begin k := k + 1; end;
+begin
+  s := 'abc';
+  t := s + 'd' + IntegerToString(5);
+  n := ord(GetChar(t, 1));
+  t := Copy(t, 1, 3);
+  n := twice(n, 1);
+  inc1(n);
+end.
