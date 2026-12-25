@@ -530,15 +530,33 @@ mod tests {
     #[test]
     fn children_do_not_inherit_the_callers_descriptors() {
         use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
         // A descriptor without close-on-exec, as a build queue's slot lock is.
+        // The flag is cleared in the child only, after the fork: cleared here,
+        // in the test process, a parallel test calling
+        // keep_inherited_fds_from_children() could set it again before the
+        // first child starts, and that child would report "closed".
         let f = std::fs::File::open("/dev/null").unwrap();
         let fd = f.as_raw_fd();
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+        let inheriting = |cmd: &mut Command| {
+            // SAFETY: fcntl is async-signal-safe and touches no memory.
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::fcntl(fd, libc::F_SETFD, 0);
+                    Ok(())
+                });
+            }
+        };
         let probe = format!("test -e /proc/self/fd/{fd} && echo held || echo closed");
-        let plain = Command::new("sh").args(["-c", &probe]).output().unwrap();
+        let mut plain = Command::new("sh");
+        inheriting(&mut plain);
+        let plain = plain.args(["-c", &probe]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&plain.stdout).trim(), "held");
-        let guarded = without_inherited_fds(&mut Command::new("sh"))
+        // pre_exec closures run in the order they were added: the descriptor
+        // is made inheritable first, then without_inherited_fds closes it.
+        let mut guarded = Command::new("sh");
+        inheriting(&mut guarded);
+        let guarded = without_inherited_fds(&mut guarded)
             .args(["-c", &probe])
             .output()
             .unwrap();
