@@ -2639,3 +2639,169 @@ hold_ms = 600
 The facts say where the game's screen is in the window: `screen_origin =
 [0, 23]` for midp-rt's window (its menu bar is 23 pixels high). A recording
 with such touches is version 5; one with keys only stays version 4.
+
+## Our pull requests elsewhere: `upstream-status`
+
+What happened to our pull requests, merge requests, issues and bugs in
+other people's projects since the last look — a few lines instead of a pile
+of notification mails.
+
+```text
+<robot> upstream-status [--config FILE] [--since-state FILE] [--json] [--all] [--no-save]
+```
+
+Sources, each asked in a thread of its own, every call with a timeout
+(`timeout_s`) and one retry; a source that fails is named on a `!` line and
+the others still report:
+
+* **GitHub** through `gh` (logged in): one GraphQL search for every open PR
+  and issue whose author we are, outside our own repositories
+  (`exclude_owners`, default: our login) — state, mergeability, the checks
+  of the head commit and of the base branch, the last comments and reviews.
+  Once there is a state file, a second search finds what was merged or
+  closed since.
+* **GitLab** through `glab api --hostname HOST`: the open merge requests we
+  opened on each of `[gitlab] hosts`, and single ones by URL
+  (`merge_requests`) — conflicts, the head pipeline (and their base
+  branch's last pipeline when ours is red), the notes.
+* **Bugzilla** through `curl` and its REST API (`/rest/bug`,
+  `/rest/bug/N/comment`): with an API key from the keyring, every bug
+  where we are the reporter, in CC or commented; without one, the bugs
+  listed in `[[bugzilla]]` (see "Keys from the keyring" below).
+
+Lists are read page by page (GitHub search up to its 1000 results, GitLab
+up to 20 pages of 100); a list with pages left over counts as a failed
+source, so its time stamp does not move past what it never saw.
+
+Without a config (`--config`, else `~/.config/brighella/upstream-status.toml`)
+only GitHub is asked. A commented example: `docs/upstream-status.example.toml`.
+
+Brighella here is a filter, not a judge: what its rules cannot settle goes
+to "needs a look", never to "unchanged", and nothing is dropped unsaid.
+Every item lands in ONE group, the first that fits:
+
+1. **merged / closed** since the last summary (an item listed by hand in the
+   config is reported even on the first run); closed WITHOUT a merge (a PR
+   or MR closed, an issue closed as not planned, a bug resolved other than
+   `FIXED`) goes to "needs a look" instead;
+2. **a person answered**: a comment or review newer than the newest one seen
+   last time — on the first look at an item, newer than our own last word —
+   by someone who is neither us nor a bot (a login ending in `[bot]`, a
+   GitHub `Bot` account, a GitLab account marked `bot`, or one of the bot
+   list: built in, `bots`, `extra_bots`). The line below shows who, when and
+   the first 200 characters of what they wrote (quoted lines left out);
+3. **needs a rebase**: `CONFLICTING` / `DIRTY` on GitHub, `has_conflicts`,
+   `conflict` or `need_rebase` on GitLab;
+4. **CI red**: the red checks; `[red on main too: not ours]` when every one
+   of them is red on their base branch as well (such lines come last);
+5. **needs a look**: anything the rules could not settle — a new comment by
+   a login named like a bot (`…bot`, `-ci`, `robot`, `jenkins`, …) that is
+   not on the bot list, changes requested in a review, a changed title, a
+   state the rules do not know (GitHub `LOCKED`, GitLab `locked`, an unknown
+   Bugzilla status), a part of the item that could not be read (its notes,
+   its pipeline, its comments), and a comment history read only in part
+   (the newest 10 comments and 10 reviews on GitHub, 20 notes on GitLab)
+   that starts after what was seen last time — a person may have answered
+   in the unread part;
+6. **unchanged**: only counted (`--all` lists them).
+
+They are printed in the order: answered, needs a look, rebase, CI red,
+merged/closed.
+Doubts and further facts ride along in brackets when an item is in another
+group (`[CI red]` on an answered PR, a bot-like comment next to a person's).
+An item that could not be read at all is a `?` line, a failed source a `!`
+line. The last line accounts for every item checked:
+
+```text
+checked 98 items: 9 need action, 3 need a look, 81 unchanged, 0 failed to load, 2 merged/closed, 3 red only as their base
+```
+
+### Is our PR still needed: `superseded?`, `still needed`, `unclear`
+
+A PR in conflict, or without a change for `[staleness] stale_days` (60), is
+checked against their base branch — a hint, nothing is closed:
+
+* its files (GitHub `pulls/N/files`, GitLab `merge_requests/N/changes`):
+  which of those it changes (not adds) are still in the base branch
+  (`contents/PATH?ref=BASE`, `repository/files/PATH/raw?ref=BASE`);
+* its markers: the lines it removes or replaces — what we fix — or, where it
+  only adds, the lines it adds next to (the place we edit); trivial lines
+  (brackets, imports, comments, shorter than `min_marker_len`, 12) are left
+  out; spaces are squeezed on both sides before the substring search. A
+  file that is gone is not searched for elsewhere.
+
+The verdict, under the item:
+
+* `superseded? … check and close` — every file we changed is gone, every
+  line we add is already there, or none of the markers is left;
+* `still needed: N of M lines … are still in BASE: rebase` — the problem
+  is where it was;
+* `unclear: …` — nothing to compare, or a file could not be read.
+
+A long-quiet PR (not in conflict) that is `superseded?` goes to "needs a
+look". At most `max_prs` (15) PRs per source and run are checked, conflicts
+first, and `max_files` (20) files of each. One PR, open or closed:
+`<robot> upstream-status --staleness OWNER/REPO#N`.
+
+### Keys from the keyring: `secret = { … }`
+
+A source that needs a key takes it from the desktop keyring (the Secret
+Service) by the attributes it was stored under — the same pairs as
+`secret-tool store`:
+
+```bash
+secret-tool store --label='WineHQ Bugzilla API key' service bugs.winehq.org user mynick
+```
+
+```toml
+[[bugzilla]]
+url = "https://bugs.winehq.org"
+secret = { service = "bugs.winehq.org", user = "mynick" }
+
+[gitlab.secret."invent.kde.org"]
+service = "invent.kde.org"
+```
+
+The value never shows up in a child's arguments (anyone on the machine reads
+those in `/proc`), in the summary, the JSON, the state file or an error: curl
+gets it in a config on its stdin (`--config -`), glab as `GITLAB_TOKEN` in
+its own environment, and any text that comes back is scrubbed of it. The
+same goes for our Bugzilla login (an e-mail address); other people's
+addresses are shown as `name@…`. The mechanism lives in `src/secret.rs`
+(`secret::lookup`, a `Secret` that prints as `***`) for any part of
+Brighella that needs a key; `[tools] secret_tool` names the program.
+
+* **Bugzilla with a key**: the key goes as the `X-BUGZILLA-API-KEY` header
+  and the `api_key` parameter (some front proxies, WineHQ's among them, drop
+  the header). Our login comes from `login`, else `/rest/whoami`, else a
+  user search by the key's `user` attribute (exactly one match). Then every
+  bug where we are the reporter, in CC or commented is found by itself
+  (`email1=…&emailreporter1=1&emailcc1=1&emaillongdesc1=1`): the open ones,
+  and the ones changed since the last look; `bugs` are added to them. A bug
+  we only watch (in CC, never wrote to) does not count its older talk as an
+  answer on the first look. Comments are read 20 bugs a call.
+* **No key** in the keyring, or no keyring: a `·` line says so ("no key in
+  the keyring (service=…), reading anonymously") and only `bugs` are read,
+  anonymously.
+* **GitLab**: a configured token that the keyring does not have is an
+  error of that host (a `!` line); hosts without `secret` use glab's own
+  login.
+
+The state file (`--since-state`, default
+`~/.local/state/brighella/upstream-status.json`) keeps per item its state,
+`updated_at`, number of comments, title and the newest activity seen, and
+per source when it was last asked without an error (what was merged or
+closed after that is news). A source that
+failed keeps its old records, so nothing is "new" twice or lost.
+`--no-save` leaves the file alone. `--json` prints every item with its
+group, tags and the answering comment.
+
+Exit codes: 0 — the summary is printed (even with a failed source); 1 —
+every source failed; 2 — bad arguments or config.
+
+Its tests (`cargo test upstream_status`) run the whole command on fake `gh`,
+`glab` and `curl` scripts: a person against a bot, a conflict, a merge seen
+through the state file, red CI against red on the base branch, a hanging
+and a failing source next to a working one, a login named like a bot
+(`something-bot`) landing in "needs a look", closed without a merge, a
+changed title, the last line adding up.

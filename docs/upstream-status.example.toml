@@ -1,0 +1,55 @@
+# Example config of `brighella upstream-status`.
+# Default place: ~/.config/brighella/upstream-status.toml (without one, only
+# GitHub is asked). Every key is optional.
+
+# Our own logins and e-mail addresses on every site (Bugzilla knows us by
+# e-mail). The author of each item counts as us anyway.
+me = ["you@example.org"]
+
+# Logins that are not persons, besides the built-in list (deepin-ci-robot,
+# sourcery-ai, chatgpt-codex-connector, github-actions, renovate, …).
+# `bots = [...]` replaces the built-in list instead.
+extra_bots = ["kde-ci-bot"]
+
+# Seconds one call of gh / glab / curl may take, and before its one retry.
+timeout_s = 60
+retry_delay_s = 3
+
+[tools]
+gh = "gh"
+glab = "glab"
+curl = "curl"
+secret_tool = "secret-tool"
+
+[github]
+enabled = true
+# login = "you"                 # else asked from `gh api user`
+# exclude_owners = ["you", "your-org"]   # default: your login
+
+[gitlab]
+# Every open merge request we opened on these instances (`glab auth status`
+# must show a login there: the notes of a merge request need a token).
+hosts = ["invent.kde.org", "gitlab.com"]
+# Single merge requests by URL (the host needs no entry in `hosts`).
+merge_requests = [
+  "https://gitlab.archlinux.org/archlinux/packaging/packages/po4a/-/merge_requests/1",
+]
+# A token from the keyring for a host, given to glab as GITLAB_TOKEN in its
+# own environment (instead of glab's own login there).
+# [gitlab.secret."invent.kde.org"]
+# service = "invent.kde.org"
+
+[staleness]
+# A PR in conflict, or quiet this many days, is checked: is the code it
+# changed still in their base branch?
+stale_days = 60
+
+[[bugzilla]]
+url = "https://bugs.winehq.org"
+# With an API key from the keyring (`secret-tool store --label=... service
+# bugs.winehq.org user <nick>`), the bugs where we are the reporter, in CC or
+# commented are found by themselves. `user` also finds our login when the
+# Bugzilla has no /rest/whoami; else set `login = "you@example.org"`.
+secret = { service = "bugs.winehq.org", user = "you" }
+# More bugs by hand (read anonymously when there is no key).
+bugs = [50000]

@@ -11761,6 +11761,9 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
     if args.first().map(String::as_str) == Some("edge-check") {
         std::process::exit(crate::palm::main(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("upstream-status") {
+        std::process::exit(crate::upstream_status::main(&args[1..]));
+    }
     let a = match parse_args(&args) {
         Ok(a) => a,
         Err(e) => {

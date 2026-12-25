@@ -26,6 +26,8 @@
 //! a port of a Palm OS game against the original's recordings (`<robot>
 //! edge-check …`, [`palm`]), and checks the ports of J2ME games against
 //! their recordings and scouts new games (`<robot> j2me-check …`, [`j2me`]).
+//! Apart from all that, `<robot> upstream-status` sums up our pull
+//! requests and bugs in other projects ([`upstream_status`]).
 
 pub mod app;
 pub mod autoplay;
@@ -41,10 +43,12 @@ pub mod pkg_cache;
 pub mod playthrough;
 mod robot;
 pub mod scenario;
+pub mod secret;
 pub mod session_stand;
 pub mod stand_network;
 pub mod stand_system;
 pub mod tray;
+pub mod upstream_status;
 pub mod visual_compare;
 pub mod vm_stand;
 pub mod window_log;
