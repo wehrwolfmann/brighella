@@ -166,6 +166,9 @@ pub struct BuildCheck {
 /// Reads and checks a checks file.
 pub fn parse_config(text: &str) -> Result<Config, String> {
     let cfg: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+    if cfg.checks.is_empty() {
+        return Err("no [[check]]: a checks file names at least one".into());
+    }
     let mut seen = std::collections::HashSet::new();
     for c in &cfg.checks {
         if c.name.is_empty()
@@ -672,14 +675,14 @@ impl Forge for LocalGit {
     }
 }
 
-/// What a repository URL is: (forge kind, GitHub slug / GitLab host+path /
-/// local directory).
-pub fn classify_repo(repo: &str, forge: Option<&str>) -> Result<(String, String), String> {
-    if let Some(p) = repo.strip_prefix("file://") {
-        return Ok(("git".into(), p.to_string()));
-    }
-    if repo.starts_with('/') || repo.starts_with("./") || repo.starts_with("~/") {
-        return Ok(("git".into(), repo.to_string()));
+/// What a repository URL is: (forge kind, host, project path). A local
+/// repository (a path or `file://` URL) has no host, and its path is made
+/// absolute here: a relative path means the one from Brighella's working
+/// directory wherever it is used later (the build clone fetches it from a
+/// directory of its own).
+pub fn classify_repo(repo: &str, forge: Option<&str>) -> Result<(String, String, String), String> {
+    if let Some(p) = local_path(repo) {
+        return Ok(("git".into(), String::new(), absolute(&p)?));
     }
     let rest = repo
         .strip_prefix("https://")
@@ -695,8 +698,7 @@ pub fn classify_repo(repo: &str, forge: Option<&str>) -> Result<(String, String)
         None => "gitlab".into(),
     };
     match kind.as_str() {
-        "github" => Ok(("github".into(), path.to_string())),
-        "gitlab" => Ok(("gitlab".into(), format!("{host}/{path}"))),
+        "github" | "gitlab" => Ok((kind, host.to_string(), path.to_string())),
         _ => Err(format!(
             "repo {repo:?}: forge git is for local repositories"
         )),
@@ -705,36 +707,44 @@ pub fn classify_repo(repo: &str, forge: Option<&str>) -> Result<(String, String)
 
 /// The forge for a check, with the real transports.
 fn forge_for(check: &Check) -> Result<Box<dyn Forge>, String> {
-    let (kind, what) = classify_repo(&check.repo, check.forge.as_deref())?;
+    let (kind, host, path) = classify_repo(&check.repo, check.forge.as_deref())?;
     Ok(match kind.as_str() {
         "github" => Box::new(GitHub {
-            slug: what,
-            get: Box::new(gh_get),
+            slug: path,
+            get: Box::new(move |p: &str| gh_get(&host, p)),
         }),
-        "gitlab" => {
-            let (host, path) = what.split_once('/').unwrap_or((&what, ""));
-            Box::new(GitLab {
-                base: format!("https://{host}/api/v4/projects/{}", pct(path, false)),
-                get: Box::new(curl_get),
-            })
-        }
+        "gitlab" => Box::new(GitLab {
+            base: format!("https://{host}/api/v4/projects/{}", pct(&path, false)),
+            get: Box::new(curl_get),
+        }),
         _ => Box::new(LocalGit {
-            dir: PathBuf::from(expand_home(&what)),
+            dir: PathBuf::from(path),
         }),
     })
 }
 
-/// `gh api`, once more after a pause when the network stumbles.
-fn gh_get(path: &str) -> Read<Option<String>> {
+/// The `gh api` command for an API path on a host: a GitHub Enterprise host
+/// is named with `--hostname` (`gh` asks github.com otherwise).
+pub fn gh_argv(host: &str, path: &str) -> Vec<String> {
     let (raw, path) = match path.strip_prefix("raw:") {
         Some(p) => (true, p),
         None => (false, path),
     };
     let mut argv: Vec<String> = vec!["gh".into(), "api".into()];
+    if !host.is_empty() && host != "github.com" {
+        argv.extend(["--hostname".into(), host.to_string()]);
+    }
     if raw {
         argv.extend(["-H".into(), "Accept: application/vnd.github.raw".into()]);
     }
     argv.push(path.to_string());
+    argv
+}
+
+/// `gh api`, once more after a pause when the network stumbles.
+fn gh_get(host: &str, path: &str) -> Read<Option<String>> {
+    let argv = gh_argv(host, path);
+    let path = path.strip_prefix("raw:").unwrap_or(path);
     let mut last = String::new();
     for attempt in 0..2 {
         if attempt > 0 {
@@ -858,24 +868,29 @@ pub fn run_in(
         use std::io::Write as _;
         let _ = pipe.write_all(data);
     }
+    // The readers hand their text over a channel, so that a descendant still
+    // holding a pipe can never keep us waiting past the deadline.
     let reader = |p: Option<Box<dyn std::io::Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut p) = p {
                 let _ = p.read_to_end(&mut buf);
             }
-            String::from_utf8_lossy(&buf).into_owned()
-        })
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+        });
+        rx
     };
     let out = reader(child.stdout.take().map(|p| Box::new(p) as _));
     let err = reader(child.stderr.take().map(|p| Box::new(p) as _));
+    let pgid = child.id() as libc::pid_t;
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if start.elapsed() > timeout => {
                 // SAFETY: a signal to the child's own process group.
-                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                unsafe { libc::killpg(pgid, libc::SIGKILL) };
                 let _ = child.wait();
                 return Err(format!(
                     "{}: no answer in {} s (stopped)",
@@ -887,10 +902,22 @@ pub fn run_in(
             Err(e) => return Err(format!("{}: {e}", argv[0])),
         }
     };
+    // The command is done; what it left running in its group (`cmd &`) goes
+    // with it. A descendant that left the group may still hold a pipe: its
+    // output is waited for only until the deadline (and a moment at least).
+    // SAFETY: a signal to the child's own process group.
+    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    let rest = || {
+        timeout
+            .saturating_sub(start.elapsed())
+            .max(Duration::from_millis(500))
+    };
+    let stdout = out.recv_timeout(rest()).unwrap_or_default();
+    let stderr = err.recv_timeout(rest()).unwrap_or_default();
     Ok(Ran {
         code: status.code().unwrap_or(-1),
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
+        stdout,
+        stderr,
     })
 }
 
@@ -903,6 +930,28 @@ fn expand_home(p: &str) -> String {
         Some(rest) => format!("{}/{rest}", std::env::var("HOME").unwrap_or_default()),
         None => p.to_string(),
     }
+}
+
+/// The path of a local repository (`file://`, `/`, `./`, `../`, `~/`).
+fn local_path(repo: &str) -> Option<String> {
+    if let Some(p) = repo.strip_prefix("file://") {
+        return Some(p.to_string());
+    }
+    ["/", "./", "../", "~/"]
+        .iter()
+        .any(|p| repo.starts_with(p))
+        .then(|| repo.to_string())
+}
+
+/// A local path made absolute: `~/` expanded, a relative one taken from the
+/// working directory.
+fn absolute(p: &str) -> Read<String> {
+    let p = PathBuf::from(expand_home(p));
+    if p.is_absolute() {
+        return Ok(p.to_string_lossy().into_owned());
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("the working directory: {e}"))?;
+    Ok(cwd.join(p).to_string_lossy().into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -926,7 +975,7 @@ pub struct Report {
     pub git_ref: Option<String>,
     pub sha: Option<String>,
     pub pr: Option<String>,
-    /// `ok`, `FAILED`, `BLIND` or `error`.
+    /// `ok`, `FAILED`, `BLIND`, `error` or `unverified`.
     pub status: &'static str,
     pub items: Vec<Item>,
     /// The negative controls: each must have failed.
@@ -944,7 +993,7 @@ pub struct BuildEnv {
 
 /// The status of a check from its items and controls: a definite `FAILED`
 /// first, then a control that passed (`BLIND`: its `ok`s prove nothing),
-/// then an `error`.
+/// then an `error`, then `unverified` when nothing was proved.
 pub fn status_of(items: &[Item], controls: &[Item]) -> &'static str {
     if items
         .iter()
@@ -959,6 +1008,10 @@ pub fn status_of(items: &[Item], controls: &[Item]) -> &'static str {
         .any(|i| matches!(i.verdict, Verdict::Error(_)))
     {
         "error"
+    } else if !items.iter().any(|i| i.verdict == Verdict::Ok) {
+        // Nothing was proved: only skipped lines (a build-only check in a
+        // light run). Not `ok`.
+        "unverified"
     } else {
         "ok"
     }
@@ -1200,15 +1253,9 @@ fn run_build(
     };
     let dir = env.work_dir.join(&check.name);
     let timeout = Duration::from_secs(b.timeout_s.unwrap_or(3600));
-    if let Err(e) = fetch_clone(&check.repo, git_ref, &dir) {
+    if let Err(e) = fetch_clone(&check.repo, git_ref, sha, &dir) {
         return (item(Verdict::Error(e)), None);
     }
-    let head = git_out(&dir, &["rev-parse", "HEAD"]).unwrap_or_default();
-    let moved = if !head.is_empty() && head != sha {
-        format!(" (the branch moved on to {} meanwhile)", short(&head))
-    } else {
-        String::new()
-    };
     let queued = |cmd: &str| -> Vec<String> {
         let mut argv = Vec::new();
         if let Some(h) = env.heavy_run.as_deref().filter(|h| !h.is_empty()) {
@@ -1230,9 +1277,9 @@ fn run_build(
     if r.code != 0 {
         return (
             item(Verdict::Failed(format!(
-                "the build exited {} at {}{moved}, see {}",
+                "the build exited {} at {}, see {}",
                 r.code,
-                short(&head),
+                short(sha),
                 build_log.display()
             ))),
             None,
@@ -1250,8 +1297,8 @@ fn run_build(
     let expect_exit = b.expect_exit.unwrap_or(0);
     let verdict = match judge_run(r.code, &output, expect_exit, b.expect_output.as_deref()) {
         Verdict::Failed(why) => Verdict::Failed(format!(
-            "verify {why} at {}{moved}, see {}",
-            short(&head),
+            "verify {why} at {}, see {}",
+            short(sha),
             verify_log.display()
         )),
         v => v,
@@ -1275,14 +1322,18 @@ fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
     (r.code == 0).then(|| r.stdout.trim().to_string())
 }
 
-/// A shallow clone of `git_ref` at `dir`, kept between runs: fetched again
-/// and reset; ignored files (build trees) stay.
-pub fn fetch_clone(repo: &str, git_ref: &str, dir: &Path) -> Read<()> {
+/// A shallow clone of the commit `sha` (the head the light checks read) at
+/// `dir`, kept between runs: fetched again and reset; ignored files (build
+/// trees) stay. The commit is fetched by its SHA, so a branch that moves on
+/// meanwhile does not change what is built; a server that refuses to give a
+/// commit by SHA gets the branch `git_ref` fetched instead, and if its head
+/// is no longer `sha`, that is an `Err`: the build would check another
+/// commit than the light checks did.
+pub fn fetch_clone(repo: &str, git_ref: &str, sha: &str, dir: &Path) -> Read<()> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let url = if repo.starts_with('/') || repo.starts_with("~/") {
-        format!("file://{}", expand_home(repo))
-    } else {
-        repo.to_string()
+    let url = match local_path(repo) {
+        Some(p) => format!("file://{}", absolute(&p)?),
+        None => repo.to_string(),
     };
     let git = |args: &[&str], timeout: Duration| -> Read<()> {
         let mut argv = vec!["git".to_string()];
@@ -1299,35 +1350,33 @@ pub fn fetch_clone(repo: &str, git_ref: &str, dir: &Path) -> Read<()> {
     if git(&["remote", "set-url", "origin", &url], API_TIMEOUT).is_err() {
         git(&["remote", "add", "origin", &url], API_TIMEOUT)?;
     }
-    let mut last = String::new();
-    for attempt in 0..2 {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_secs(5));
-        }
-        match git(
-            &[
-                "fetch",
-                "-q",
-                "--depth",
-                "1",
-                "--no-tags",
-                "origin",
-                git_ref,
-            ],
-            FETCH_TIMEOUT,
-        ) {
-            Ok(()) => {
-                last.clear();
-                break;
+    let fetch = |what: &str| -> Read<()> {
+        let mut last = String::new();
+        for attempt in 0..2 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_secs(5));
             }
-            Err(e) => last = e,
+            let args = ["fetch", "-q", "--depth", "1", "--no-tags", "origin", what];
+            match git(&args, FETCH_TIMEOUT) {
+                Ok(()) => return Ok(()),
+                Err(e) => last = e,
+            }
         }
-    }
-    if !last.is_empty() {
-        return Err(last);
+        Err(last)
+    };
+    if let Err(by_sha) = fetch(sha) {
+        fetch(git_ref).map_err(|e| format!("{by_sha}; by branch: {e}"))?;
     }
     git(&["reset", "-q", "--hard", "FETCH_HEAD"], API_TIMEOUT)?;
     git(&["clean", "-q", "-fd"], API_TIMEOUT)?;
+    let head = git_out(dir, &["rev-parse", "HEAD"]).unwrap_or_default();
+    if head != sha {
+        return Err(format!(
+            "the branch moved on to {} after the light checks read {}; run again",
+            short(&head),
+            short(sha)
+        ));
+    }
     Ok(())
 }
 
@@ -1388,11 +1437,12 @@ pub fn render(reports: &[Report], builds: bool) -> String {
         .filter(|i| matches!(i.verdict, Verdict::Skipped(_)))
         .count();
     s.push_str(&format!(
-        "upstream-main: {} ok, {} FAILED, {} BLIND, {} error of {} checks ({})\n",
+        "upstream-main: {} ok, {} FAILED, {} BLIND, {} error, {} unverified of {} checks ({})\n",
         count("ok"),
         count("FAILED"),
         count("BLIND"),
         count("error"),
+        count("unverified"),
         reports.len(),
         if builds {
             "with builds".to_string()
@@ -1405,7 +1455,8 @@ pub fn render(reports: &[Report], builds: bool) -> String {
     s
 }
 
-/// The exit code: 1 any `FAILED`, 4 any `BLIND`, 3 any `error`, else 0.
+/// The exit code: 1 any `FAILED`, 4 any `BLIND`, 3 any `error`, 5 any
+/// `unverified` (a check that proved nothing), else 0.
 pub fn exit_code(reports: &[Report]) -> i32 {
     let any = |w: &str| reports.iter().any(|r| r.status == w);
     if any("FAILED") {
@@ -1414,6 +1465,8 @@ pub fn exit_code(reports: &[Report]) -> i32 {
         4
     } else if any("error") {
         3
+    } else if any("unverified") {
+        5
     } else {
         0
     }
@@ -1542,6 +1595,7 @@ pub fn main(args: &[String]) -> i32 {
             "summary": {
                 "ok": count("ok"), "failed": count("FAILED"),
                 "blind": count("BLIND"), "error": count("error"),
+                "unverified": count("unverified"),
                 "builds": env.enabled,
             },
         });
@@ -1867,7 +1921,7 @@ mod tests {
     fn repo_urls_are_classified() {
         assert_eq!(
             classify_repo("https://github.com/vecren/vui.git", None).unwrap(),
-            ("github".into(), "vecren/vui".into())
+            ("github".into(), "github.com".into(), "vecren/vui".into())
         );
         assert_eq!(
             classify_repo(
@@ -1877,7 +1931,8 @@ mod tests {
             .unwrap(),
             (
                 "gitlab".into(),
-                "gitlab.archlinux.org/archlinux/packaging/packages/po4a".into()
+                "gitlab.archlinux.org".into(),
+                "archlinux/packaging/packages/po4a".into()
             )
         );
         assert_eq!(classify_repo("file:///srv/r", None).unwrap().0, "git");
@@ -2088,6 +2143,9 @@ mod tests {
         // Without --build the build is skipped and the check stays light.
         let r = run_check(&c, &f, &light());
         assert!(matches!(r.items[0].verdict, Verdict::Skipped(_)));
+        // A check whose only line is that build proved nothing: not ok.
+        assert_eq!(r.status, "unverified");
+        assert_eq!(exit_code(&[r]), 5);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2101,5 +2159,85 @@ mod tests {
         let e = run(&argv, None, Duration::from_millis(300)).err().unwrap();
         assert!(e.contains("stopped"));
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_empty_checks_file_is_refused() {
+        assert!(parse_config("").is_err());
+        assert!(parse_config("build = true\n[tools]\nheavy_run = \"\"\n").is_err());
+    }
+
+    #[test]
+    fn a_github_enterprise_host_is_kept() {
+        assert_eq!(
+            classify_repo("https://ghe.example.org/team/tool", Some("github")).unwrap(),
+            (
+                "github".into(),
+                "ghe.example.org".into(),
+                "team/tool".into()
+            )
+        );
+        let argv = gh_argv("ghe.example.org", "raw:repos/team/tool/contents/f");
+        let at = argv
+            .iter()
+            .position(|a| a == "--hostname")
+            .expect("--hostname");
+        assert_eq!(argv[at + 1], "ghe.example.org");
+        assert_eq!(argv.last().unwrap(), "repos/team/tool/contents/f");
+        assert!(!gh_argv("github.com", "repos/o/r").contains(&"--hostname".to_string()));
+    }
+
+    #[test]
+    fn a_relative_local_repository_is_found_from_the_working_directory() {
+        let (root, _) = upstream("relative");
+        // Tests run in the package's directory; the path is relative to it.
+        let rel = format!(
+            "./{}",
+            root.join("upstream")
+                .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+                .unwrap()
+                .display()
+        );
+        let (kind, _, path) = classify_repo(&rel, None).unwrap();
+        assert_eq!(kind, "git");
+        assert!(Path::new(&path).is_absolute());
+        let f = LocalGit { dir: path.into() };
+        let (_, head) = f.resolve(None).unwrap();
+        let work = root.join("work/rel");
+        fetch_clone(&rel, "main", &head, &work).unwrap();
+        assert_eq!(git_out(&work, &["rev-parse", "HEAD"]).unwrap(), head);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_build_is_pinned_to_the_commit_the_light_checks_read() {
+        let (root, _) = upstream("pinned");
+        let repo = root.join("upstream");
+        let url = format!("file://{}", repo.display());
+        let f = LocalGit { dir: repo.clone() };
+        let (_, read) = f.resolve(None).unwrap();
+        // The branch moves on after the light checks read it.
+        sh(&repo, "echo newer > NEWS && git commit -qam 'newer'");
+        let work = root.join("work/p");
+        fetch_clone(&url, "main", &read, &work).unwrap();
+        assert_eq!(git_out(&work, &["rev-parse", "HEAD"]).unwrap(), read);
+        // A commit the server does not give: the branch's head is not it, so
+        // the build must not go on as if it were.
+        let e = fetch_clone(&url, "main", &"0".repeat(40), &work).unwrap_err();
+        assert!(e.contains("moved on"), "{e}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_background_child_holding_the_pipes_does_not_outlast_the_deadline() {
+        let argv: Vec<String> = ["sh", "-c", "sleep 30 & echo done"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let t = Instant::now();
+        let r = run(&argv, None, Duration::from_secs(2)).unwrap();
+        assert_eq!(r.code, 0);
+        assert_eq!(r.stdout.trim(), "done");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     }
 }

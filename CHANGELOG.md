@@ -57,8 +57,10 @@
   through `heavy-run` and a verify command judged by its exit and output.
   Every line is `ok`, `FAILED` or `error` (could not read — never a verdict);
   negative controls (a text no file holds, a title no commit has, an output
-  the verify cannot have) must fail, or the check is `BLIND`. `--only`,
-  `--json`; docs/upstream-main.md and a working example with real merges.
+  the verify cannot have) must fail, or the check is `BLIND`; a check that
+  proved nothing (only a skipped build) is `unverified`, exit 5. The build
+  is pinned to the commit the light checks read. `--only`, `--json`;
+  docs/upstream-main.md and a working example with real merges.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
   that no longer replays is recorded again from the same events with the
   midp-rt under test (`replay --hashes-out`); the new file replaces it only

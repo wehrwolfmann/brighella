@@ -21,7 +21,7 @@ A working example with real merges is
 
 ## The file
 
-One `[[check]]` per merged change of ours:
+One `[[check]]` per merged change (a file with none is refused):
 
 ```toml
 # build = true            # run every check's build, as --build does
@@ -83,9 +83,10 @@ SHA, or the title, which survives a squash. Through the API, no clone.
 
 ### `build` — it builds and works
 
-A shallow clone of the branch at `<work_dir>/<name>`, kept between runs:
-each run fetches the branch again (`git fetch --depth 1`), resets to it and
-removes untracked files, but keeps ignored ones (a `build/` directory in
+A shallow clone at `<work_dir>/<name>`, kept between runs: each run fetches
+again (`git fetch --depth 1`) the very commit the light checks read — by its
+SHA, so a branch that moves on meanwhile does not change what is built —
+resets to it and removes untracked files, but keeps ignored ones (a `build/` directory in
 `.gitignore` survives, so a build may be incremental). Then, in the clone:
 
 1. `command` — `sh -c`, through the build queue (`heavy-run` by default). A
@@ -97,12 +98,19 @@ removes untracked files, but keeps ignored ones (a `build/` directory in
    `<work_dir>/<name>.verify.log`.
 
 Each step may take `timeout_s` (default 3600); a step still running then is
-stopped with its whole process group and fails the check. If the branch moved
-between the light checks and the clone, the report says so.
+stopped with its whole process group and fails the check. A step that exits
+but leaves something running in its group (`server &`) has it stopped too,
+and its output is not waited for past the deadline.
+
+A server that will not give a commit by its SHA gets the branch fetched
+instead; if its head is no longer the commit the light checks read, the build
+line is `error` ("the branch moved on … run again"), never an `ok` about
+another commit.
 
 Builds are heavy, so they run only with `--build`, `build = true` at the top
 of the file, or `auto = true` in the check's `[check.build]`. Otherwise the
-report lists them as `skipped`.
+report lists them as `skipped`. A check whose only line is a skipped build
+proved nothing: it is `unverified`, not `ok`.
 
 ## Forges
 
@@ -110,10 +118,12 @@ report lists them as `skipped`.
 |---|---|
 | `https://github.com/OWNER/REPO` | `gh api` (its login and rate limit; `gh` must be installed and logged in) |
 | any other `https://HOST/GROUP/…/PROJECT` | the GitLab REST API (v4) with `curl`; `GITLAB_TOKEN` is sent if set (on stdin, not on the command line) |
-| a path or `file://` URL | `git` itself |
+| a path (`/…`, `./…`, `../…`, `~/…`) or `file://` URL | `git` itself; a relative path is taken from the directory Brighella runs in |
 
 `forge = "github"` or `forge = "gitlab"` overrides the guess from the host
-(a GitHub Enterprise or a GitLab on a host named otherwise). Every request
+(a GitHub Enterprise or a GitLab on a host named otherwise). A GitHub
+Enterprise host is passed to `gh api --hostname`, so `gh` must be logged in
+there too (`gh auth login --hostname HOST`). Every request
 has a timeout (60 s; a fetch 10 min) and is tried once more after a pause
 when the network stumbles; a login or rate-limit refusal (401/403) is not
 retried.
@@ -131,7 +141,8 @@ Every line of the report is one of:
 - `skipped` — a build in a light run.
 
 A check is `FAILED` if any line failed; else `BLIND` if a negative control
-passed (below); else `error` if any line could not be read; else `ok`.
+passed (below); else `error` if any line could not be read; else
+`unverified` if no line said `ok` (only skipped builds); else `ok`.
 
 ## Every check proves it can fail
 
@@ -162,13 +173,13 @@ ok      cachyos-installer-68  https://github.com/CachyOS/New-Cli-Installer maste
           ok      commit title "profiles: replace baka-mplayer with haruna in LXQt"
           ok      control contains: net-profiles.toml: a text no file holds
           ok      control commit: a title no commit has
-upstream-main: 1 ok, 0 FAILED, 0 BLIND, 0 error of 1 checks (light)
+upstream-main: 1 ok, 0 FAILED, 0 BLIND, 0 error, 0 unverified of 1 checks (light)
 ```
 
 While it runs, the first line of each check also goes to stderr.
 
 `--json` prints `{"checks": [...], "summary": {"ok", "failed", "blind",
-"error", "builds"}}`; each check has `name`, `repo`, `ref`, `sha`, `pr`,
+"error", "unverified", "builds"}}`; each check has `name`, `repo`, `ref`, `sha`, `pr`,
 `status`, `items` and `controls` (each `{kind, what, status, reason}`).
 
 | exit | meaning |
@@ -177,4 +188,5 @@ While it runs, the first line of each check also goes to stderr.
 | 1 | a check `FAILED` |
 | 4 | a check `BLIND` (none failed) |
 | 3 | a check could not be read (none failed or blind) |
-| 2 | a bad command line or file |
+| 5 | a check `unverified`: it proved nothing (run it with `--build`) |
+| 2 | a bad command line or file (a file with no `[[check]]` too) |
