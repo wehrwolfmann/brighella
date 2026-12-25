@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `[stand] vm`: `uefi = true` in a machine's description boots it with the
+  OVMF firmware from a per-run copy of its variable store (`ovmf-vars.fd`
+  of the machine's folder, or the firmware's empty one): installed
+  image-based systems (Fedora Kinoite, openSUSE Aeon, Vanilla OS, NixOS,
+  SteamOS) boot only in UEFI mode. The machine's own files are never
+  written.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
   that no longer replays is recorded again from the same events with the
   midp-rt under test (`replay --hashes-out`); the new file replaces it only
