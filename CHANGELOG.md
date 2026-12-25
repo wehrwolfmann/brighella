@@ -74,7 +74,9 @@
   brighella has it; the project's commands through heavy-run, each with a time
   limit and a log. One table and the exit code; `--dry-run`, `--only`,
   `--json`. A working config for Arlecchino 2.1.0 in
-  docs/release-check.arlecchino.example.toml.
+  docs/release-check.arlecchino.example.toml. Logs must stay outside the
+  repository, and after the commands `tree-after` checks that they left the
+  tree as they found it.
 - `po-status --dir PO_DIR [--pot FILE]`: by language, all strings,
   translated, fuzzy, untranslated, obsolete, `msgfmt -c`, and what the
   template has that a file lacks; the suspicious entries: placeholders

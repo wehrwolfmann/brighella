@@ -13,7 +13,9 @@ brighella release-check --config FILE --version 2.1.1 --json
 
 The repository is only read. The project's own commands (`[[step]]`) are the
 only steps that write anything — what they write themselves, a build in
-`target/` — and their logs go to `log_dir`, outside the repository.
+`target/` — and their logs go to `log_dir`, outside the repository. A
+`log_dir` inside the repository is refused (exit 2): the logs would make the
+tree dirty.
 
 ## Steps
 
@@ -25,6 +27,7 @@ only steps that write anything — what they write themselves, a build in
 | `tag` | before (default): the tag (`v{version}`) exists neither here nor on the remote (`git ls-remote`). With `--after` / `stage = "after"`: it exists here and on the remote, is annotated and `git tag -v` accepts its signature (a note when the branch has moved past it) |
 | `merge-sanity` | `brighella merge-sanity --repo REPO [--since REV]` finds nothing; SKIPPED with the reason when this brighella has no such subcommand (until `steps/inbox` is merged) |
 | each `[[step]]` | its command (`sh -c`, through the build queue `heavy-run`, in `dir`, with `env`) exits 0 within its time limit; FAILED names the exit code and the last line of output, the table names the log |
+| `tree-after` | added after the steps when any command ran (a `[[step]]` or merge-sanity): `git status` again, nothing new may be left — FAILED names the files the steps left behind |
 
 The end is one table and the exit code: 0 when nothing FAILED (SKIPPED is not
 a failure), 1 when something did, 2 for a bad config or arguments.

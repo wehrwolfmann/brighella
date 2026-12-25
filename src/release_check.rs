@@ -155,6 +155,9 @@ pub struct StepCfg {
 /// The names of the built-in steps, in their order.
 pub const BUILTIN: &[&str] = &["tree", "versions", "changelog", "tag", "merge-sanity"];
 
+/// Names no step may take: the row that ends a run with commands.
+const RESERVED: &[&str] = &["tree-after"];
+
 pub fn parse_config(text: &str) -> Result<Config, String> {
     let c: Config = toml::from_str(text).map_err(|e| e.to_string())?;
     let mut seen: Vec<&str> = BUILTIN.to_vec();
@@ -164,6 +167,9 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
                 "step name {:?}: a word without '/' or blanks",
                 s.name
             ));
+        }
+        if RESERVED.contains(&s.name.as_str()) {
+            return Err(format!("step name {:?} is reserved", s.name));
         }
         if seen.contains(&s.name.as_str()) {
             return Err(format!(
@@ -669,12 +675,27 @@ pub fn metainfo_version(text: &str) -> Option<String> {
         .match_indices("<release")
         .map(|(i, _)| i)
         .find(|&i| text[i + 8..].starts_with(char::is_whitespace))?;
-    let tag = &text[at..at + text[at..].find('>')?];
-    let v = tag.find("version=")?;
-    let rest = &tag[v + 8..];
-    let q = rest.chars().next()?;
-    let rest = &rest[1..];
-    Some(rest[..rest.find(q)?].to_string())
+    let tag = &text[at + 8..at + text[at..].find('>')?];
+    xml_attr(tag, "version")
+}
+
+/// The value of the attribute `name` among the attributes of a tag: blank
+/// space allowed around `=`, single or double quotes.
+fn xml_attr(attrs: &str, name: &str) -> Option<String> {
+    let mut rest = attrs;
+    loop {
+        rest = rest.trim_start();
+        let key_end = rest.find(|c: char| c == '=' || c.is_whitespace())?;
+        let key = &rest[..key_end];
+        let after = rest[key_end..].trim_start().strip_prefix('=')?.trim_start();
+        let q = after.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        let body = &after[1..];
+        let end = body.find(q)?;
+        if key == name {
+            return Some(body[..end].to_string());
+        }
+        rest = &body[end + 1..];
+    }
 }
 
 pub fn collect_versions(p: &Plan) -> (Vec<Found>, Vec<String>) {
@@ -1309,6 +1330,111 @@ fn human_secs(s: u64) -> String {
     }
 }
 
+/// `path` made absolute and free of `..` and links, as far as it exists;
+/// the part that does not exist yet is appended as written.
+fn resolved(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let path = if path.is_relative() {
+        std::env::current_dir().unwrap_or_default().join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => {
+                out.push(other);
+                // Links resolved while the path exists.
+                if out.exists() {
+                    if let Ok(real) = std::fs::canonicalize(&out) {
+                        out = real;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Why the plan cannot run: a log directory inside the repository would
+/// make the tree dirty with the logs of the steps.
+pub fn log_dir_problem(p: &Plan) -> Option<String> {
+    let repo = resolved(&p.repo);
+    let logs = resolved(&p.log_dir);
+    logs.starts_with(&repo).then(|| {
+        format!(
+            "log_dir {} is inside the repository {}: the logs would make the tree dirty; put it outside (the default is ~/build/release-check/<name>-<version>)",
+            p.log_dir.display(),
+            p.repo.display()
+        )
+    })
+}
+
+/// `git status --porcelain` of the repository, one entry a line.
+fn porcelain(repo: &Path) -> Result<Vec<String>, String> {
+    git(repo, &["status", "--porcelain=v1", "--untracked-files=all"])
+        .map(|o| o.lines().map(String::from).collect())
+}
+
+/// The row `tree-after`: what the steps changed in the tree.
+pub fn tree_after(before: &[String], after: &[String]) -> Row {
+    let new: Vec<String> = after
+        .iter()
+        .filter(|l| !before.contains(l))
+        .map(|l| l.get(3..).unwrap_or(l).to_string())
+        .collect();
+    if new.is_empty() {
+        row(
+            "tree-after",
+            Status::Ok,
+            "the steps left the tree as they found it",
+        )
+    } else {
+        row(
+            "tree-after",
+            Status::Failed,
+            format!(
+                "the steps left the tree dirty: {} file(s): {}",
+                new.len(),
+                first_few(&new)
+            ),
+        )
+    }
+}
+
+/// Runs the chosen steps; when a step that runs commands was among them,
+/// ends with `tree-after`: the tree as the steps left it.
+pub fn run_all(p: &Plan, chosen: &[&String], progress: bool) -> Vec<Row> {
+    let commands = chosen
+        .iter()
+        .any(|n| *n == "merge-sanity" || p.steps.iter().any(|s| &s.name == *n));
+    let before = if commands {
+        Some(porcelain(&p.repo))
+    } else {
+        None
+    };
+    let mut rows = Vec::new();
+    for n in chosen {
+        if progress {
+            eprintln!("release-check: {n} …");
+        }
+        rows.push(run_one(p, n));
+    }
+    match before {
+        None => {}
+        Some(Err(e)) => rows.push(row("tree-after", Status::Failed, e)),
+        Some(Ok(b)) => match porcelain(&p.repo) {
+            Ok(a) => rows.push(tree_after(&b, &a)),
+            Err(e) => rows.push(row("tree-after", Status::Failed, e)),
+        },
+    }
+    rows
+}
+
 pub fn run_one(p: &Plan, name: &str) -> Row {
     let t = Instant::now();
     let mut r = match name {
@@ -1470,17 +1596,26 @@ pub fn main(args: &[String]) -> i32 {
         .iter()
         .filter(|n| only.is_empty() || only.contains(n))
         .collect();
-    let mut rows = Vec::new();
-    for n in chosen {
-        if dry {
-            rows.push(plan_row(&plan, n));
-            continue;
-        }
-        if !json {
-            eprintln!("release-check: {n} …");
-        }
-        rows.push(run_one(&plan, n));
+    if let Some(e) = log_dir_problem(&plan) {
+        eprintln!("release-check: {config}: {e}");
+        return 2;
     }
+    let rows: Vec<Row> = if dry {
+        let mut r: Vec<Row> = chosen.iter().map(|n| plan_row(&plan, n)).collect();
+        if chosen
+            .iter()
+            .any(|n| *n == "merge-sanity" || plan.steps.iter().any(|s| &s.name == *n))
+        {
+            r.push(row(
+                "tree-after",
+                Status::Plan,
+                "git status again after the steps: nothing new may be left",
+            ));
+        }
+        r
+    } else {
+        run_all(&plan, &chosen, !json)
+    };
     let failed = rows.iter().any(|r| r.status == Status::Failed);
     if json {
         let n = |st: Status| rows.iter().filter(|r| r.status == st).count();
@@ -1588,6 +1723,18 @@ mod tests {
   </releases>"#;
         assert_eq!(metainfo_version(m).as_deref(), Some("0.1.5"));
         assert_eq!(metainfo_version("<releases/>"), None);
+        assert_eq!(
+            metainfo_version("<release version = \"2.1.0\" date='2026-12-30'/>").as_deref(),
+            Some("2.1.0")
+        );
+        assert_eq!(
+            metainfo_version("<release date=\"2026-12-30\" version='2.1.0'>").as_deref(),
+            Some("2.1.0")
+        );
+        assert_eq!(
+            metainfo_version("<release date=\"x\" xversion=\"9\"/>"),
+            None
+        );
         assert_eq!(
             metainfo_version("<releases>\n<release\n  version=\"2.0\"/>").as_deref(),
             Some("2.0")
@@ -1801,6 +1948,49 @@ mod tests {
     }
 
     #[test]
+    fn logs_stay_outside_and_the_tree_is_checked_after_the_steps() {
+        let d = scratch("after");
+        let repo = d.join("repo");
+        sh(&d, "git init -q -b main repo");
+        std::fs::write(repo.join("a"), "a").unwrap();
+        sh(&repo, "git add a && git commit -qm a");
+        // A log directory inside the repository is refused, even spelled
+        // through `..`; the default one next to it is fine.
+        let mut p = plan_for(&repo, "[[step]]\nname = \"junk\"\nrun = \"echo x > junk && echo y >> a\"\n\n[[step]]\nname = \"clean\"\nrun = \"true\"\n");
+        assert_eq!(log_dir_problem(&p), None);
+        p.log_dir = repo.join("x/../logs/new");
+        assert!(log_dir_problem(&p)
+            .unwrap()
+            .contains("inside the repository"));
+        p.log_dir = repo.join("nothing/../../logs");
+        assert_eq!(log_dir_problem(&p), None, "{:?}", p.log_dir);
+        p.log_dir = d.join("logs");
+        // A step that writes into the tree: tree-after names the files.
+        let junk = "junk".to_string();
+        let rows = run_all(&p, &[&junk], false);
+        let last = rows.last().unwrap();
+        assert_eq!(last.step, "tree-after");
+        assert_eq!(last.status, Status::Failed);
+        assert!(
+            last.detail.contains("2 file(s)")
+                && last.detail.contains("junk")
+                && last.detail.contains('a'),
+            "{}",
+            last.detail
+        );
+        // What was dirty before the steps is not counted again.
+        let clean = "clean".to_string();
+        let rows = run_all(&p, &[&clean], false);
+        assert_eq!(rows.last().unwrap().status, Status::Ok, "{:?}", rows.last());
+        // No command step: no tree-after.
+        let tag = "versions".to_string();
+        assert!(run_all(&p, &[&tag], false)
+            .iter()
+            .all(|r| r.step != "tree-after"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn bad_configs_are_refused() {
         let base = "[project]\nname = \"T\"\nrepo = \".\"\nversion = \"1.0.0\"\n";
         assert!(parse_config(base).is_ok());
@@ -1811,6 +2001,10 @@ mod tests {
         .is_err());
         assert!(parse_config(&format!("{base}[versions]\ncargo = \"most\"\n")).is_err());
         assert!(parse_config(&format!("{base}typo = 1\n")).is_err());
+        assert!(parse_config(&format!(
+            "{base}[[step]]\nname = \"tree-after\"\nrun = \"x\"\n"
+        ))
+        .is_err());
         assert!(parse_config(&format!("{base}stage = \"during\"\n")).is_err());
     }
 
