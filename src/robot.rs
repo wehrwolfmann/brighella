@@ -11915,21 +11915,8 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
     crate::keep_inherited_fds_from_children();
     crate::app::install(app_facts);
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("playthrough") {
-        std::process::exit(crate::playthrough::main(&args[1..]));
-    }
-    if args.first().map(String::as_str) == Some("edge-check") {
-        std::process::exit(crate::palm::main(&args[1..]));
-    }
-    if args.first().map(String::as_str) == Some("upstream-status") {
-        std::process::exit(crate::upstream_status::main(&args[1..]));
-    }
-    if args.first().map(String::as_str) == Some("machine-health") {
-        std::process::exit(crate::machine_health::main(&args[1..]));
-    }
-    if args.first().map(String::as_str) == Some("weblate-watch") {
-        std::process::exit(crate::weblate_watch::main(&args[1..]));
-    }
+    // Subcommands for every robot (playthrough, edge-check, …): src/commands.rs.
+    crate::commands::dispatch(&args, crate::commands::Reach::AllRobots);
     let a = match parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
@@ -11938,8 +11925,12 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
             }
             let r = app().tool_name();
             eprintln!(
-                "usage: {r} [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       {r} --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--live {}] [--no-vm] [--vm-wait S] [--skip-health]\n       {r} --all[=DIR] [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--with-vm] [--skip-health]\n       {r} machine-health [--json] [--strict]",
+                "usage: {r} [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       {r} --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--live {}] [--no-vm] [--vm-wait S] [--skip-health]\n       {r} --all[=DIR] [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--with-vm] [--skip-health]",
                 sc::LIVE_CONFIRM_FLAG
+            );
+            eprint!(
+                "{}",
+                crate::commands::usage_lines(r, "       ", crate::commands::Reach::AllRobots)
             );
             std::process::exit(2);
         }

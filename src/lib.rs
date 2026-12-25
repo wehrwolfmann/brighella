@@ -21,25 +21,16 @@
 //! A project with no facts of its own runs the `brighella` binary itself
 //! (`brighella --window PATH ...`).
 //!
-//! Besides the accessibility tree, the robot records and replays
-//! playthroughs of games (`<robot> playthrough …`, [`playthrough`]) and checks
-//! a port of a Palm OS game against the original's recordings (`<robot>
-//! edge-check …`, [`palm`]), and checks the ports of J2ME games against
-//! their recordings and scouts new games (`<robot> j2me-check …`, [`j2me`]).
-//! Apart from all that, `<robot> upstream-status` sums up our pull
-//! requests and bugs in other projects ([`upstream_status`]).
-//! `<robot> jar-info` finds and identifies our J2ME jars ([`jar_info`]).
-//! `brighella land` readies and merges a stack of our own pull requests
-//! ([`land`]).
-//! `<robot> upstream-dupes` looks for look-alikes of an issue or a pull
-//! request we are about to file there ([`upstream_dupes`]).
-//! `<robot> weblate-watch` lists the strings still waiting in our
-//! translations on Weblate ([`weblate_watch`]).
+//! Besides the accessibility tree, the robot has subcommands (`<robot> NAME
+//! …`: playthroughs of games, ports against their recordings, our pull
+//! requests, J2ME jars, ...): each is one line of the table in [`commands`],
+//! which names its module and its usage.
 
 pub mod agents;
 pub mod app;
 pub mod autoplay;
 pub mod codex_review;
+pub mod commands;
 pub mod desktop_entry;
 pub mod desktop_stand;
 pub mod gh;
