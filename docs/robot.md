@@ -1845,6 +1845,55 @@ to stderr and the run goes on. `--skip-health` runs anyway. `--all` checks once
 and gives its child robots `--skip-health`; the robot inside a VM stand
 (`--vm-guest`) does not check (the host did), nor does an audit run.
 
+## Night load watch: `load-watch`
+
+```bash
+brighella load-watch --log ~/build/night/load.log        # a line every 120 s, to stdout and the log
+brighella load-watch --every 60 --warn-temp 85 --hot-temp 90 --crit-temp 94
+brighella load-watch --once [--json]                      # one sample and exit
+brighella load-watch summary ~/build/night/load.log [--json]   # the morning summary
+```
+
+It replaces a shell loop that appended `HH:MM load=… temp=…` to a log every
+two minutes through `sensors`. Each sample is one line; the first three fields
+keep that format, so old and new logs read the same, and new fields follow:
+
+```text
+03:51 load=8.68 temp=+92.1°C mem=11.4G heavy=4(cargo:1,rustc:3) HOT
+03:53 load=8.80 temp=+93.0°C mem=11.2G heavy=4(cargo:1,rustc:3) HOT
+03:53 HOT for 2 min: top processes: 380% rustc --crate-name brighella …; 95% ld.lld …
+```
+
+* `load` — the 1-minute load average (`/proc/loadavg`);
+* `temp` — the CPU temperature from hwmon, as `brighella agents` and
+  `machine-health` read it (k10temp Tctl, zenpower Tdie, coretemp Package id 0;
+  no `sensors`); with no such sensor `temp=unknown`, never 0, so a summary does
+  not take a missing sensor for a cool CPU;
+* `mem` — MemAvailable in GiB;
+* `heavy` — heavy jobs by their process name: `cargo`, `rustc`, linkers
+  (`ld`, `ld.lld`, `mold`, `collect2`… as `ld`), `javac`, `qemu-*`;
+* `WARN` at or above `--warn-temp` (88 °C), `HOT` at or above `--hot-temp`
+  (92 °C), `HOT CRIT` at or above `--crit-temp` (95 °C).
+
+When HOT holds for two samples in a row, a `HOT for N min` line names the five
+processes that took the most CPU since the previous sample (percent of one
+core, the command line cut to 100 characters); while it stays hot the line
+comes again every 5 samples. A single hot sample is a spike, not a report.
+A sample at or above `--crit-temp` does not wait: a `CRIT: top processes: …`
+line (the same list) follows it at once, after every such sample.
+
+`--once` takes one sample (for a glance before a run, or from another tool)
+and exits; with `--log` it is appended too. `--json` prints each sample (and
+each HOT report) as one JSON object per line; the log keeps the text lines.
+
+**`summary FILE`** reads a log of either format (other lines are skipped):
+the number of samples and the time span, the peak temperature and the peak
+load with their times, the averages, the minutes at or above warn and hot (each
+sample stands for the median gap between samples, across midnight too), the
+longest hot stretch, the number of samples at or above crit with their times, samples with the temperature unknown (the old loop wrote
+`temp=` with nothing when `sensors` failed) and the HOT reports. `--warn-temp`,
+`--hot-temp` and `--crit-temp` apply to the summary as well.
+
 ## Safety
 
 ⛔ Every action goes through one door, `scenario::action_allowed` (tests:
