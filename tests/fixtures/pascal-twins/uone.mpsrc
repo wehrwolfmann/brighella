@@ -1,0 +1,10 @@
+unit uone;
+{ expect: class uone, globals static fields, initialization -> static initializer (clinit) }
+interface
+var g: integer;
+function sq(x: integer): integer;
+implementation
+function sq(x: integer): integer; begin sq := x * x; end;
+initialization
+  g := 42;
+end.

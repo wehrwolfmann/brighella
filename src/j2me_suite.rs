@@ -40,6 +40,11 @@
 //!   methods. A variant may carry a claim (`not-worse`, `better`) that the
 //!   numbers must bear out. Its built-in control: the reference cut down to
 //!   its first engine must be judged worse.
+//! * **pascal-twins** — programs of our own in Pascal compiled by the
+//!   MIDletPascal compiler on this machine and recognised by Arlecchino
+//!   (`pascal-check --json`), checked against the `expect:` comments of each
+//!   source (see [`crate::j2me_twins`]); its controls spoil the class files of
+//!   a source that passed and turn its version.
 //!
 //! **A check that cannot fail proves nothing.** Every suite can carry
 //! `[[suite.control]]`s: the same check on a spoiled input (a stale runtime, a
@@ -67,7 +72,7 @@ use crate::j2me::{expand, quiet_env, Config, Runner, StepEnd};
 pub struct Suite {
     pub name: String,
     /// `cargo-test`, `replay-list`, `wine-media`, `command`, `midp-rt-fresh`
-    /// `tool-parity` or `engine-order`.
+    /// `tool-parity`, `engine-order` or `pascal-twins`.
     pub kind: String,
     /// The tools of this suite, instead of `[tools]` (a checkout under test).
     #[serde(default)]
@@ -148,6 +153,24 @@ pub struct Suite {
     pub golden: Option<String>,
     #[serde(default, rename = "case")]
     pub cases: Vec<crate::j2me_parity::Case>,
+    /// pascal-twins: the MIDletPascal compiler, its `{$I}` preprocessor (`pp.sh
+    /// IN OUT`), its library folder (`-l`, `-p`; its classes are the runtime
+    /// put next to each program), the sources (folders, files, `*` globs), the
+    /// compiler options of a source without `{ mode: … }` (default `-m1`) and
+    /// the folder for the class files (default: the suite's own). See
+    /// [`crate::j2me_twins`].
+    #[serde(default)]
+    pub compiler: Option<String>,
+    #[serde(default)]
+    pub preprocessor: Option<String>,
+    #[serde(default)]
+    pub libs: Option<String>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub work: Option<String>,
 }
 
 /// A number read from a command's output: the first number after `after`
@@ -344,8 +367,9 @@ impl Suite {
             "midp-rt-fresh" => Ok(()),
             "tool-parity" => crate::j2me_parity::validate(&self.name, &self.golden, &self.cases),
             "engine-order" => self.validate_engine_order(),
+            "pascal-twins" => crate::j2me_twins::validate(self),
             k => Err(format!(
-                "suite {}: unknown kind {k} (cargo-test, replay-list, wine-media, command, midp-rt-fresh, tool-parity, engine-order)",
+                "suite {}: unknown kind {k} (cargo-test, replay-list, wine-media, command, midp-rt-fresh, tool-parity, engine-order, pascal-twins)",
                 self.name
             )),
         }?;
@@ -525,6 +549,16 @@ pub fn run(
                 }),
             ),
             "engine-order" => rows.extend(engine_order(s, &r, &dir, &vars)),
+            "pascal-twins" => {
+                rows.extend(crate::j2me_twins::run(s, &r, &dir, &vars).into_iter().map(
+                    |(what, verdict, detail)| Row {
+                        suite: s.name.clone(),
+                        what,
+                        verdict,
+                        detail,
+                    },
+                ))
+            }
             _ => rows.extend(wine_media(cfg, s, &r, &dir)),
         }
         rows.extend(controls(s, &r, &dir, &vars));

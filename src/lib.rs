@@ -46,6 +46,7 @@ pub mod j2me;
 pub mod j2me_audit;
 pub mod j2me_parity;
 pub mod j2me_suite;
+pub mod j2me_twins;
 pub mod jar_info;
 pub mod land;
 pub mod machine_health;

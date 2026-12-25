@@ -1,0 +1,14 @@
+program t02bool;
+{ expect: cmp -> iconst_0/iconst_m1, and=iand, or=ior, xor=ixor, not=iconst_m1 ixor, no short-circuit }
+{ expect: version 3.x; function side result-slot 1 }
+{ expect: method side booleans 1; method R booleans 2; method R nots 2 }
+var a, b: integer; p, q: boolean;
+function side(x: integer): boolean; begin side := x > 0; end;
+begin
+  a := 1; b := 2;
+  p := (a < b) and side(a);
+  q := (a = b) or side(b);
+  p := p xor q;
+  q := not p;
+  if p and not q then a := 3 else a := 4;
+end.

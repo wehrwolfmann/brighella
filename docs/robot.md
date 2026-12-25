@@ -2634,6 +2634,58 @@ config = "~/cfg/sporeflower-first.toml"
 claim = "not-worse"
 ```
 
+* `pascal-twins`: programs of our own in Pascal (`sources`: folders of
+  `*.pas` / `*.mpsrc`, files, or `*` globs), compiled by the MIDletPascal
+  compiler of this machine (`compiler`, e.g. the 3.5 compiler built for
+  Linux; `preprocessor` expands `{$I file}` as `PP IN OUT`; `libs` is its
+  library folder, `-l` and `-p`, whose classes — `FW`, `S`, `F`, `Real`, … —
+  are put next to each program as the IDE packs them) and recognised by
+  Arlecchino's `pascal-check --json` (Arlecchino's branch `feat/midletpascal`
+  until it is merged). Each source says what it must give in `expect:`
+  comments; adding a test is dropping a small `.pas` into a source folder:
+
+  ```pascal
+  program t08twice;
+  { expect: version 3.x; function twice result-slot 1; builtin random }
+  { expect: method twice booleans 0; method R booleans 1 }
+  { mode: -m2 }
+  ```
+
+  An `expect:` comment whose first word is a check holds checks separated by
+  `;`; any other `expect:` comment (the templates a program exercises, as
+  Arlecchino's fixtures note them) is a note and only counted. The checks:
+  `version V` (`3.x`, `2.0x`); `pascal`, `not-pascal [WHY]` (WHY: a part of
+  the reason; every source must be recognised unless it says `not-pascal`);
+  `role CLASS ROLE` (`program`, `midlet`, `unit`, `record`, `runtime`,
+  `library`); `function NAME [result-slot N]`, `procedure NAME` (NAME or
+  `CLASS.NAME`, case ignored); `method NAME COUNTER N` with COUNTER one of
+  `booleans`, `nots`, `string-copies`, `element-stores`, `endless-loops` (`N+`:
+  at least N); `builtin NAME [N]` (inlined somewhere, N times). `{ mode: … }`
+  gives a source its compiler options (`-m1`, `-m2`, `-r0`) instead of the
+  suite's `mode` (default `-m1`). A unit a program `uses` is found among the
+  sources by its `unit NAME;` line and compiled first into the same folder; a
+  source with no checks is a `SKIP` and is not compiled. Every step has the
+  suite's time limit (`timeout_s`); the class files, the compiler's logs and
+  the verdict (`check.json`) of each source land in `work/NAME/` (default:
+  the suite's folder). A compile error is a `FAIL` with the compiler's first
+  error line. Its built-in controls take the first source that passed: an
+  `iinc` (javac's, never the compiler's) in place of an instruction of
+  `M.R`, and `M` moved into a package, must each be refused for that reason,
+  and its checks with the version turned to the other one must fail —
+  otherwise `BLIND`.
+
+  ```toml
+  [[suite]]
+  name = "pascal-twins"
+  kind = "pascal-twins"
+  arlecchino = "~/build/arl-pascal/target/debug/arlecchino"
+  compiler = "~/build/midletpascal/build/mpc/out/mp3CC"
+  preprocessor = "~/build/midletpascal/build/pp.sh"
+  libs = "~/build/midletpascal/mpc/Stubs"
+  sources = ["~/Projects/brighella/tests/fixtures/pascal-twins"]
+  timeout_s = 60
+  ```
+
 **Every check can fail.** A check that cannot fail proves nothing, so each
 suite carries negative controls — the same check on a spoiled input, which
 must come out FAILED, or the suite is `BLIND` (a failure):
