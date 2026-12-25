@@ -22,9 +22,10 @@ brighella path-robust --repo . --keep --work ~/build/pr-check     # keep the cop
    default and must not be awkward itself.
 2. The command (`cargo test --no-fail-fast`, or what follows `--`) runs in
    each copy, one after the other, through `heavy-run` (`--no-heavy`:
-   directly), with `CARGO_TARGET_DIR` unset so every copy builds its own.
+   directly), with `CARGO_TARGET_DIR=<copy>/target`, so every copy builds its own even
+   when the Cargo config sets `[build] target-dir`.
 3. Every libtest line `test NAME ... ok|FAILED|ignored` is keyed by its test
-   binary (`unittests src/lib.rs :: NAME`, `Doc-tests x :: …`; the path in
+   binary and its crate (`unittests src/lib.rs [CRATE] :: NAME`, `Doc-tests x :: …`; the path in
    brackets after `Running` is left out), and the runs are compared:
    * **path-dependent** — green in the plain folder, red in the awkward one;
    * **missing** — green in the plain folder, not run in the awkward one;

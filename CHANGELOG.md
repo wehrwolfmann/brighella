@@ -55,8 +55,8 @@
   `arlecchino` binary and the installed `midp-rt.jar` rebuilt from
   Arlecchino's HEAD (heavy-run; midp-rt only when its build is older than its
   sources, the `midp-rt-fresh` rule), compared by content, the old copy kept
-  as `<file>.before-<date>`, the new one put in with `install`, then the
-  suites run (`midp-rt-fresh-installed`, `game-regressions`); red puts the
+  as `<file>.before-<date>`, the new one put in with `install` through a temporary file and
+  an atomic rename, then the suites run (`midp-rt-fresh-installed`, `game-regressions`); red puts the
   old copies back and says why. A broken build replaces nothing.
 - `brighella ci-lint [--repo DIR]`: `.github/workflows/*.yml` checked with
   actionlint when it is there, else by an own minimal check (no tabs, YAML

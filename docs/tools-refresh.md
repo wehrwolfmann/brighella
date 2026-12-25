@@ -33,8 +33,10 @@ then the suites `midp-rt-fresh-installed` and `game-regressions`.
    copy whose bytes differ is replaced; when none differs the run is done
    (up to date) and no suite runs.
 4. The old copy is kept as `<file>.before-<date>` (`-2`, `-3` … when the name
-   is taken), the new one put in with `install -D -m MODE` (a new file, never
-   written in place, so a running binary is not disturbed).
+   is taken), the new one put in with `install -m MODE` into a temporary file in the
+   same folder and then an atomic rename: never written in place, so a running
+   binary is not disturbed, and an install that breaks off (a full disk)
+   leaves the old file as it was and removes its temporary file.
 5. The suites run: `brighella j2me-check --config CORPUS --suite NAME…`
    through `heavy`, output in `log_dir/suites-DATE.log`. Green — done. Red —
    every replaced copy is put back from its backup (the backup stays), and

@@ -14,8 +14,8 @@
 //! --no-fail-fast`, or the command after `--`) run in both, one after the
 //! other, through `heavy-run` (`--no-heavy`: directly). Every libtest line
 //! (`test NAME ... ok|FAILED|ignored`) is keyed by its test binary
-//! (`Running unittests src/lib.rs`, `Doc-tests x`, without the path in
-//! brackets), and the two runs compared:
+//! (`Running unittests src/lib.rs` with the crate of its executable,
+//! `Doc-tests x`, without the path in brackets), and the two runs compared:
 //!
 //! * **path-dependent** — green in the plain folder, red in the awkward one:
 //!   the finding;
@@ -54,9 +54,20 @@ pub enum Outcome {
 /// The tests of one run, keyed `binary :: test`.
 pub type Results = BTreeMap<String, Outcome>;
 
+/// The crate of a test executable `…/deps/<crate>-<hash>`: its file name
+/// without the hash (two members of a workspace both run `unittests
+/// src/lib.rs`, and the folder must stay out of the key).
+fn crate_of(exe: &str) -> Option<String> {
+    let file = exe.rsplit('/').next()?;
+    let (name, hash) = file.rsplit_once('-')?;
+    (!name.is_empty() && !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| name.to_string())
+}
+
 /// The libtest lines of a cargo test log, each keyed by the test binary it
 /// ran in. The path in brackets after `Running …` names the folder the run
-/// was in, so it is left out of the key.
+/// was in, so it is left out of the key; the crate it names stays in (see
+/// [`crate_of`]).
 pub fn parse_tests(log: &str) -> Results {
     let mut out = Results::new();
     let mut section = String::new();
@@ -64,7 +75,10 @@ pub fn parse_tests(log: &str) -> Results {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("Running ") {
             section = match rest.rfind(" (") {
-                Some(i) if rest.ends_with(')') => rest[..i].to_string(),
+                Some(i) if rest.ends_with(')') => match crate_of(&rest[i + 2..rest.len() - 1]) {
+                    Some(c) => format!("{} [{c}]", &rest[..i]),
+                    None => rest[..i].to_string(),
+                },
                 _ => rest.to_string(),
             };
             continue;
@@ -185,8 +199,9 @@ pub fn run_in(plan: &Plan, dir: &Path, log: &Path) -> Run {
             .args(&argv[1..])
             .current_dir(dir)
             // each copy builds into its own target/, so a path compiled in
-            // (env!("CARGO_MANIFEST_DIR")) is that copy's
-            .env_remove("CARGO_TARGET_DIR")
+            // (env!("CARGO_MANIFEST_DIR")) is that copy's: the variable wins
+            // over a `[build] target-dir` of the Cargo config
+            .env("CARGO_TARGET_DIR", dir.join("target"))
             .stdin(Stdio::null())
             .stdout(f)
             .stderr(err)
@@ -566,10 +581,10 @@ test src/lib.rs - f (line 3) ... ok
     fn libtest_lines_are_keyed_by_their_binary_without_the_path() {
         let r = parse_tests(LOG);
         assert_eq!(r.len(), 5);
-        assert_eq!(r["unittests src/lib.rs :: a::one"], Outcome::Ok);
-        assert_eq!(r["unittests src/lib.rs :: a::two"], Outcome::Failed);
-        assert_eq!(r["unittests src/lib.rs :: a::three"], Outcome::Ignored);
-        assert_eq!(r["tests/cli.rs :: one"], Outcome::Ok);
+        assert_eq!(r["unittests src/lib.rs [x] :: a::one"], Outcome::Ok);
+        assert_eq!(r["unittests src/lib.rs [x] :: a::two"], Outcome::Failed);
+        assert_eq!(r["unittests src/lib.rs [x] :: a::three"], Outcome::Ignored);
+        assert_eq!(r["tests/cli.rs [cli] :: one"], Outcome::Ok);
         assert_eq!(r["Doc-tests x :: src/lib.rs - f (line 3)"], Outcome::Ok);
     }
 
@@ -577,12 +592,12 @@ test src/lib.rs - f (line 3) ... ok
     fn only_green_turned_red_is_a_finding() {
         let plain = parse_tests(LOG);
         let mut odd = plain.clone();
-        odd.insert("unittests src/lib.rs :: a::one".into(), Outcome::Failed);
-        odd.remove("tests/cli.rs :: one");
+        odd.insert("unittests src/lib.rs [x] :: a::one".into(), Outcome::Failed);
+        odd.remove("tests/cli.rs [cli] :: one");
         let c = compare(&plain, &odd);
-        assert_eq!(c.path_dependent, ["unittests src/lib.rs :: a::one"]);
-        assert_eq!(c.missing, ["tests/cli.rs :: one"]);
-        assert_eq!(c.red_in_both, ["unittests src/lib.rs :: a::two"]);
+        assert_eq!(c.path_dependent, ["unittests src/lib.rs [x] :: a::one"]);
+        assert_eq!(c.missing, ["tests/cli.rs [cli] :: one"]);
+        assert_eq!(c.red_in_both, ["unittests src/lib.rs [x] :: a::two"]);
         assert_eq!(c.green, 3);
         assert_eq!(compare(&plain, &plain).path_dependent.len(), 0);
     }
@@ -627,7 +642,7 @@ test src/lib.rs - f (line 3) ... ok
         assert!(plain.dir.ends_with("plain/project"));
         assert_eq!(
             odds[0].cmp.path_dependent,
-            ["unittests src/lib.rs :: update_recordings"]
+            ["unittests src/lib.rs [p] :: update_recordings"]
         );
         assert!(odds[0]
             .run
@@ -690,6 +705,77 @@ test src/lib.rs - f (line 3) ... ok
             "unittests src/lib.rs :: tests::keeps_to_itself"
         ])])
         .is_err());
+    }
+
+    /// Codex on #60: two members of a workspace with the same test name
+    /// both run as `unittests src/lib.rs`; their results must not share a key.
+    #[test]
+    fn the_crate_of_a_test_binary_is_in_its_key() {
+        let log = "     Running unittests src/lib.rs (target/debug/deps/alpha-0123abcd)\n\
+                   test tests::same ... FAILED\n\
+                   \x20    Running unittests src/lib.rs (/home/u/odd dir/target/debug/deps/beta_two-4567ef)\n\
+                   test tests::same ... ok\n";
+        let r = parse_tests(log);
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert_eq!(
+            r["unittests src/lib.rs [alpha] :: tests::same"],
+            Outcome::Failed
+        );
+        assert_eq!(
+            r["unittests src/lib.rs [beta_two] :: tests::same"],
+            Outcome::Ok
+        );
+    }
+
+    /// Codex on #60: a `[build] target-dir` of the Cargo config would share
+    /// one target between the copies; every copy gets its own target/.
+    #[test]
+    fn every_copy_builds_into_its_own_target_whatever_the_cargo_config() {
+        let root = scratch("target-dir");
+        let repo = root.join("project");
+        write_control_crate(&repo).unwrap();
+        let dir = root.join("copy");
+        clone_into(&repo, &dir).unwrap();
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            format!(
+                "[build]\ntarget-dir = {:?}\n",
+                root.join("shared").display().to_string()
+            ),
+        )
+        .unwrap();
+        let plan = Plan {
+            repo,
+            work: root.clone(),
+            odd_names: vec![],
+            cmd: [
+                "cargo",
+                "metadata",
+                "--format-version",
+                "1",
+                "--no-deps",
+                "--offline",
+            ]
+            .map(String::from)
+            .to_vec(),
+            heavy: vec![],
+        };
+        let log = root.join("metadata.log");
+        let run = run_in(&plan, &dir, &log);
+        assert_eq!(
+            run.code,
+            Some(0),
+            "{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        let text = std::fs::read_to_string(&log).unwrap();
+        let v: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            v["target_directory"].as_str().unwrap(),
+            dir.join("target").to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

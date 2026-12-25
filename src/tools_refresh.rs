@@ -19,8 +19,9 @@
 //! 3. compares the build with every installed copy **by content**: only a
 //!    copy whose bytes differ is replaced. Nothing differs — up to date, done;
 //! 4. keeps the old copy as `<file>.before-<date>` (`-2`, `-3` … when taken)
-//!    and puts the new one in with `install -D -m MODE` (a new file, never
-//!    written in place: a running binary is not disturbed);
+//!    and puts the new one in with `install -m MODE` into a temporary file next
+//!    to it, then an atomic rename (never written in place: a running binary
+//!    is not disturbed, an install that breaks off leaves the old file);
 //! 5. runs the suites (`brighella j2me-check --config CORPUS --suite NAME…`
 //!    through `heavy`). On red every replaced copy is put back from its
 //!    backup and the run says which suite lines were red.
@@ -266,24 +267,57 @@ fn tail(log: &Path, n: usize) -> String {
         .collect()
 }
 
-/// `install -D -m MODE from to`: a new file at `to`, never written in place.
-fn install(from: &Path, to: &Path, mode: &str) -> Result<(), String> {
-    let o = Command::new("install")
-        .args(["-D", "-m", mode])
-        .arg(from)
-        .arg(to)
-        .output()
-        .map_err(|e| format!("install: {e}"))?;
-    if o.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "install {} {}: {}",
-            from.display(),
-            to.display(),
-            String::from_utf8_lossy(&o.stderr).trim()
-        ))
+#[cfg(test)]
+thread_local! {
+    /// The `install` a test puts in instead (one that breaks off midway).
+    static INSTALL: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn install_program() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = INSTALL.with(|c| c.borrow().clone()) {
+        return p;
     }
+    PathBuf::from("install")
+}
+
+/// `from` put at `to` with MODE: `install -m MODE` into a temporary file next
+/// to `to` (the same folder, the same file system), then an atomic rename. An
+/// install that breaks off (a full disk) leaves `to` as it was, and its
+/// temporary file is removed; `to` is never written in place.
+fn install(from: &Path, to: &Path, mode: &str) -> Result<(), String> {
+    let dir = to.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut name = std::ffi::OsString::from(".");
+    name.push(to.file_name().unwrap_or_default());
+    name.push(format!(".tools-refresh-{}", std::process::id()));
+    let tmp = dir.join(name);
+    let res = Command::new(install_program())
+        .args(["-m", mode])
+        .arg(from)
+        .arg(&tmp)
+        .output()
+        .map_err(|e| format!("install: {e}"))
+        .and_then(|o| {
+            if o.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "install {} {}: {}",
+                    from.display(),
+                    to.display(),
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ))
+            }
+        })
+        .and_then(|()| {
+            std::fs::rename(&tmp, to)
+                .map_err(|e| format!("rename {} → {}: {e}", tmp.display(), to.display()))
+        });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// A copy that was replaced: where it is, its backup (None — there was no
@@ -443,7 +477,7 @@ pub fn refresh(cfg: &Config, dry_run: bool, date: &str, say: &mut dyn FnMut(Stri
                 ));
             }
             say(format!(
-                "plan    install -D -m {mode} {} {}",
+                "plan    install -m {mode} {} {} (through a temporary file and rename)",
                 built.display(),
                 dest.display()
             ));
@@ -780,6 +814,33 @@ mod tests {
         assert!(out.contains("ROLLED BACK"), "{out}");
         assert_eq!(read(&f.dest), "v1\n");
         assert_eq!(read(&f.root.join("bin/tool.before-2026-12-25")), "v1\n");
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    /// Codex on #60: an install that breaks off on the file it is writing
+    /// must leave the old file byte for byte.
+    #[test]
+    fn an_install_that_breaks_off_leaves_the_old_file() {
+        let f = fixture("install-breaks");
+        let fake = f.root.join("install");
+        write_script(
+            &fake,
+            "#!/bin/sh\nfor last; do :; done\nprintf 'half' > \"$last\"\necho 'install: No space left on device' >&2\nexit 1\n",
+        );
+        INSTALL.with(|c| *c.borrow_mut() = Some(fake));
+        let (code, out) = go(&config(&f), false);
+        INSTALL.with(|c| *c.borrow_mut() = None);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("No space left on device"), "{out}");
+        assert_eq!(std::fs::read(&f.dest).unwrap(), b"v1\n");
+        let leftovers: Vec<_> = std::fs::read_dir(f.dest.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "tool" && !n.starts_with("tool.before-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert!(!read(&f.calls).contains("brighella"));
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
