@@ -37,6 +37,12 @@
   run the checks first: a failure stops the run with its reasons before any
   stand starts, warnings are printed and the run goes on; `--skip-health`
   runs anyway.
+- `j2me-check --suite`: a `cargo-test` suite runs `cargo test … --
+  --show-output`. libtest kept the output of passed tests to itself, so the
+  `SKIP:` line of a test that skipped its fixture and returned never reached
+  the log and the suite was OK: Arlecchino's determinism suite with a
+  broken javac read `OK, 2 passed, 0 skipped`. A `filter` of `--nocapture`
+  (the workaround) or `--show-output` is not doubled.
 - `[stand] vm`: `uefi = true` in a machine's description boots it with the
   OVMF firmware from a per-run copy of its variable store (`ovmf-vars.fd`
   of the machine's folder, or the firmware's empty one): installed

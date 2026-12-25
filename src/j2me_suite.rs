@@ -3,10 +3,11 @@
 //! the same way every time instead of by hand:
 //!
 //! * **cargo-test** — a named test of Arlecchino's source (`cargo test --test
-//!   TEST -- FILTER`): a fixture MIDlet run in midp-rt and in its port (the
+//!   TEST -- FILTER --show-output`): a fixture MIDlet run in midp-rt and in its port (the
 //!   length of sounds, the player events). Passes when at least one test ran
 //!   and passed and none was skipped (a skipped fixture — no Java, no midp-rt —
-//!   proves nothing).
+//!   proves nothing). `--show-output` brings a passed test's `SKIP:` line to
+//!   the log; without it libtest keeps that output to itself.
 //! * **replay-list** — recordings replayed with the midp-rt under test (a list
 //!   of `name<TAB>ticks<TAB>playthrough<TAB>jar`, as the MMAPI corpus): a change
 //!   of the runtime must leave every recording replaying. A recording that
@@ -595,6 +596,19 @@ fn ended(e: &StepEnd) -> String {
     }
 }
 
+/// The arguments after `--` of a `cargo-test` suite: the user's filter and
+/// `--show-output`. Without it libtest keeps a passed test's output to itself,
+/// so its `SKIP:` line never reaches the log and a skip passes as OK.
+/// `--nocapture` (or the flag itself) as the filter already shows it; libtest
+/// refuses a flag given twice.
+fn libtest_args(filter: Option<&str>) -> Vec<String> {
+    let mut v: Vec<String> = filter.map(str::to_string).into_iter().collect();
+    if !matches!(filter, Some("--nocapture" | "--show-output")) {
+        v.push("--show-output".into());
+    }
+    v
+}
+
 fn cargo_test(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Row {
     let src = tool(&pick(&s.source, &cfg.tools.source), ".");
     let mut argv = vec!["cargo".to_string(), "test".into()];
@@ -605,9 +619,8 @@ fn cargo_test(cfg: &Config, s: &Suite, r: &Runner, dir: &Path) -> Row {
         "lib" => argv.push("--lib".into()),
         t => argv.extend(["--test".to_string(), t.to_string()]),
     }
-    if let Some(f) = &s.filter {
-        argv.extend(["--".to_string(), f.clone()]);
-    }
+    argv.push("--".into());
+    argv.extend(libtest_args(s.filter.as_deref()));
     let mut extra = Vec::new();
     if let Some(t) = &cfg.tools.cargo_target {
         extra.push(("CARGO_TARGET_DIR", expand(t).to_string_lossy().into_owned()));
@@ -1916,6 +1929,90 @@ mod tests {
         assert!(!t.ok());
         assert!(parse_cargo_test("test result: ok. 1 passed; 0 failed\n").ok());
         assert!(!parse_cargo_test("test result: ok. 0 passed; 0 failed; 15 filtered out\n").ok());
+    }
+
+    /// A fake `cargo` that behaves like libtest: a passed test's `SKIP:` line
+    /// shows only with `--show-output`/`--nocapture`, and a flag given twice
+    /// is refused. Arlecchino's determinism suite with a broken javac passed
+    /// as `OK, 2 passed, 0 skipped` before the suite asked for the output.
+    #[test]
+    fn cargo_test_sees_the_skip_of_a_passed_test() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("cargo-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        // written aside and installed by another process: no writable fd of
+        // ours can be inherited by a parallel test's fork (ETXTBSY)
+        let src = root.join("cargo.sh");
+        std::fs::write(
+            &src,
+            "#!/bin/sh\necho \"$*\" >> \"$ARGS_LOG\"\nshow=0; seen=\n\
+             for a; do case $a in --nocapture|--show-output)\n\
+             case \" $seen \" in *\" $a \"*) echo \"error: Option '$a' given more than once\"; exit 101;; esac\n\
+             seen=\"$seen $a\"; show=1;; esac; done\n\
+             [ \"$show\" = 1 ] && [ -n \"$FAKE_SKIP\" ] && echo 'SKIP: javac missing'\n\
+             echo 'test result: ok. 2 passed; 0 failed; 0 ignored'\n",
+        )
+        .unwrap();
+        let st = std::process::Command::new("install")
+            .arg("-m")
+            .arg("755")
+            .arg(&src)
+            .arg(root.join("bin/cargo"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let dir = root.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let args_log = root.join("args.log");
+        let path = format!(
+            "{}:{}",
+            root.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = |filter: Option<&str>, skip: bool| -> Row {
+            let mut env = quiet_env(&dir);
+            env.push(("PATH".into(), path.clone()));
+            env.push(("ARGS_LOG".into(), args_log.to_string_lossy().into_owned()));
+            env.push(("FAKE_SKIP".into(), if skip { "1" } else { "" }.into()));
+            let r = Runner {
+                env,
+                timeout: Duration::from_secs(30),
+            };
+            let s = Suite {
+                name: "determinism".into(),
+                kind: "cargo-test".into(),
+                source: Some(root.to_string_lossy().into_owned()),
+                test: Some("determinism".into()),
+                filter: filter.map(str::to_string),
+                ..Suite::default()
+            };
+            cargo_test(&Config::default(), &s, &r, &dir)
+        };
+        let row = run(None, true);
+        assert_eq!(row.verdict, "FAIL", "{}", row.detail);
+        assert!(row.detail.contains("1 skipped"), "{}", row.detail);
+        let row = run(Some("frames"), true);
+        assert_eq!(row.verdict, "FAIL", "{}", row.detail);
+        // the old workaround in a corpus file is not doubled
+        let row = run(Some("--nocapture"), true);
+        assert_eq!(row.verdict, "FAIL", "{}", row.detail);
+        assert!(row.detail.contains("1 skipped"), "{}", row.detail);
+        let row = run(None, false);
+        assert_eq!(row.verdict, "OK", "{}", row.detail);
+        let log = std::fs::read_to_string(&args_log).unwrap();
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            [
+                "test --test determinism -- --show-output",
+                "test --test determinism -- frames --show-output",
+                "test --test determinism -- --nocapture",
+                "test --test determinism -- --show-output",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
