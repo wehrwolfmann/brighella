@@ -39,6 +39,11 @@ merge_requests = [
 # [gitlab.secret."invent.kde.org"]
 # service = "invent.kde.org"
 
+[staleness]
+# A PR in conflict, or quiet this many days, is checked: is the code it
+# changed still in their base branch?
+stale_days = 60
+
 [[bugzilla]]
 url = "https://bugs.winehq.org"
 # With an API key from the keyring (`secret-tool store --label=... service

@@ -75,6 +75,8 @@ pub struct Config {
     pub github: GitHub,
     pub gitlab: GitLab,
     pub bugzilla: Vec<Bugzilla>,
+    /// Whether a PR in conflict, or long quiet, is still needed.
+    pub staleness: StalenessConfig,
 }
 
 impl Default for Config {
@@ -89,6 +91,7 @@ impl Default for Config {
             github: GitHub::default(),
             gitlab: GitLab::default(),
             bugzilla: Vec::new(),
+            staleness: StalenessConfig::default(),
         }
     }
 }
@@ -282,6 +285,9 @@ pub struct Item {
     /// reported even on the first run.
     #[serde(skip)]
     pub explicit: bool,
+    /// For a PR in conflict or long quiet: is the code it changed still there?
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staleness: Option<Staleness>,
 }
 
 impl Item {
@@ -329,6 +335,7 @@ impl Item {
             base: String::new(),
             base_failing: Vec::new(),
             explicit: false,
+            staleness: None,
             odd: Vec::new(),
             changes_requested: false,
             history_cut: None,
@@ -603,6 +610,16 @@ impl Judge {
         }
         if item.changes_requested {
             look.push("changes requested in a review".into());
+        }
+        // Long quiet and its code seems gone: a person should close it, so it
+        // is not "unchanged" (in conflict it is a rebase item anyway).
+        if item.conflict.is_none()
+            && item
+                .staleness
+                .as_ref()
+                .is_some_and(|s| s.verdict == "superseded?")
+        {
+            look.push("long quiet, and the code it changed seems gone".into());
         }
         if let Some(c) = &item.conflict {
             tags.push(format!("conflict ({c})"));
@@ -1072,7 +1089,373 @@ fn fetch_github(cfg: &Config, r: &Runner, state: &State, login: &mut String) -> 
             src.errors.push(e);
         }
     }
+    check_github_staleness(cfg, r, &mut src, &now_utc());
     src
+}
+
+// ---------------------------------------------------------------- is our PR still needed
+
+/// When to ask whether a PR is still needed, and how much to read for it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StalenessConfig {
+    pub enabled: bool,
+    /// An open PR without a change for longer than this is checked too
+    /// (a conflicting one always).
+    pub stale_days: u64,
+    /// At most this many PRs checked per source and run (conflicts first).
+    pub max_prs: usize,
+    /// At most this many files of one PR read from their base branch.
+    pub max_files: usize,
+    /// A removed line shorter than this (spaces squeezed) is no marker.
+    pub min_marker_len: usize,
+}
+
+impl Default for StalenessConfig {
+    fn default() -> Self {
+        StalenessConfig {
+            enabled: true,
+            stale_days: 60,
+            max_prs: 15,
+            max_files: 20,
+            min_marker_len: 12,
+        }
+    }
+}
+
+/// A file a PR changes, with its diff.
+#[derive(Debug, Clone)]
+pub struct ChangedFile {
+    /// Its path in their base branch (the old path of a rename).
+    pub path: String,
+    /// New in the PR: nothing of theirs to look for.
+    pub added: bool,
+    pub patch: String,
+}
+
+/// Whether the code a PR changed is still in their base branch.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Staleness {
+    /// `superseded?`, `still needed` or `unclear`.
+    pub verdict: &'static str,
+    /// Files of theirs the PR changes (new files left out), and how many
+    /// of them are gone from the base branch.
+    pub files: usize,
+    pub files_gone: usize,
+    /// Lines the PR removes or replaces — or, where it only adds, the lines
+    /// it adds next to — in files still there, and how many of them the
+    /// base branch still has.
+    pub markers: usize,
+    pub markers_left: usize,
+    pub note: String,
+}
+
+impl Staleness {
+    fn unclear(note: impl Into<String>) -> Staleness {
+        Staleness {
+            verdict: "unclear",
+            files: 0,
+            files_gone: 0,
+            markers: 0,
+            markers_left: 0,
+            note: note.into(),
+        }
+    }
+
+    /// One line for the summary.
+    pub fn line(&self) -> String {
+        match self.verdict {
+            "superseded?" => format!("superseded? {}: check and close", self.note),
+            "still needed" => format!("still needed: {}: rebase", self.note),
+            _ => format!("unclear: {}", self.note),
+        }
+    }
+}
+
+fn squeeze(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A line that says nothing about the code: brackets, an import, too short.
+fn trivial(line: &str, min: usize) -> bool {
+    let l = line.trim_start();
+    l.chars().count() < min
+        || !l.chars().any(char::is_alphanumeric)
+        || [
+            "import ", "#include", "use ", "using ", "from ", "package ", "require", "//", "#",
+        ]
+        .iter()
+        .any(|p| l.starts_with(p))
+}
+
+/// The lines of a diff starting with `sign` (`-` removed, `+` added, ` `
+/// context), spaces squeezed, trivial ones left out, each once.
+fn diff_lines(patch: &str, sign: char, min: usize) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for l in patch.lines() {
+        if l.starts_with("---") || l.starts_with("+++") {
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix(sign) {
+            let m = squeeze(rest);
+            if !trivial(&m, min) && !v.contains(&m) {
+                v.push(m);
+            }
+        }
+    }
+    v
+}
+
+/// The lines a diff removes (what the PR fixes), spaces squeezed, trivial
+/// ones left out, each once.
+pub fn markers(patch: &str, min: usize) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for l in patch.lines() {
+        if l.starts_with("---") {
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix('-') {
+            let m = squeeze(rest);
+            if !trivial(&m, min) && !v.contains(&m) {
+                v.push(m);
+            }
+        }
+    }
+    v
+}
+
+/// Reads every changed file from their base branch (`read`: `Ok(None)` when
+/// it is not there) and says whether the code the PR changed is still there.
+pub fn judge_staleness(
+    files: &[ChangedFile],
+    cfg: &StalenessConfig,
+    base: &str,
+    read: &dyn Fn(&str) -> Result<Option<String>, String>,
+) -> Staleness {
+    let theirs: Vec<&ChangedFile> = files.iter().filter(|f| !f.added).collect();
+    if theirs.is_empty() {
+        return Staleness::unclear("the PR only adds files: nothing of theirs to compare");
+    }
+    let mut st = Staleness::unclear("");
+    let (mut added, mut added_there) = (0usize, 0usize);
+    let mut errors = Vec::new();
+    for f in theirs.iter().take(cfg.max_files) {
+        st.files += 1;
+        match read(&f.path) {
+            Ok(None) => st.files_gone += 1,
+            Ok(Some(content)) => {
+                let now: String = content.lines().map(squeeze).collect::<Vec<_>>().join("\n");
+                // What we fix; when the PR only adds, the lines it adds next to
+                // (the place we edit).
+                let mut ms = markers(&f.patch, cfg.min_marker_len);
+                if ms.is_empty() {
+                    ms = diff_lines(&f.patch, ' ', cfg.min_marker_len);
+                }
+                for m in ms {
+                    st.markers += 1;
+                    if now.contains(&m) {
+                        st.markers_left += 1;
+                    }
+                }
+                for a in diff_lines(&f.patch, '+', cfg.min_marker_len) {
+                    added += 1;
+                    if now.contains(&a) {
+                        added_there += 1;
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("{}: {e}", f.path)),
+        }
+    }
+    let gone = if st.files_gone > 0 {
+        format!(", {} of {} files gone", st.files_gone, st.files)
+    } else {
+        String::new()
+    };
+    let skipped = if theirs.len() > cfg.max_files {
+        format!(" (first {} of {} files read)", cfg.max_files, theirs.len())
+    } else {
+        String::new()
+    };
+    if st.files_gone == st.files {
+        st.verdict = "superseded?";
+        st.note = format!("every file we changed ({}) is gone from {base}", st.files);
+    } else if added > 0 && added_there == added {
+        st.verdict = "superseded?";
+        st.note = format!("every line we add ({added}) is already in {base}{gone}");
+    } else if st.markers_left > 0 {
+        st.verdict = "still needed";
+        st.note = format!(
+            "{} of {} lines we change or edit next to are still in {base}{gone}",
+            st.markers_left, st.markers
+        );
+    } else if st.markers > 0 && errors.is_empty() {
+        st.verdict = "superseded?";
+        st.note = format!(
+            "none of the {} lines we change or edit next to is left in {base}{gone}",
+            st.markers
+        );
+    } else if !errors.is_empty() {
+        st.note = format!("could not read {}", errors.join("; "));
+    } else {
+        st.note = format!("the PR changes no line long enough to look for{gone}");
+    }
+    st.note.push_str(&skipped);
+    st
+}
+
+/// Days since 1970 of a `YYYY-MM-DD…` stamp.
+fn day_number(stamp: &str) -> Option<i64> {
+    let y: i64 = stamp.get(0..4)?.parse().ok()?;
+    let m: i64 = stamp.get(5..7)?.parse().ok()?;
+    let d: i64 = stamp.get(8..10)?.parse().ok()?;
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Open PRs worth the question: in conflict, or quiet for `stale_days`.
+fn staleness_candidates(items: &[Item], cfg: &StalenessConfig, now: &str) -> Vec<usize> {
+    let today = day_number(now);
+    let mut v: Vec<(bool, usize)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| it.state == ItemState::Open && matches!(it.kind, "pr" | "mr"))
+        .filter_map(|(i, it)| {
+            let quiet = match (today, day_number(&it.updated_at)) {
+                (Some(t), Some(u)) => t - u > cfg.stale_days as i64,
+                _ => false,
+            };
+            (it.conflict.is_some() || quiet).then_some((it.conflict.is_none(), i))
+        })
+        .collect();
+    v.sort();
+    v.into_iter().take(cfg.max_prs).map(|(_, i)| i).collect()
+}
+
+/// `path/with spaces` → `path/with%20spaces` (slashes kept).
+fn path_enc(p: &str) -> String {
+    p.split('/').map(query_enc).collect::<Vec<_>>().join("/")
+}
+
+fn not_found(e: &str) -> bool {
+    e.contains("404") || e.contains("Not Found")
+}
+
+/// A GitHub PR's changed files (`pulls/N/files`, a page of 100 at a time).
+fn github_pr_files(
+    r: &Runner,
+    gh: &str,
+    repo: &str,
+    number: &str,
+) -> Result<Vec<ChangedFile>, String> {
+    let mut v = Vec::new();
+    for page in 1..=3 {
+        let a = r.json(
+            gh,
+            &[
+                "api".into(),
+                format!("repos/{repo}/pulls/{number}/files?per_page=100&page={page}"),
+            ],
+        )?;
+        let list = a.as_array().cloned().unwrap_or_default();
+        let full = list.len() >= 100;
+        for f in list {
+            let status = f["status"].as_str().unwrap_or("");
+            let path = match (status, f["previous_filename"].as_str()) {
+                ("renamed", Some(p)) => p.to_string(),
+                _ => s(&f, &["filename"]),
+            };
+            v.push(ChangedFile {
+                path,
+                added: status == "added",
+                patch: s(&f, &["patch"]),
+            });
+        }
+        if !full {
+            break;
+        }
+    }
+    Ok(v)
+}
+
+/// Is a GitHub PR still needed: its files against their base branch.
+fn github_staleness(cfg: &Config, r: &Runner, reference: &str, base: &str) -> Staleness {
+    let Some((repo, number)) = reference.split_once('#') else {
+        return Staleness::unclear("not a PR reference");
+    };
+    let files = match github_pr_files(r, &cfg.tools.gh, repo, number) {
+        Ok(f) => f,
+        Err(e) => return Staleness::unclear(format!("its files unreadable: {e}")),
+    };
+    let read = |path: &str| -> Result<Option<String>, String> {
+        let args = vec![
+            "api".to_string(),
+            "-H".into(),
+            "Accept: application/vnd.github.raw".into(),
+            format!(
+                "repos/{repo}/contents/{}?ref={}",
+                path_enc(path),
+                query_enc(base)
+            ),
+        ];
+        // No retry: a missing file is an answer, not a failure.
+        match run_once(&cfg.tools.gh, &args, r.timeout, &Hand::default()) {
+            Ok(c) => Ok(Some(c)),
+            Err(e) if not_found(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    judge_staleness(&files, &cfg.staleness, base, &read)
+}
+
+fn check_github_staleness(cfg: &Config, r: &Runner, src: &mut Source, now: &str) {
+    if !cfg.staleness.enabled {
+        return;
+    }
+    for i in staleness_candidates(&src.items, &cfg.staleness, now) {
+        let it = &src.items[i];
+        let st = github_staleness(cfg, r, &it.reference, &it.base);
+        src.items[i].staleness = Some(st);
+    }
+}
+
+/// `--staleness OWNER/REPO#N`: the check for one GitHub PR, open or not.
+fn staleness_of_one(cfg: &Config, reference: &str) -> i32 {
+    let r = Runner {
+        timeout: Duration::from_secs(cfg.timeout_s.max(1)),
+        retry_delay: Duration::from_secs(cfg.retry_delay_s),
+    };
+    let Some((repo, number)) = reference.split_once('#') else {
+        eprintln!("upstream-status: --staleness takes OWNER/REPO#N");
+        return 2;
+    };
+    let base = match r.run(
+        &cfg.tools.gh,
+        &[
+            "api".into(),
+            format!("repos/{repo}/pulls/{number}"),
+            "--jq".into(),
+            ".base.ref".into(),
+        ],
+    ) {
+        Ok(b) => b.trim().to_string(),
+        Err(e) => {
+            eprintln!("upstream-status: {e}");
+            return 1;
+        }
+    };
+    let st = github_staleness(cfg, &r, reference, &base);
+    println!("{reference}: {}", st.line());
+    println!(
+        "  files {} (gone {}), lines we changed {} (still there {})",
+        st.files, st.files_gone, st.markers, st.markers_left
+    );
+    0
 }
 
 // ---------------------------------------------------------------- GitLab
@@ -1264,6 +1647,8 @@ fn fetch_gitlab_host(
             Err(e) => src.unreadable.push(format!("{project}!{iid}: {e}")),
         }
     }
+    let mut checked_stale = 0;
+    let today = now_utc();
     let mut seen = HashSet::new();
     for (m, is_explicit) in raw {
         let Some(mut it) = gitlab_item(host, &m) else {
@@ -1332,6 +1717,51 @@ fn fetch_gitlab_host(
                         .odd
                         .push(format!("the base branch pipeline unreadable: {e}")),
                 }
+            }
+            // In conflict or long quiet: is the code it changed still there?
+            if it.state == ItemState::Open
+                && cfg.staleness.enabled
+                && checked_stale < cfg.staleness.max_prs
+                && !staleness_candidates(std::slice::from_ref(&it), &cfg.staleness, &today)
+                    .is_empty()
+            {
+                checked_stale += 1;
+                it.staleness = Some(
+                    match glab(format!("projects/{pid}/merge_requests/{iid}/changes")) {
+                        Ok(c) => {
+                            let files: Vec<ChangedFile> = c["changes"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|x| ChangedFile {
+                                    path: s(x, &["old_path"]),
+                                    added: x["new_file"].as_bool() == Some(true),
+                                    patch: s(x, &["diff"]),
+                                })
+                                .collect();
+                            let base = it.base.clone();
+                            let read = |path: &str| -> Result<Option<String>, String> {
+                                let args = vec![
+                                    "api".to_string(),
+                                    "--hostname".into(),
+                                    host.into(),
+                                    format!(
+                                        "projects/{pid}/repository/files/{}/raw?ref={}",
+                                        enc(path),
+                                        query_enc(&base)
+                                    ),
+                                ];
+                                match run_once(&cfg.tools.glab, &args, r.timeout, &hand) {
+                                    Ok(c) => Ok(Some(c)),
+                                    Err(e) if not_found(&e) => Ok(None),
+                                    Err(e) => Err(e),
+                                }
+                            };
+                            judge_staleness(&files, &cfg.staleness, &it.base, &read)
+                        }
+                        Err(e) => Staleness::unclear(format!("its changes unreadable: {e}")),
+                    },
+                );
             }
         }
         src.items.push(it);
@@ -1906,6 +2336,9 @@ pub fn render_text(r: &Report, all: bool) -> String {
         if !below.is_empty() {
             l.push_str(&format!("\n    {below}"));
         }
+        if let Some(st) = &e.item.staleness {
+            l.push_str(&format!("\n    {}", st.line()));
+        }
         l.push_str(&format!("\n    {}\n", e.item.url));
         l
     };
@@ -2090,12 +2523,13 @@ pub fn fetch_all(cfg: &Config, state: &State) -> (String, Vec<Source>) {
     (login, sources)
 }
 
-const USAGE: &str = "usage: brighella upstream-status [--config FILE] [--since-state FILE] [--json] [--all] [--no-save]";
+const USAGE: &str = "usage: brighella upstream-status [--config FILE] [--since-state FILE] [--json] [--all] [--no-save]\n       brighella upstream-status [--config FILE] --staleness OWNER/REPO#N";
 
 pub fn main(args: &[String]) -> i32 {
     let mut config: Option<PathBuf> = None;
     let mut state_path = default_state();
     let (mut json, mut all, mut save) = (false, false, true);
+    let mut one_pr: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -2121,6 +2555,13 @@ pub fn main(args: &[String]) -> i32 {
             "--json" => json = true,
             "--all" => all = true,
             "--no-save" => save = false,
+            "--staleness" => match value() {
+                Some(v) => one_pr = Some(v),
+                None => {
+                    eprintln!("upstream-status: --staleness needs OWNER/REPO#N\n{USAGE}");
+                    return 2;
+                }
+            },
             "-h" | "--help" => {
                 eprintln!("{USAGE}\n(see docs/robot.md, \"Our pull requests elsewhere\")");
                 return 0;
@@ -2155,6 +2596,9 @@ pub fn main(args: &[String]) -> i32 {
             }
         }
     };
+    if let Some(pr) = one_pr {
+        return staleness_of_one(&cfg, &pr);
+    }
     let old = match State::load(&state_path) {
         Ok(s) => s,
         Err(e) => {
@@ -3019,5 +3463,200 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("GLTOKEN"));
+    }
+
+    fn changed(path: &str, added: bool, patch: &str) -> ChangedFile {
+        ChangedFile {
+            path: path.into(),
+            added,
+            patch: patch.into(),
+        }
+    }
+
+    const ZIG_PATCH: &str = "@@ -10,3 +10,3 @@\n-    try out.print(translations._(\"package(s)\"), .{});\n+    try out.print(translations.n_(\"package\", \"packages\", n), .{n});\n }\n";
+
+    fn reader(files: &[(&str, &str)]) -> impl Fn(&str) -> Result<Option<String>, String> {
+        let map: BTreeMap<String, String> = files
+            .iter()
+            .map(|(p, c)| (p.to_string(), c.to_string()))
+            .collect();
+        move |p: &str| Ok(map.get(p).cloned())
+    }
+
+    #[test]
+    fn markers_are_the_lines_we_changed_not_trivia() {
+        let p = "--- a/x\n+++ b/x\n-}\n-#include <QMessageBox>\n-    QMessageBox::warning(this, tr(\"Error\"), msg);\n-    QMessageBox::warning(this, tr(\"Error\"), msg);\n-  a = b;\n+new\n";
+        assert_eq!(
+            markers(p, 12),
+            vec!["QMessageBox::warning(this, tr(\"Error\"), msg);".to_string()]
+        );
+    }
+
+    #[test]
+    fn superseded_still_needed_and_partial() {
+        let cfg = StalenessConfig::default();
+        // As CachyOS/packageinstaller: rewritten, our files are gone.
+        let files = vec![
+            changed(
+                "src/mainwindow.cpp",
+                false,
+                "-    QMessageBox::critical(this, tr(\"Error\"), text);\n",
+            ),
+            changed(
+                "lang/packageinstaller_ru.ts",
+                false,
+                "-        <translation type=\"unfinished\"></translation>\n",
+            ),
+        ];
+        let st = judge_staleness(&files, &cfg, "develop", &reader(&[]));
+        assert_eq!((st.verdict, st.files, st.files_gone), ("superseded?", 2, 2));
+        assert!(st
+            .line()
+            .starts_with("superseded? every file we changed (2) is gone from develop"));
+        // As Shelly-ALPM: the line we fix is still there, indented otherwise.
+        let files = vec![changed("src/plan.zig", false, ZIG_PATCH)];
+        let now =
+            "fn plan() void {\n        try out.print(translations._(\"package(s)\"),   .{});\n}\n";
+        let st = judge_staleness(
+            &files,
+            &cfg,
+            "development",
+            &reader(&[("src/plan.zig", now)]),
+        );
+        assert_eq!(
+            (st.verdict, st.markers, st.markers_left),
+            ("still needed", 1, 1)
+        );
+        assert_eq!(
+            st.line(),
+            "still needed: 1 of 1 lines we change or edit next to are still in development: rebase"
+        );
+        // The file is there but the line is not: rewritten in place.
+        let st = judge_staleness(
+            &files,
+            &cfg,
+            "development",
+            &reader(&[("src/plan.zig", "try out.print(fmt.packages(n));\n")]),
+        );
+        assert_eq!(st.verdict, "superseded?");
+        // Partial: one file gone, the other still has our line.
+        let both = vec![files[0].clone(), changed("src/old.zig", false, ZIG_PATCH)];
+        let st = judge_staleness(
+            &both,
+            &cfg,
+            "development",
+            &reader(&[("src/plan.zig", now)]),
+        );
+        assert_eq!(st.verdict, "still needed");
+        assert!(st.note.ends_with(", 1 of 2 files gone"), "{}", st.note);
+        // Only new files: nothing to compare; an unreadable file: unclear.
+        let st = judge_staleness(&[changed("new.rs", true, "+x")], &cfg, "main", &reader(&[]));
+        assert_eq!(st.verdict, "unclear");
+        let err = |_: &str| -> Result<Option<String>, String> { Err("HTTP 502".into()) };
+        let st = judge_staleness(&files, &cfg, "main", &err);
+        assert_eq!(st.verdict, "unclear");
+        assert!(st.note.contains("HTTP 502"));
+    }
+
+    #[test]
+    fn days_and_candidates() {
+        assert_eq!(day_number("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(day_number("2026-12-25"), Some(20_812));
+        let mut quiet = pr("o/r#1");
+        quiet.updated_at = "2026-09-01T00:00:00Z".into();
+        let mut fresh = pr("o/r#2");
+        fresh.updated_at = "2026-12-20T00:00:00Z".into();
+        let mut conflict = pr("o/r#3");
+        conflict.conflict = Some("DIRTY".into());
+        let items = vec![quiet, fresh, conflict];
+        let c = staleness_candidates(&items, &StalenessConfig::default(), "2026-12-25T00:00:00Z");
+        assert_eq!(c, vec![2, 0], "conflicts first, then the quiet one");
+    }
+
+    #[test]
+    fn a_conflicting_github_pr_is_checked_against_its_base() {
+        let f = Fake::new("stale-gh");
+        let open = f.page("open.json", &[GH_PR_CONFLICT]);
+        let files = f.file(
+            "files.json",
+            &serde_json::json!([
+                {"filename": "src/plan.zig", "status": "modified", "patch": ZIG_PATCH},
+                {"filename": "src/gone.cpp", "status": "modified", "patch": "-    a_long_enough_line_of_code();\n"},
+                {"filename": "src/new.zig", "status": "added", "patch": "+x"}
+            ])
+            .to_string(),
+        );
+        let plan = f.file(
+            "plan.zig",
+            "    try out.print(translations._(\"package(s)\"), .{});\n",
+        );
+        let gh = f.script(
+            "gh",
+            &format!(
+                "case \"$*\" in\n  'api user'*) echo me ;;\n  *is:open*) cat '{open}' ;;\n  *pulls/1524/files*) cat '{files}' ;;\n  *contents/src/plan.zig?ref=master*) cat '{plan}' ;;\n  *contents/*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;\n  *) exit 1 ;;\nesac"
+            ),
+        );
+        let cfg = f.config(&gh, "false", "false", "");
+        let (r, _, text) = run(&cfg, &State::default());
+        let e = r
+            .entries
+            .iter()
+            .find(|e| e.item.reference == "linuxdeepin/treeland#1524")
+            .expect(&text);
+        let st = e.item.staleness.as_ref().expect("checked");
+        assert_eq!(
+            (st.verdict, st.files, st.files_gone),
+            ("still needed", 2, 1),
+            "{text}"
+        );
+        assert!(
+            text.contains("still needed: 1 of 1 lines we change or edit next to are still in master, 1 of 2 files gone: rebase"),
+            "{text}"
+        );
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("\"verdict\":\"still needed\""), "{json}");
+    }
+
+    #[test]
+    fn a_pr_that_only_adds_is_judged_by_its_place_and_its_lines() {
+        let cfg = StalenessConfig::default();
+        let patch = "@@ -138,4 +138,5 @@\n     QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);\n #endif\n+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);\n     QApplication::setOrganizationName(\"cachyos\");\n";
+        let files = vec![changed("src/main.cpp", false, patch)];
+        // The place is there, our line is not: still needed.
+        let old = "QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);\n#endif\nQApplication::setOrganizationName(\"cachyos\");\n";
+        let st = judge_staleness(&files, &cfg, "develop", &reader(&[("src/main.cpp", old)]));
+        assert_eq!(
+            (st.verdict, st.markers, st.markers_left),
+            ("still needed", 2, 2)
+        );
+        // The place is gone (main.cpp rewritten): superseded?
+        let qml = "int main() { QQmlApplicationEngine engine; return app.exec(); }\n";
+        let st = judge_staleness(&files, &cfg, "develop", &reader(&[("src/main.cpp", qml)]));
+        assert_eq!(st.verdict, "superseded?");
+        // Our line is already in (someone did it another way round): superseded?
+        let done = format!("{old}QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);\n");
+        let st = judge_staleness(&files, &cfg, "develop", &reader(&[("src/main.cpp", &done)]));
+        assert_eq!(st.verdict, "superseded?");
+        assert!(st
+            .note
+            .starts_with("every line we add (1) is already in develop"));
+    }
+
+    #[test]
+    fn a_quiet_superseded_pr_needs_a_look_not_unchanged() {
+        let j = judge();
+        let mut it = pr("o/r#20");
+        it.staleness = Some(Staleness {
+            verdict: "superseded?",
+            files: 2,
+            files_gone: 2,
+            markers: 0,
+            markers_left: 0,
+            note: "every file we changed (2) is gone from main".into(),
+        });
+        let v = j.classify(&it, None, None).unwrap();
+        assert_eq!(v.group, Group::Look);
+        it.staleness.as_mut().unwrap().verdict = "still needed";
+        assert_eq!(j.classify(&it, None, None).unwrap().group, Group::Unchanged);
     }
 }

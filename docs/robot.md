@@ -2716,6 +2716,33 @@ line. The last line accounts for every item checked:
 checked 98 items: 9 need action, 3 need a look, 81 unchanged, 0 failed to load, 2 merged/closed, 3 red only as their base
 ```
 
+### Is our PR still needed: `superseded?`, `still needed`, `unclear`
+
+A PR in conflict, or without a change for `[staleness] stale_days` (60), is
+checked against their base branch — a hint, nothing is closed:
+
+* its files (GitHub `pulls/N/files`, GitLab `merge_requests/N/changes`):
+  which of those it changes (not adds) are still in the base branch
+  (`contents/PATH?ref=BASE`, `repository/files/PATH/raw?ref=BASE`);
+* its markers: the lines it removes or replaces — what we fix — or, where it
+  only adds, the lines it adds next to (the place we edit); trivial lines
+  (brackets, imports, comments, shorter than `min_marker_len`, 12) are left
+  out; spaces are squeezed on both sides before the substring search. A
+  file that is gone is not searched for elsewhere.
+
+The verdict, under the item:
+
+* `superseded? … check and close` — every file we changed is gone, every
+  line we add is already there, or none of the markers is left;
+* `still needed: N of M lines … are still in BASE: rebase` — the problem
+  is where it was;
+* `unclear: …` — nothing to compare, or a file could not be read.
+
+A long-quiet PR (not in conflict) that is `superseded?` goes to "needs a
+look". At most `max_prs` (15) PRs per source and run are checked, conflicts
+first, and `max_files` (20) files of each. One PR, open or closed:
+`<robot> upstream-status --staleness OWNER/REPO#N`.
+
 ### Keys from the keyring: `secret = { … }`
 
 A source that needs a key takes it from the desktop keyring (the Secret

@@ -40,7 +40,11 @@
   unchanged. The last line accounts for every item checked. Keys come
   from the keyring (`secret = { service = "…" }`, `src/secret.rs`): with
   one, Bugzilla finds our bugs by itself (reporter, CC, commented); the key
-  and our login never reach a child's arguments, the report or an error. A state file
+  and our login never reach a child's arguments, the report or an error.
+  A PR in conflict or long quiet gets a hint whether it is still needed
+  (`superseded?`, `still needed`, `unclear`): are the files it changes and
+  the lines it fixes still in their base branch; `--staleness OWNER/REPO#N`
+  checks one. A state file
   remembers the last look; a failing or hanging source is named and the
   others still report. `--json` for scripts.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
