@@ -680,6 +680,26 @@ in stdout + stderr; a command still running then is stopped (its process
 group) and fails. The output goes to `NN-<step>-stand-run.txt`. A live run
 skips it; a VM stand uses `guest_run`.
 
+## A window without AT-SPI: `[stand] x_class`
+
+```toml
+[stand]
+x_class = "org.vui.interaction"      # the WM_CLASS (instance or class) of the window
+
+[[step]]
+do = "stand_run"
+command = "xprop -len 2000000 -name 'vui interaction' _NET_WM_ICON"
+contains = ["Icon (16 x 16)", "Icon (256 x 256)"]
+lacks = ["no such atom"]
+```
+
+A window whose toolkit has no accessibility bridge yet (a Vulkan UI) never
+appears on the accessibility bus. With `x_class` the plain stand waits up to
+60 s for a viewable X window of that `WM_CLASS` instead, and the scenario may
+only use the steps that do not read the tree: `stand_run`, `fetch`, `file`,
+`desktop_entry`, `sleep`, `note` — what the window sets on the X server is
+read with `xprop` in `stand_run`. Not with `desktop`, `session` or `vm`.
+
 ## A web page without a window: `fetch`
 
 ```toml
