@@ -22,7 +22,7 @@ What it finds:
 | kind | where |
 |---|---|
 | `conflict-marker` | any tracked text file: a line starting `<<<<<<<`, `\|\|\|\|\|\|\|` or `>>>>>>>`, and a line `=======` after an opening marker (alone it is a Markdown heading underline) |
-| `repeated-line` | a line again in its paragraph (`CHANGELOG.md`, `README.md`, `CONTRIBUTING.md`, `docs/**/*.md`, outside code fences), or again in a `//!` header of a Rust file |
+| `repeated-line` | a line again in its paragraph (`CHANGELOG.md`, `README.md`, `CONTRIBUTING.md`, `docs/**/*.md`, outside code: ``` and ~~~ fences indented 3 columns at most, and indented code blocks, as CommonMark has them), or again in a `//!` header of a Rust file |
 | `repeated-paragraph` | a paragraph or a list item again anywhere in the same Markdown file or `//!` header |
 | `mod-repeat`, `mod-order` | the `mod NAME;` list of `src/lib.rs`: a name twice, or out of the alphabet within its group (a blank line or a comment starts a new group, attributes such as `#[cfg(test)]` do not) |
 | `command-repeat`, `command-order` | the table of `src/commands.rs` |

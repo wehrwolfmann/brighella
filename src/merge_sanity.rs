@@ -5,7 +5,7 @@
 //!   `=======` line after an opening marker), in any tracked text file;
 //! * a line repeated in a paragraph, or a paragraph or list item repeated in
 //!   the file, in `CHANGELOG.md`, `README.md`, `CONTRIBUTING.md` and
-//!   `docs/**/*.md` (outside code fences);
+//!   `docs/**/*.md` (outside code: fences and indented code blocks, as in CommonMark);
 //! * a line or a paragraph repeated in the `//!` header of a Rust file — the
 //!   case of 25.12.2026, when a union of both sides left the line about
 //!   [`upstream_status`](crate::upstream_status) («requests and bugs in
@@ -204,34 +204,83 @@ fn prose(path: &str, lines: &[(usize, &str)], whole_block: bool) -> Vec<Finding>
     out
 }
 
+/// The indentation of a line in columns (a tab to the next multiple of 4).
+fn indent(l: &str) -> usize {
+    let mut col = 0;
+    for c in l.chars() {
+        match c {
+            ' ' => col += 1,
+            '\t' => col += 4 - col % 4,
+            _ => break,
+        }
+    }
+    col
+}
+
 /// A code fence line: its character (`` ` `` or `~`) and length (3 or more).
-fn fence_of(l: &str) -> Option<(char, usize)> {
+/// Outside a list it is indented 3 columns at most (CommonMark: 4 make it
+/// indented code); in a list it follows the item's own indentation.
+fn fence_of(l: &str, in_list: bool) -> Option<(char, usize)> {
+    if !in_list && indent(l) > 3 {
+        return None;
+    }
     let t = l.trim_start();
     let c = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let n = t.chars().take_while(|x| *x == c).count();
     (n >= 3).then_some((c, n))
 }
 
-/// The prose of a Markdown file outside its code fences (``` and ~~~; a
-/// fence closes with its own character, at least as long, and nothing else).
+/// A list item's start: `- `, `* `, `+ `, `1. `, `1) `.
+fn is_list_item(t: &str) -> bool {
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
+        return true;
+    }
+    let digits = t.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "))
+}
+
+/// The prose of a Markdown file outside its code: fences (``` and ~~~,
+/// closed by their own character at least as long, with nothing after it)
+/// and indented code blocks (4 columns or more after a blank line, outside
+/// a list).
 pub fn markdown(path: &str, text: &str) -> Vec<Finding> {
     let mut lines = Vec::new();
     let mut fence: Option<(char, usize)> = None;
+    let (mut in_list, mut prev_blank, mut in_code) = (false, true, false);
     for (i, l) in text.lines().enumerate() {
-        if let Some((c, n)) = fence_of(l) {
-            match fence {
-                None => fence = Some((c, n)),
-                Some((open, len)) if c == open && n >= len && l.trim()[n..].is_empty() => {
-                    fence = None
+        let blank = l.trim().is_empty();
+        if let Some((open, len)) = fence {
+            if let Some((c, n)) = fence_of(l, in_list) {
+                if c == open && n >= len && l.trim()[n..].is_empty() {
+                    fence = None;
                 }
-                Some(_) => {}
             }
             lines.push((i + 1, ""));
             continue;
         }
+        if let Some(f) = fence_of(l, in_list) {
+            fence = Some(f);
+            (prev_blank, in_code) = (false, false);
+            lines.push((i + 1, ""));
+            continue;
+        }
+        if !blank && !in_list && indent(l) >= 4 && (prev_blank || in_code) {
+            (prev_blank, in_code) = (false, true);
+            lines.push((i + 1, ""));
+            continue;
+        }
+        if !blank {
+            in_code = false;
+            if indent(l) <= 3 && is_list_item(l.trim_start()) {
+                in_list = true;
+            } else if indent(l) == 0 {
+                in_list = false;
+            }
+        }
+        prev_blank = blank;
         // A heading is a separator: two sections may have the same one.
         let heading = l.trim_start().starts_with('#');
-        lines.push((i + 1, if fence.is_some() || heading { "" } else { l }));
+        lines.push((i + 1, if blank || heading { "" } else { l }));
     }
     prose(path, &lines, false)
 }
@@ -614,6 +663,27 @@ mod tests {
             kinds(&check_file("docs/a.md", &mixed)),
             [(9, "repeated-line")]
         );
+        // CommonMark: a fence indented 4 spaces or more (outside a list) is
+        // indented code, not a fence, so the lines between are prose.
+        let deep = format!("Intro.\n\n    ```\n\n{line}\n{line}\n\n    ```\n");
+        assert_eq!(
+            kinds(&check_file("docs/a.md", &deep)),
+            [(6, "repeated-line")]
+        );
+        // An indented code block (after a blank line, outside a list) is code.
+        let code = format!("Intro.\n\n    {line}\n    {line}\n\nAfter.\n");
+        assert!(check_file("docs/a.md", &code).is_empty());
+        let tab = format!("Intro.\n\n\t{line}\n\t{line}\n");
+        assert!(check_file("docs/a.md", &tab).is_empty());
+        // In a list, an indented paragraph is the item's text, and a fence
+        // nested under it still is a fence.
+        let item = format!("- item\n\n    {line}\n    {line}\n");
+        assert_eq!(
+            kinds(&check_file("docs/a.md", &item)),
+            [(4, "repeated-line")]
+        );
+        let nested = format!("- a\n  - b\n\n      ```\n      {line}\n      {line}\n      ```\n");
+        assert!(check_file("docs/a.md", &nested).is_empty());
         // Two sections with the same heading (notes of two days) are no repeat.
         let h = "### Checked (2026-06-11, the daemon 0.1.8 alive, Razer Vortex renders)";
         let text = format!("{h}\n\n- one\n\n{h}\n\n- two\n");
