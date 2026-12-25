@@ -32,9 +32,11 @@
   heavy jobs: cargo, rustc, linkers, javac, qemu), marked `WARN` / `HOT` past
   the limits. HOT for two samples in a row adds a `HOT for N min` line with
   the five processes that took the most CPU since the previous sample.
+  `--crit-temp 95`: a sample at or above it is marked `HOT CRIT` and gets a
+  `CRIT: top processes` line at once, without waiting for a second sample.
   `load-watch summary FILE` summarises a log, old lines included: peak
   temperature and load with their times, minutes at or above warn and hot,
-  averages, the longest hot stretch.
+  averages, the longest hot stretch, the CRIT samples with their times.
 - `brighella machine-health [--json] [--strict]`: is this machine fit for a
   run — the running kernel has its modules (`/usr/lib/modules/$(uname -r)`;
   a kernel update had taken them away and an NTFS disk would not mount), a

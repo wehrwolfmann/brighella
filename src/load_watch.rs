@@ -16,7 +16,9 @@
 //! at or above `--hot-temp` (92 °C) `HOT`. When HOT holds for two samples
 //! in a row, a line names the five processes that took the most CPU since
 //! the previous sample (their command cut to 100 characters); while it stays
-//! hot, that line is repeated every [`HOT_REPEAT`] samples.
+//! hot, that line is repeated every [`HOT_REPEAT`] samples. At or above
+//! `--crit-temp` (95 °C) the line is marked `HOT CRIT` and a `CRIT: top
+//! processes` line follows at once, without waiting for a second sample.
 //!
 //! No sensor (no k10temp, zenpower, coretemp in hwmon) is `temp=unknown`,
 //! never 0: a summary must not take a missing sensor for a cool CPU.
@@ -33,8 +35,8 @@ use std::path::PathBuf;
 use crate::agents::{cpu_temp, machine, Roots};
 
 const USAGE: &str = "usage: brighella load-watch [--every SECONDS] [--log FILE] \
-[--warn-temp C] [--hot-temp C] [--once] [--json]\n       \
-brighella load-watch summary FILE [--warn-temp C] [--hot-temp C] [--json]";
+[--warn-temp C] [--hot-temp C] [--crit-temp C] [--once] [--json]\n       \
+brighella load-watch summary FILE [--warn-temp C] [--hot-temp C] [--crit-temp C] [--json]";
 
 /// While HOT holds, the top-processes line comes again every this many samples.
 pub const HOT_REPEAT: u32 = 5;
@@ -52,12 +54,40 @@ pub enum Mark {
     Ok,
     Warn,
     Hot,
+    /// At or above the critical limit (HOT too).
+    Crit,
 }
 
-pub fn mark(temp_c: Option<f64>, warn: f64, hot: f64) -> Mark {
+impl Mark {
+    /// HOT or worse.
+    pub fn hot(self) -> bool {
+        matches!(self, Mark::Hot | Mark::Crit)
+    }
+}
+
+/// The temperature limits, °C.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    pub warn: f64,
+    pub hot: f64,
+    pub crit: f64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            warn: 88.0,
+            hot: 92.0,
+            crit: 95.0,
+        }
+    }
+}
+
+pub fn mark(temp_c: Option<f64>, l: &Limits) -> Mark {
     match temp_c {
-        Some(t) if t >= hot => Mark::Hot,
-        Some(t) if t >= warn => Mark::Warn,
+        Some(t) if t >= l.crit => Mark::Crit,
+        Some(t) if t >= l.hot => Mark::Hot,
+        Some(t) if t >= l.warn => Mark::Warn,
         _ => Mark::Ok,
     }
 }
@@ -102,6 +132,7 @@ impl Sample {
             Mark::Ok => {}
             Mark::Warn => s += " WARN",
             Mark::Hot => s += " HOT",
+            Mark::Crit => s += " HOT CRIT",
         }
         s
     }
@@ -182,7 +213,7 @@ pub fn local_hm() -> String {
     }
 }
 
-pub fn sample(roots: &Roots, procs: &[ProcTime], time: String, warn: f64, hot: f64) -> Sample {
+pub fn sample(roots: &Roots, procs: &[ProcTime], time: String, l: &Limits) -> Sample {
     let m = machine(roots);
     let temp = cpu_temp(roots);
     let temp_c = temp.as_ref().map(|t| t.0);
@@ -193,7 +224,7 @@ pub fn sample(roots: &Roots, procs: &[ProcTime], time: String, warn: f64, hot: f
         temp_sensor: temp.map(|t| t.1),
         mem_available_mib: m.mem_available_mib,
         heavy: count_heavy(procs),
-        mark: mark(temp_c, warn, hot),
+        mark: mark(temp_c, l),
     }
 }
 
@@ -212,7 +243,7 @@ impl HotStreak {
     /// top-processes line is due: at the second HOT sample in a row, then
     /// every [`HOT_REPEAT`] samples while it holds.
     pub fn push(&mut self, mark: Mark, every_s: u64) -> Option<u64> {
-        if mark != Mark::Hot {
+        if !mark.hot() {
             self.samples = 0;
             return None;
         }
@@ -220,6 +251,26 @@ impl HotStreak {
         let due = self.samples >= 2 && (self.samples - 2) % HOT_REPEAT == 0;
         due.then(|| (u64::from(self.samples - 1) * every_s).div_ceil(60))
     }
+
+    /// The next sample: a CRIT sample reports at once (every such sample);
+    /// otherwise as [`HotStreak::push`].
+    pub fn report(&mut self, mark: Mark, every_s: u64) -> Option<Report> {
+        let hot = self.push(mark, every_s);
+        if mark == Mark::Crit {
+            Some(Report::Crit)
+        } else {
+            hot.map(Report::Hot)
+        }
+    }
+}
+
+/// A line about who heats the CPU, when one is due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Report {
+    /// At or above the critical limit.
+    Crit,
+    /// HOT that holds, for so many minutes.
+    Hot(u64),
 }
 
 /// A process that took CPU since the previous sample.
@@ -283,6 +334,14 @@ fn command_of(roots: &Roots, pid: u32, comm: &str) -> String {
 }
 
 pub fn hot_line(time: &str, minutes: u64, top: &[Top]) -> String {
+    report_line(time, &format!("HOT for {minutes} min"), top)
+}
+
+pub fn crit_line(time: &str, top: &[Top]) -> String {
+    report_line(time, "CRIT", top)
+}
+
+fn report_line(time: &str, head: &str, top: &[Top]) -> String {
     let list: Vec<String> = top
         .iter()
         .map(|t| format!("{:.0}% {}", t.cpu_percent, t.command))
@@ -292,7 +351,7 @@ pub fn hot_line(time: &str, minutes: u64, top: &[Top]) -> String {
     } else {
         list.join("; ")
     };
-    format!("{time} HOT for {minutes} min: top processes: {list}")
+    format!("{time} {head}: top processes: {list}")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -367,6 +426,7 @@ pub struct Summary {
     pub step_min: u32,
     pub warn_temp_c: f64,
     pub hot_temp_c: f64,
+    pub crit_temp_c: f64,
     pub peak_temp: Option<Peak>,
     pub peak_load: Option<Peak>,
     pub avg_temp_c: Option<f64>,
@@ -379,9 +439,13 @@ pub struct Summary {
     pub longest_hot_from: Option<String>,
     pub temp_unknown: usize,
     pub hot_reports: usize,
+    /// Samples at or above the critical limit, and their times.
+    pub crit_samples: usize,
+    pub crit_times: Vec<String>,
 }
 
-pub fn summarize(text: &str, warn: f64, hot: f64) -> Summary {
+pub fn summarize(text: &str, l: &Limits) -> Summary {
+    let (warn, hot, crit) = (l.warn, l.hot, l.crit);
     let points: Vec<LogPoint> = text.lines().filter_map(parse_line).collect();
     let hot_reports = text.lines().filter(|l| l.contains(" HOT for ")).count();
     // Gaps between samples, across midnight too.
@@ -420,6 +484,11 @@ pub fn summarize(text: &str, warn: f64, hot: f64) -> Summary {
         .iter()
         .filter(|p| p.temp_c.is_some_and(|t| t >= hot))
         .count() as u32;
+    let crit_times: Vec<String> = points
+        .iter()
+        .filter(|p| p.temp_c.is_some_and(|t| t >= crit))
+        .map(|p| p.time.clone())
+        .collect();
     let (mut run, mut longest, mut from, mut run_from) = (0u32, 0u32, None, None);
     for p in &points {
         if p.temp_c.is_some_and(|t| t >= hot) {
@@ -442,6 +511,7 @@ pub fn summarize(text: &str, warn: f64, hot: f64) -> Summary {
         step_min: step,
         warn_temp_c: warn,
         hot_temp_c: hot,
+        crit_temp_c: crit,
         peak_temp: best(&temps),
         peak_load: best(&loads),
         avg_temp_c: avg(&temps),
@@ -452,6 +522,8 @@ pub fn summarize(text: &str, warn: f64, hot: f64) -> Summary {
         longest_hot_from: from,
         temp_unknown: points.iter().filter(|p| p.temp_c.is_none()).count(),
         hot_reports,
+        crit_samples: crit_times.len(),
+        crit_times,
     }
 }
 
@@ -500,6 +572,14 @@ pub fn render_summary(s: &Summary) -> String {
         );
     }
     o += "\n";
+    if s.crit_samples > 0 {
+        o += &format!(
+            "  at or above crit  {} samples (≥ {} °C) at {}\n",
+            s.crit_samples,
+            s.crit_temp_c,
+            s.crit_times.join(", ")
+        );
+    }
     if s.temp_unknown > 0 {
         o += &format!("  temp unknown      {} samples\n", s.temp_unknown);
     }
@@ -519,8 +599,7 @@ pub fn render_summary(s: &Summary) -> String {
 struct Opts {
     every: u64,
     log: Option<PathBuf>,
-    warn: f64,
-    hot: f64,
+    limits: Limits,
     once: bool,
     json: bool,
     summary: Option<PathBuf>,
@@ -530,8 +609,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         every: 120,
         log: None,
-        warn: 88.0,
-        hot: 92.0,
+        limits: Limits::default(),
         once: false,
         json: false,
         summary: None,
@@ -565,8 +643,15 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
                     .ok_or("--every needs a number of seconds above 0")?
             }
             "--log" => o.log = Some(crate::j2me::expand(&val()?)),
-            "--warn-temp" => o.warn = val()?.parse().map_err(|_| "--warn-temp needs a number")?,
-            "--hot-temp" => o.hot = val()?.parse().map_err(|_| "--hot-temp needs a number")?,
+            "--warn-temp" => {
+                o.limits.warn = val()?.parse().map_err(|_| "--warn-temp needs a number")?
+            }
+            "--hot-temp" => {
+                o.limits.hot = val()?.parse().map_err(|_| "--hot-temp needs a number")?
+            }
+            "--crit-temp" => {
+                o.limits.crit = val()?.parse().map_err(|_| "--crit-temp needs a number")?
+            }
             "--once" => o.once = true,
             "--json" => o.json = true,
             other => return Err(format!("unknown argument {other}")),
@@ -613,7 +698,7 @@ pub fn main(args: &[String]) -> i32 {
                 return 2;
             }
         };
-        let s = summarize(&text, o.warn, o.hot);
+        let s = summarize(&text, &o.limits);
         if o.json {
             println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
         } else {
@@ -628,7 +713,7 @@ pub fn main(args: &[String]) -> i32 {
     let mut before_at = std::time::Instant::now();
     loop {
         let now = read_proc_times(&roots);
-        let s = sample(&roots, &now, local_hm(), o.warn, o.hot);
+        let s = sample(&roots, &now, local_hm(), &o.limits);
         if o.json {
             println!("{}", serde_json::to_string(&s).unwrap_or_default());
         } else {
@@ -638,7 +723,7 @@ pub fn main(args: &[String]) -> i32 {
         if o.once {
             return 0;
         }
-        if let Some(minutes) = streak.push(s.mark, o.every) {
+        if let Some(report) = streak.report(s.mark, o.every) {
             let elapsed = before_at.elapsed().as_secs_f64();
             let top: Vec<Top> = top_by_cpu(&before, &now, elapsed, ticks, TOP_N)
                 .into_iter()
@@ -648,9 +733,19 @@ pub fn main(args: &[String]) -> i32 {
                     command: command_of(&roots, pid, &comm),
                 })
                 .collect();
-            let line = hot_line(&s.time, minutes, &top);
+            let line = match report {
+                Report::Crit => crit_line(&s.time, &top),
+                Report::Hot(minutes) => hot_line(&s.time, minutes, &top),
+            };
             if o.json {
-                let hot = serde_json::json!({"time": s.time, "hot_minutes": minutes, "top": top});
+                let hot = match report {
+                    Report::Crit => {
+                        serde_json::json!({"time": s.time, "crit": true, "temp_c": s.temp_c, "top": top})
+                    }
+                    Report::Hot(minutes) => {
+                        serde_json::json!({"time": s.time, "hot_minutes": minutes, "top": top})
+                    }
+                };
                 println!("{hot}");
             } else {
                 println!("{line}");
@@ -666,6 +761,12 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const L: Limits = Limits {
+        warn: 88.0,
+        hot: 92.0,
+        crit: 95.0,
+    };
 
     struct Fake {
         root: PathBuf,
@@ -730,7 +831,7 @@ mod tests {
         let f = Fake::new("k10");
         f.hwmon(0, "nvme", &[("Composite", 45_850)]);
         f.hwmon(2, "k10temp", &[("Tccd1", 80_000), ("Tctl", 92_125)]);
-        let s = sample(&f.roots(), &[], "03:51".into(), 88.0, 92.0);
+        let s = sample(&f.roots(), &[], "03:51".into(), &L);
         assert_eq!(s.temp_c, Some(92.125));
         assert_eq!(s.temp_sensor.as_deref(), Some("k10temp Tctl"));
         assert_eq!(s.mark, Mark::Hot);
@@ -748,7 +849,7 @@ mod tests {
             "coretemp",
             &[("Core 0", 70_000), ("Package id 0", 89_000)],
         );
-        let s = sample(&f.roots(), &[], "01:00".into(), 88.0, 92.0);
+        let s = sample(&f.roots(), &[], "01:00".into(), &L);
         assert_eq!(s.temp_c, Some(89.0));
         assert_eq!(s.temp_sensor.as_deref(), Some("coretemp Package id 0"));
         assert_eq!(s.mark, Mark::Warn);
@@ -759,12 +860,12 @@ mod tests {
     fn no_sensor_is_unknown_not_zero() {
         let f = Fake::new("none");
         f.hwmon(0, "nvme", &[("Composite", 45_000)]);
-        let s = sample(&f.roots(), &[], "02:00".into(), 88.0, 92.0);
+        let s = sample(&f.roots(), &[], "02:00".into(), &L);
         assert_eq!(s.temp_c, None);
         assert_eq!(s.mark, Mark::Ok);
         assert!(s.line().contains(" temp=unknown "), "{}", s.line());
         // And a summary of such lines does not see a cool CPU.
-        let sum = summarize(&format!("{}\n{}\n", s.line(), s.line()), 88.0, 92.0);
+        let sum = summarize(&format!("{}\n{}\n", s.line(), s.line()), &L);
         assert_eq!(sum.peak_temp, None);
         assert_eq!(sum.avg_temp_c, None);
         assert_eq!(sum.temp_unknown, 2);
@@ -794,7 +895,7 @@ mod tests {
                 ("rustc".to_string(), 2)
             ]
         );
-        let s = sample(&f.roots(), &procs, "03:00".into(), 88.0, 92.0);
+        let s = sample(&f.roots(), &procs, "03:00".into(), &L);
         assert!(
             s.line().ends_with("heavy=5(cargo:1,ld:1,qemu:1,rustc:2)"),
             "{}",
@@ -883,7 +984,7 @@ mod tests {
 
     #[test]
     fn summary_of_an_old_log() {
-        let s = summarize(OLD_LOG, 88.0, 92.0);
+        let s = summarize(OLD_LOG, &L);
         assert_eq!(s.samples, 10);
         assert_eq!(s.step_min, 2);
         assert_eq!(
@@ -925,25 +1026,78 @@ mod tests {
 00:02 HOT for 2 min: top processes: 98% rustc --crate-name x
 not a sample line
 ";
-        let s = summarize(log, 88.0, 92.0);
+        let s = summarize(log, &L);
         assert_eq!(s.samples, 3);
         assert_eq!(s.step_min, 2);
         assert_eq!(s.minutes_hot, 4);
         assert_eq!(s.hot_reports, 1);
         assert_eq!(s.peak_load.unwrap().time, "00:00");
-        assert_eq!(summarize("", 88.0, 92.0).samples, 0);
+        assert_eq!(summarize("", &L).samples, 0);
     }
 
     #[test]
     fn arguments() {
         let a = |v: &[&str]| parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let o = a(&["--every=60", "--warn-temp", "80", "--once"]).unwrap();
-        assert_eq!((o.every, o.warn, o.hot, o.once), (60, 80.0, 92.0, true));
+        assert_eq!(
+            (o.every, o.limits.warn, o.limits.hot, o.limits.crit, o.once),
+            (60, 80.0, 92.0, 95.0, true)
+        );
         let o = a(&["summary", "/x/load.log", "--json"]).unwrap();
         assert_eq!(o.summary, Some(PathBuf::from("/x/load.log")));
         assert!(o.json);
         assert!(a(&["--every", "0"]).is_err());
         assert!(a(&["--bogus"]).is_err());
         assert!(a(&["summary"]).is_err());
+        assert_eq!(a(&["--crit-temp=97"]).unwrap().limits.crit, 97.0);
+        assert!(a(&["--crit-temp", "hot"]).is_err());
+    }
+
+    #[test]
+    fn crit_reports_at_once() {
+        assert_eq!(mark(Some(95.0), &L), Mark::Crit);
+        assert_eq!(mark(Some(94.9), &L), Mark::Hot);
+        let mut h = HotStreak::default();
+        // A single sample at 99.6 °C (03:39 of the night to 25.12.2026) reports
+        // at once; a single one at 93 °C does not.
+        assert_eq!(h.report(mark(Some(93.0), &L), 120), None);
+        assert_eq!(h.report(Mark::Ok, 120), None);
+        assert_eq!(h.report(mark(Some(99.6), &L), 120), Some(Report::Crit));
+        // CRIT counts as HOT for the streak: CRIT then HOT is two in a row.
+        assert_eq!(h.report(Mark::Hot, 120), Some(Report::Hot(2)));
+        // Every CRIT sample reports, a HOT report due at the same time included.
+        assert_eq!(h.report(Mark::Crit, 120), Some(Report::Crit));
+        let f = Fake::new("crit");
+        f.hwmon(2, "k10temp", &[("Tctl", 99_600)]);
+        let s = sample(&f.roots(), &[], "03:39".into(), &L);
+        assert_eq!(s.mark, Mark::Crit);
+        assert!(s.line().ends_with(" HOT CRIT"), "{}", s.line());
+        assert_eq!(
+            crit_line("03:39", &[]),
+            "03:39 CRIT: top processes: none took CPU since the previous sample"
+        );
+    }
+
+    #[test]
+    fn summary_counts_crit_samples_with_their_times() {
+        // Real lines of the night to 25.12.2026, old format, and a new one.
+        let log = "\
+02:31 load=11.26 temp=+95.9°C
+02:33 load=9.10 temp=+90.2°C
+02:37 load=6.25 temp=+98.9°C
+03:39 load=15.95 temp=+99.6°C mem=9.0G heavy=3(rustc:3) HOT CRIT
+03:39 CRIT: top processes: 380% rustc --crate-name brighella
+03:41 load=8.00 temp=+94.0°C
+";
+        let s = summarize(log, &L);
+        assert_eq!(s.crit_samples, 3);
+        assert_eq!(s.crit_times, vec!["02:31", "02:37", "03:39"]);
+        let text = render_summary(&s);
+        assert!(
+            text.contains("at or above crit  3 samples (≥ 95 °C) at 02:31, 02:37, 03:39"),
+            "{text}"
+        );
+        assert_eq!(summarize(OLD_LOG, &L).crit_samples, 0);
+        assert!(!render_summary(&summarize(OLD_LOG, &L)).contains("crit"));
     }
 }
