@@ -52,6 +52,8 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "package-watch", reach: Brighella, run: crate::package_watch::main, usage: "package-watch [--config FILE] [--force NAME] [--updates FILE|-] [--json] (see docs/package-watch.md)" },
     Command { name: "path-robust", reach: Brighella, run: crate::path_robust::main, usage: "path-robust --repo DIR [--work DIR] [--name NAME]… [--no-heavy] [--no-control] [--keep] [-- CMD…] (see docs/path-robust.md)" },
     Command { name: "playthrough", reach: AllRobots, run: crate::playthrough::main, usage: "playthrough (record|replay|compare) ... --runtime FACTS.toml" },
+    Command { name: "po-status", reach: Brighella, run: crate::po_status::main, usage: "po-status --dir PO_DIR [--pot FILE] [--json] [--show N|all] [--no-msgfmt] (see docs/po-status.md)" },
+    Command { name: "release-check", reach: Brighella, run: crate::release_check::main, usage: "release-check --config FILE [--version X.Y.Z] [--after] [--only STEP]… [--dry-run] [--json] (see docs/release-check.md)" },
     Command { name: "tools-refresh", reach: Brighella, run: crate::tools_refresh::main, usage: "tools-refresh [--config FILE] [--dry-run] (see docs/tools-refresh.md)" },
     Command { name: "upstream-dupes", reach: Brighella, run: crate::upstream_dupes::main, usage: "upstream-dupes (--where SPEC)… [--json] \"QUERY\"" },
     Command { name: "upstream-main", reach: Brighella, run: crate::upstream_main::main, usage: "upstream-main --config FILE [--only NAME] [--build] [--json]" },
