@@ -654,6 +654,89 @@ pub struct ClassInfo {
     pub strings: Vec<String>,
     /// Every class named in the constant pool.
     pub classes: BTreeSet<String>,
+    /// The bodies of the declared methods, as far as `jar-info --risk`
+    /// needs them: their string constants and calls, in code order.
+    pub code: Vec<MethodCode>,
+}
+
+/// One method's body: what it pushes and calls, in the order of its code.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MethodCode {
+    pub name: String,
+    pub desc: String,
+    pub ops: Vec<CodeOp>,
+}
+
+/// An instruction of a method body that names something.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CodeOp {
+    /// `ldc "…"`.
+    Str(String),
+    /// `invoke*`: owner (dotted), name, descriptor.
+    Call(String, String, String),
+}
+
+/// The length of the instruction at `pc`, `None` for an unknown opcode or
+/// one cut off by the end of the code.
+fn insn_len(code: &[u8], pc: usize) -> Option<usize> {
+    let op = *code.get(pc)?;
+    let int_at = |i: usize| -> Option<i64> {
+        code.get(i..i + 4)
+            .map(|s| i32::from_be_bytes([s[0], s[1], s[2], s[3]]) as i64)
+    };
+    let n = match op {
+        0x10 | 0x12 | 0x15..=0x19 | 0x36..=0x3a | 0xa9 | 0xbc => 2,
+        0x11
+        | 0x13
+        | 0x14
+        | 0x84
+        | 0x99..=0xa8
+        | 0xb2..=0xb8
+        | 0xbb
+        | 0xbd
+        | 0xc0
+        | 0xc1
+        | 0xc6
+        | 0xc7 => 3,
+        0xc5 => 4,
+        0xb9 | 0xba | 0xc8 | 0xc9 => 5,
+        0xc4 => {
+            if *code.get(pc + 1)? == 0x84 {
+                6
+            } else {
+                4
+            }
+        }
+        0xaa | 0xab => {
+            // padded to a multiple of four from the start of the code
+            let base = pc + 1 + (3 - pc % 4);
+            let len = if op == 0xaa {
+                let (lo, hi) = (int_at(base + 4)?, int_at(base + 8)?);
+                if hi < lo {
+                    return None;
+                }
+                12 + (hi - lo + 1) * 4
+            } else {
+                let pairs = int_at(base + 4)?;
+                if pairs < 0 {
+                    return None;
+                }
+                8 + pairs * 8
+            };
+            base - pc + usize::try_from(len).ok()?
+        }
+        0x00..=0x0f
+        | 0x1a..=0x35
+        | 0x3b..=0x83
+        | 0x85..=0x98
+        | 0xac..=0xb1
+        | 0xbe
+        | 0xbf
+        | 0xc2
+        | 0xc3 => 1,
+        _ => return None,
+    };
+    (pc + n <= code.len()).then_some(n)
 }
 
 fn u16_at(b: &[u8], i: usize) -> Result<usize, String> {
@@ -762,32 +845,75 @@ pub fn parse_class(b: &[u8]) -> Result<ClassInfo, String> {
         c.interfaces.push(class_name(u16_at(b, i)?));
         i += 2;
     }
-    let skip_members =
-        |i: &mut usize, keep: &mut Option<&mut BTreeSet<String>>| -> Result<(), String> {
-            let count = u16_at(b, *i)?;
-            *i += 2;
-            for _ in 0..count {
-                let name = utf(u16_at(b, *i + 2)?);
-                let desc = utf(u16_at(b, *i + 4)?);
-                if let Some(set) = keep.as_deref_mut() {
-                    set.insert(format!("{name}{desc}"));
+    // the string constants and calls of a Code attribute's bytecode; an
+    // unknown opcode ends the walk (what was read so far is kept)
+    let body_ops = |code: &[u8]| -> Vec<CodeOp> {
+        let mut ops = Vec::new();
+        let mut pc = 0;
+        while let Some(n) = insn_len(code, pc) {
+            let idx = match code[pc] {
+                0x12 => Some(code[pc + 1] as usize),
+                0x13 | 0xb6..=0xb9 => u16_at(code, pc + 1).ok(),
+                _ => None,
+            };
+            match (code[pc], idx.and_then(|x| cp.get(x))) {
+                (0x12 | 0x13, Some(Cp::Str(u))) => ops.push(CodeOp::Str(utf(*u))),
+                (0xb6..=0xb9, Some(Cp::Ref(cl, nt))) => {
+                    if let Some(Cp::NameType(nm, ds)) = cp.get(*nt) {
+                        ops.push(CodeOp::Call(class_name(*cl), utf(*nm), utf(*ds)));
+                    }
                 }
-                let attrs = u16_at(b, *i + 6)?;
-                *i += 8;
-                for _ in 0..attrs {
-                    let len = b
-                        .get(*i + 2..*i + 6)
-                        .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize)
-                        .ok_or("truncated attribute")?;
-                    *i += 6 + len;
-                }
+                _ => {}
             }
-            Ok(())
-        };
-    skip_members(&mut i, &mut None)?;
+            pc += n;
+        }
+        ops
+    };
+    let skip_members = |i: &mut usize,
+                        keep: &mut Option<&mut BTreeSet<String>>,
+                        bodies: &mut Option<&mut Vec<MethodCode>>|
+     -> Result<(), String> {
+        let count = u16_at(b, *i)?;
+        *i += 2;
+        for _ in 0..count {
+            let name = utf(u16_at(b, *i + 2)?);
+            let desc = utf(u16_at(b, *i + 4)?);
+            if let Some(set) = keep.as_deref_mut() {
+                set.insert(format!("{name}{desc}"));
+            }
+            let attrs = u16_at(b, *i + 6)?;
+            *i += 8;
+            for _ in 0..attrs {
+                let len = b
+                    .get(*i + 2..*i + 6)
+                    .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize)
+                    .ok_or("truncated attribute")?;
+                if let Some(out) = bodies.as_deref_mut() {
+                    // Code: max_stack u2, max_locals u2, code_length u4, code
+                    // (a cut-off one is left to the size checks below)
+                    let code = b
+                        .get(*i + 10..*i + 14)
+                        .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize)
+                        .and_then(|n| b.get(*i + 14..(*i + 14).checked_add(n)?));
+                    if let (true, Some(code)) = (utf(u16_at(b, *i)?) == "Code", code) {
+                        out.push(MethodCode {
+                            name: name.clone(),
+                            desc: desc.clone(),
+                            ops: body_ops(code),
+                        });
+                    }
+                }
+                *i += 6 + len;
+            }
+        }
+        Ok(())
+    };
+    skip_members(&mut i, &mut None, &mut None)?;
     let mut methods = BTreeSet::new();
-    skip_members(&mut i, &mut Some(&mut methods))?;
+    let mut code = Vec::new();
+    skip_members(&mut i, &mut Some(&mut methods), &mut Some(&mut code))?;
     c.methods = methods;
+    c.code = code;
     Ok(c)
 }
 

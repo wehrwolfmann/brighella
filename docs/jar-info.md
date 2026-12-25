@@ -1,7 +1,7 @@
 # `brighella jar-info` — where a J2ME jar lies and what it is
 
 ```
-brighella jar-info [--reindex] [--json] [--config FILE] NAME_OR_PATH…
+brighella jar-info [--reindex] [--json] [--risk] [--config FILE] NAME_OR_PATH…
 brighella jar-info [--reindex] [--json] --summary
 ```
 
@@ -50,6 +50,93 @@ framework and 3D API, and lists the names under each (but the plain and the
 undetermined Java ones): which engine is worth taking on next.
 
 `--json` prints the same as JSON.
+
+## `--risk` — what it could do to the phone bill or privacy
+
+```
+brighella jar-info --risk [--json] NAME_OR_PATH…
+```
+
+adds a `risk` part to the report: where the program sends SMS, opens the
+network, calls a number or opens a link, or reads contacts, files or the
+location — read from its class files, never run. Every call of such an API
+is a line: the category, the calling `Class.method`, the API, and the string
+constants pushed just before the call (its arguments when they are
+constants: the SMS number and text, the URL). Numbers are shown in full.
+
+```
+  risk      sends SMS to 1 number (+79161234567), opens 2 URLs
+    SMS           Game.buy → Connector.open  sms://+79161234567
+    SMS           Game.buy → TextMessage.setPayloadText  text "UNLOCK 42"
+    SMS           Game.buy → MessageConnection.send
+    network       chat.send → H.L (openHttp)  http://…/chat.php3?action=say&info=… (completed at run time)
+    calls/links   M.R → Lib_m2.platform_request (library: MIDlet.platformRequest)  http://…/DooM_story2.jar
+    calls/links   Lib_m2.platform_request → MIDlet.platformRequest [MIDletPascal library]
+    in strings    http://hottabych.net/ (M.myexit)
+    manifest      Short-Number: 0
+```
+
+The APIs:
+
+* **SMS** — `javax.wireless.messaging`: `MessageConnection.send` and
+  `newMessage`, `TextMessage.setPayloadText`, `BinaryMessage.setPayloadData`,
+  `setAddress`, `MultipartMessage` (MMS); `Connector.open("sms://…")`; the
+  Siemens (`com.siemens.mp.gsm.SMS`) and Samsung (`com.samsung.util.SMS`)
+  SMS classes; MIDletPascal's `SM.send` (its `smsStartSend`);
+* **network** — `Connector.open` (and `openInputStream`,
+  `openDataInputStream`, `openOutputStream`, `openDataOutputStream`) with
+  `http://`, `https://`, `socket://`, `datagram://`, `ssl://`, `btspp://`,
+  `btl2cap://` or an address built at run time; MIDletPascal's `H.L` (its
+  `openHttp`);
+* **calls/links** — `MIDlet.platformRequest` (`tel:` calls the number, a URL
+  opens the browser and is counted with the URLs), Siemens `Call.start`;
+* **personal data** — `javax.microedition.pim` (contacts, calendar),
+  `javax.microedition.io.file` and `Connector.open("file://…")`,
+  `javax.microedition.location`, Siemens `PhoneBook`.
+
+How the lines are found:
+
+* a call on one of the jar's classes goes up its supers to the platform
+  class declaring the method (`MyMidlet.platformRequest` is
+  `MIDlet.platformRequest`); a method the jar declares itself is its own;
+* the constants of a call are the strings pushed since the last call that
+  returns nothing or is risky itself, at most 12 strings and calls back;
+  next to an SMS or call API a bare 4–6-digit string is a short number;
+  elsewhere a phone number is `+` and 10–15 digits or 11 digits from 7 or 8;
+* when a call pushes no constant address, the URLs and numbers written in
+  the same method are shown as the start of the address it completes at run
+  time (`…?name=` + the player's name), and counted;
+* `Connector.open` of a run-time address in a method that also composes or
+  sends a message counts as SMS;
+* in a MIDletPascal jar (see "made with") the runtime's classes (`SM`, `H`,
+  `FW`, `S`, ...) and its libraries (`Lib_*`) are marked: their own calls
+  are shown, not counted. A library function holding a risky call is a
+  risky API for its callers, so the program's call and its constants are the
+  line that counts (`M.R → Lib_m2.platform_request (library: …)`);
+* **in strings** — addresses (`sms://`, `http://`, `tel:`, `file://`, `+7…`)
+  written in any string constant that no line pushes: shown with the method
+  (or class) holding them, not counted (except the `sms://` ones of a
+  program that sends SMS);
+* **manifest** — attributes whose name has `sms`, `phone` or `number`, or
+  whose value is an `sms://` or `tel:` address: paid-SMS "unlocks" often read
+  their number with `getAppProperty`.
+
+The summary line counts the program's lines: "sends SMS to N numbers (…)",
+"opens K URLs", "calls N numbers (…)", "reads contacts/calendar", "reads or
+writes files", "asks for the location"; "(address not a constant)" when the
+address is built at run time; "no risky API" when there is none, or "no risky
+API called; carries MIDletPascal runtime or library code for …" when only the
+runtime or an unused library has them.
+
+Only what the bytecode names is seen: an address read from a resource file
+or a JAD attribute shows up as "number not a constant" (and as a `manifest`
+line when it is in the jar's manifest), a call through reflection
+(`Class.forName`) is not seen.
+
+With `--json` every jar has a `risk` object: `sites` (`category` — `sms`,
+`network`, `call`, `personal` — `at`, `api`, `runtime`, `addresses`,
+`prefixes`, `texts`), `loose` (`address`, `at`), `manifest`, `sms_numbers`,
+`urls`, `calls`, `summary`.
 
 ## The index
 

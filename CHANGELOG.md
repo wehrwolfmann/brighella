@@ -165,6 +165,19 @@
   `pacman -Qu`, `yay -Qu`) that concern us, with the notes of the watches
   and of `[[relevant]]` entries. Versions compare as pacman's `vercmp`.
   Examples of a pacman hook and a systemd user timer: docs/package-watch.md.
+- `jar-info --risk`: tells, from the class files and without running
+  anything, where a J2ME program sends SMS (`javax.wireless.messaging`,
+  `sms://`, Siemens/Samsung SMS, MIDletPascal's `SM.send`), opens the
+  network (`Connector.open` with `http://`, `socket://`, ..., MIDletPascal's
+  `H.L` openHttp), calls or opens links (`platformRequest` `tel:`/URL) and
+  touches contacts, files or the location: per calling `Class.method`, with
+  the numbers, URLs and SMS texts written as constants next to the call (an
+  address completed at run time by its constant start), addresses in other
+  strings, SMS-number manifest attributes, and one summary line ("sends SMS
+  to 1 number (…), opens 2 URLs" or "no risky API"). MIDletPascal runtime
+  and library code is followed to the program's call; `--json` too. The
+  class parser keeps the string constants and calls of every method body in
+  code order (`ClassInfo::code`). See `docs/jar-info.md`.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
   that no longer replays is recorded again from the same events with the
   midp-rt under test (`replay --hashes-out`); the new file replaces it only
