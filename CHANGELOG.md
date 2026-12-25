@@ -44,6 +44,25 @@
   `//!` headers (the line of `src/lib.rs` repeated on 25.12 is caught), a
   name repeated or out of order in the `mod` list of `src/lib.rs` and in the
   table of `src/commands.rs`. Clean on Brighella, Arlecchino and Rexon.
+- `brighella path-robust --repo DIR [-- CMD…]`: tests that pass or fail by
+  the name of their folder (25.12: `update_recordings` was red only in
+  `wt-brighella-flaky`). The committed HEAD is cloned into a plain folder and
+  an awkward one (a space, a quote, non-ASCII, flaky/test/tmp), the tests run
+  in both through heavy-run, and every test green in the plain folder and red
+  or missing in the awkward one is a finding. Its control: a fixture crate
+  with a test that depends on the path must be caught, the other test not.
+- `brighella tools-refresh [--config FILE] [--dry-run]`: the shared
+  `arlecchino` binary and the installed `midp-rt.jar` rebuilt from
+  Arlecchino's HEAD (heavy-run; midp-rt only when its build is older than its
+  sources, the `midp-rt-fresh` rule), compared by content, the old copy kept
+  as `<file>.before-<date>`, the new one put in with `install`, then the
+  suites run (`midp-rt-fresh-installed`, `game-regressions`); red puts the
+  old copies back and says why. A broken build replaces nothing.
+- `brighella ci-lint [--repo DIR]`: `.github/workflows/*.yml` checked with
+  actionlint when it is there, else by an own minimal check (no tabs, YAML
+  reads, `on`/`jobs`, `runs-on` and `steps` per job or a reusable `uses`,
+  `run` or `uses` per step, `needs` known, `${{ }}` closed); the report says
+  which of the two checked. New dependency: `yaml-rust2`.
 - Codex review notes on #34–#54 checked on main and the real ones fixed:
   `notifications` reads a PR's review comments always (a reply in an old
   thread was missed); `machine-health` and `load-watch` take an unread

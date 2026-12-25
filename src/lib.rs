@@ -29,6 +29,7 @@
 pub mod agents;
 pub mod app;
 pub mod autoplay;
+pub mod ci_lint;
 pub mod codex_review;
 pub mod commands;
 pub mod desktop_entry;
@@ -49,6 +50,7 @@ pub mod name_grade;
 pub mod notifications;
 pub mod package_watch;
 pub mod palm;
+pub mod path_robust;
 pub mod pkg_cache;
 pub mod playthrough;
 mod robot;
@@ -59,6 +61,7 @@ pub mod stand_network;
 pub mod stand_system;
 #[cfg(test)]
 mod test_support;
+pub mod tools_refresh;
 pub mod tray;
 pub mod upstream_dupes;
 pub mod upstream_main;
