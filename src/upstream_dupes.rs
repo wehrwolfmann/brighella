@@ -619,12 +619,14 @@ pub fn search_tracker(
     }
     if truncated {
         res.notes.push(format!(
-            "some searches matched more than the {PER_PAGE} read (the best by the tracker's own order were kept)"
+            "some searches matched more than the {PER_PAGE} read: a duplicate may be among the unread ones"
         ));
     }
     res.status = if res.answered == 0 {
         Status::Failed
-    } else if res.answered < res.searches || partial {
+    } else if res.answered < res.searches || partial || truncated {
+        // Only the first page of a search was read: a duplicate may be on
+        // the next one, so "no candidate" proves nothing.
         Status::Incomplete
     } else {
         Status::Complete
@@ -1421,6 +1423,23 @@ mod tests {
             &[&|_: &[String]| Err::<Page, String>("down".into())],
         );
         assert_eq!(t.status, Status::Failed);
+
+        // more matches than the one page read: incomplete, not complete
+        let mut a = gh_answer();
+        a["total_count"] = json!(120);
+        let (t, _) = search_tracker(
+            "github:o/r",
+            &[w(&["x"])],
+            &[&|_: &[String]| github_page("g", &a)],
+        );
+        assert_eq!(t.status, Status::Incomplete);
+        assert!(
+            t.notes.iter().any(|n| n.contains("unread")),
+            "{:?}",
+            t.notes
+        );
+        let r = build_report(Q, vec![(t, vec![])], &Synonyms::builtin());
+        assert!(!r.complete);
 
         // a tracker that cannot be searched makes the whole result incomplete
         let mut fs = TrackerResult::new("archflyspray");

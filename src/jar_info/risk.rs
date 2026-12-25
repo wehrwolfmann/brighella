@@ -588,7 +588,9 @@ fn scan(
     wrappers: &BTreeMap<MethodKey, (Kind, String)>,
 ) -> (Vec<Site>, Vec<Loose>) {
     // (at, api) → site, in a stable order
-    let mut sites: BTreeMap<(String, String), Site> = BTreeMap::new();
+    // One site per method, API and category: calls of one method with
+    // different schemes (http:// and sms://) stay apart.
+    let mut sites: BTreeMap<(String, String, Category), Site> = BTreeMap::new();
     let mut pushed: BTreeSet<String> = BTreeSet::new();
     let mut loose: Vec<Loose> = Vec::new();
     let risky = |op: &CodeOp| -> Option<(Kind, String)> {
@@ -673,7 +675,7 @@ fn scan(
                 };
                 pushed.extend(addresses.iter().cloned());
                 let site = sites
-                    .entry((at.clone(), label.clone()))
+                    .entry((at.clone(), label.clone(), category))
                     .or_insert_with(|| Site {
                         category,
                         at: at.clone(),
@@ -1075,6 +1077,33 @@ mod tests {
         assert_eq!(r.loose.len(), 1);
         assert_eq!(r.loose[0].address, "https://author.example/");
         assert_eq!(r.loose[0].at, "Net.send");
+    }
+
+    /// One method opening an http:// and an sms:// address: two sites, each
+    /// with its own category (not the first call's for both).
+    #[test]
+    fn one_method_opening_http_and_sms_keeps_both_categories() {
+        for (first, second) in [
+            ("http://example.com/top", "sms://+79161234567"),
+            ("sms://+79161234567", "http://example.com/top"),
+        ] {
+            let body = vec![
+                Op::Ldc(first),
+                Op::Call(CONNECTOR, "open", OPEN),
+                Op::Ldc(second),
+                Op::Call(CONNECTOR, "open", OPEN),
+            ];
+            let j = jar(&[("Net.class", class("Net", OBJECT, &[("go", "()V", body)]))]);
+            let r = analyse(&j, false);
+            assert_eq!(
+                r.sms_numbers,
+                ["+79161234567"],
+                "{first} first: {:?}",
+                r.sites
+            );
+            assert_eq!(r.urls, ["http://example.com/top"], "{first} first");
+            assert_eq!(r.sites.len(), 2, "{:?}", r.sites);
+        }
     }
 
     #[test]

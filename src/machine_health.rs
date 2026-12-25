@@ -490,15 +490,10 @@ pub fn heat_load_memory(env: &Env, l: &Limits) -> Vec<Check> {
             "wait for the running jobs (brighella agents shows them); timings on a stand go wrong under such load"
         },
     ));
-    if m.mem_total_mib == 0 {
-        out.push(check(
-            "memory",
-            Status::Ok,
-            "MemAvailable could not be read: not checked".into(),
-            "",
-        ));
-    } else {
-        let gib = m.mem_available_mib as f64 / 1024.0;
+    // Not read is not measured: never a failure that blocks every run.
+    let available = m.mem_available_mib.filter(|_| m.mem_total_mib > 0);
+    if let Some(available) = available {
+        let gib = available as f64 / 1024.0;
         let st = level(gib, l.mem_warn_gib, l.mem_fail_gib, false);
         out.push(check(
             "memory",
@@ -514,6 +509,13 @@ pub fn heat_load_memory(env: &Env, l: &Limits) -> Vec<Check> {
             } else {
                 "wait for the running jobs or close something big"
             },
+        ));
+    } else {
+        out.push(check(
+            "memory",
+            Status::Ok,
+            "MemTotal or MemAvailable could not be read: not checked".into(),
+            "",
         ));
     }
     out
@@ -1027,6 +1029,18 @@ mod tests {
                 want,
                 "{kib} kB"
             );
+        }
+        // MemTotal read but no MemAvailable (or a broken one): unmeasured,
+        // not "no memory left" (that would block every run).
+        for meminfo in [
+            "MemTotal:       16777216 kB\n",
+            "MemTotal:       16777216 kB\nMemAvailable:   lots kB\n",
+        ] {
+            f.proc("meminfo", meminfo);
+            let r = report(&f, &c, 100.0);
+            let m = get(&r, "memory");
+            assert_eq!(m.status, Status::Ok, "{meminfo:?}");
+            assert!(m.message.contains("not checked"), "{}", m.message);
         }
         // The limits are the caller's.
         f.temp(80.0);

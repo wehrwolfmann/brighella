@@ -639,8 +639,29 @@ pub fn spoil_package(b: &[u8], name: &str) -> Result<Vec<u8>, String> {
 
 // ── the suite ───────────────────────────────────────────────────────────────
 
+/// A path of the suite, made absolute: the compiler runs in its class
+/// folder, where a relative `-s`, `-o` or `-l` would point elsewhere.
 fn path_of(v: &str, vars: &BTreeMap<&str, String>) -> PathBuf {
-    expand(&subst(v, vars))
+    absolute(expand(&subst(v, vars)))
+}
+
+fn absolute(p: PathBuf) -> PathBuf {
+    if p.as_os_str().is_empty() {
+        return p;
+    }
+    std::path::absolute(&p).unwrap_or(p)
+}
+
+/// A tool: a bare name is looked up in `PATH`, a path is made absolute.
+fn tool_of(v: &str, vars: &BTreeMap<&str, String>) -> String {
+    let p = expand(&subst(v, vars));
+    if p.to_string_lossy().contains('/') {
+        absolute(p)
+    } else {
+        p
+    }
+    .to_string_lossy()
+    .into_owned()
 }
 
 fn is_source(p: &Path) -> bool {
@@ -750,6 +771,20 @@ impl Ctx<'_> {
         std::fs::read_to_string(out).map_err(|e| format!("{}: {e}", out.display()))
     }
 
+    /// The source through the preprocessor into `DIR/src/STEM.mpsrc`: its
+    /// stem, that file and its text.
+    fn prepare(&self, src: &Path, dir: &Path) -> Result<Prepared, String> {
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let ppdir = dir.join("src");
+        let _ = std::fs::create_dir_all(&ppdir);
+        let out = ppdir.join(format!("{stem}.mpsrc"));
+        let text = self.preprocess(src, &out, &dir.join(format!("pp-{stem}.log")))?;
+        Ok(Prepared { stem, out, text })
+    }
+
     /// Preprocesses and compiles one source (a program or a unit) into
     /// `classes`; its twin as read after the preprocessor.
     fn compile(
@@ -759,15 +794,20 @@ impl Ctx<'_> {
         classes: &Path,
         mode: Option<&str>,
     ) -> Result<Twin, String> {
-        let stem = src
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let ppdir = dir.join("src");
-        let _ = std::fs::create_dir_all(&ppdir);
-        let out = ppdir.join(format!("{stem}.mpsrc"));
-        let text = self.preprocess(src, &out, &dir.join(format!("pp-{stem}.log")))?;
-        let twin = parse_twin(&text);
+        let p = self.prepare(src, dir)?;
+        self.compile_prepared(&p, dir, classes, mode)
+    }
+
+    /// Compiles a source already through the preprocessor.
+    fn compile_prepared(
+        &self,
+        p: &Prepared,
+        dir: &Path,
+        classes: &Path,
+        mode: Option<&str>,
+    ) -> Result<Twin, String> {
+        let Prepared { stem, out, text } = p;
+        let twin = parse_twin(text);
         let mode = twin
             .mode
             .clone()
@@ -800,18 +840,26 @@ impl Ctx<'_> {
         })
     }
 
-    /// The units `uses` names, deepest first, each once.
-    fn units_of(&self, twin: &Twin, seen: &mut BTreeSet<String>, out: &mut Vec<PathBuf>) {
+    /// The units `uses` names, deepest first, each once. A unit's own
+    /// `uses` is read after the preprocessor too (an `{$I …}` may hold it).
+    fn units_of(
+        &self,
+        twin: &Twin,
+        dir: &Path,
+        seen: &mut BTreeSet<String>,
+        out: &mut Vec<PathBuf>,
+    ) -> Result<(), String> {
         for u in &twin.uses {
             if !seen.insert(u.clone()) {
                 continue;
             }
             if let Some(p) = self.units.get(u) {
-                let t = parse_twin(&std::fs::read_to_string(p).unwrap_or_default());
-                self.units_of(&t, seen, out);
+                let t = parse_twin(&self.prepare(p, dir)?.text);
+                self.units_of(&t, dir, seen, out)?;
                 out.push(p.clone());
             }
         }
+        Ok(())
     }
 
     /// `pascal-check --json` on a folder of class files: the verdict of it.
@@ -863,6 +911,13 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A source through the preprocessor.
+struct Prepared {
+    stem: String,
+    out: PathBuf,
+    text: String,
+}
+
 /// A source that passed: its key, class files, checks and verdict.
 struct Passed {
     key: String,
@@ -877,7 +932,7 @@ pub(crate) fn run(s: &Suite, r: &Runner, dir: &Path, vars: &BTreeMap<&str, Strin
         .work
         .as_deref()
         .map(|w| path_of(w, vars))
-        .unwrap_or_else(|| dir.to_path_buf());
+        .unwrap_or_else(|| absolute(dir.to_path_buf()));
     let sources = sources_of(&s.sources, vars);
     if sources.is_empty() {
         return vec![("sources".into(), "FAILED".into(), "no source found".into())];
@@ -892,13 +947,8 @@ pub(crate) fn run(s: &Suite, r: &Runner, dir: &Path, vars: &BTreeMap<&str, Strin
         s,
         r,
         vars,
-        compiler: path_of(s.compiler.as_deref().unwrap_or(""), vars)
-            .to_string_lossy()
-            .into_owned(),
-        preprocessor: s
-            .preprocessor
-            .as_deref()
-            .map(|p| path_of(p, vars).to_string_lossy().into_owned()),
+        compiler: tool_of(s.compiler.as_deref().unwrap_or(""), vars),
+        preprocessor: s.preprocessor.as_deref().map(|p| tool_of(p, vars)),
         libs: path_of(s.libs.as_deref().unwrap_or(""), vars),
         units,
     };
@@ -939,13 +989,20 @@ pub(crate) fn run(s: &Suite, r: &Runner, dir: &Path, vars: &BTreeMap<&str, Strin
         let classes = sdir.join("classes");
         let _ = std::fs::remove_dir_all(&sdir);
         let _ = std::fs::create_dir_all(&classes);
-        let mut deps = Vec::new();
-        ctx.units_of(&pre, &mut BTreeSet::new(), &mut deps);
-        let mode = pre.mode.clone();
-        let compiled = deps
-            .iter()
-            .try_for_each(|u| ctx.compile(u, &sdir, &classes, mode.as_deref()).map(|_| ()))
-            .and_then(|_| ctx.compile(src, &sdir, &classes, None));
+        // the units it uses as the compiler will see it: after the
+        // preprocessor (a `uses` may come from an `{$I …}`)
+        let compiled = ctx.prepare(src, &sdir).and_then(|p| {
+            let seen = parse_twin(&p.text);
+            // the units go through the preprocessor in a folder of their own:
+            // one named like the program must not overwrite its prepared file
+            let udir = sdir.join("units");
+            let mut deps = Vec::new();
+            ctx.units_of(&seen, &udir, &mut BTreeSet::new(), &mut deps)?;
+            for u in &deps {
+                ctx.compile(u, &udir, &classes, seen.mode.as_deref())?;
+            }
+            ctx.compile_prepared(&p, &sdir, &classes, None)
+        });
         let twin = match compiled {
             Ok(t) => t,
             Err(w) => {
@@ -1382,5 +1439,134 @@ mod tests {
             order[0].contains("/uone.mpsrc") && order[1].contains("/p.mpsrc"),
             "{args}"
         );
+    }
+
+    /// The suite's paths given relative to our working directory: the
+    /// compiler, run in its class folder, still finds `-s`, `-o` and `-l`.
+    #[test]
+    fn relative_suite_paths_still_compile() {
+        let f = fake("relative", false);
+        f.src("a.pas", "program a;\n{ expect: version 3.x }\nbegin end.\n");
+        let cwd = std::env::current_dir().unwrap();
+        let rel = |p: &str| {
+            let abs = f.root.join(p);
+            abs.strip_prefix(&cwd)
+                .unwrap_or_else(|_| panic!("{} is not under {}", abs.display(), cwd.display()))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let s = Suite {
+            name: "pt".into(),
+            kind: "pascal-twins".into(),
+            compiler: Some(rel("mpc")),
+            libs: Some(rel("libs")),
+            work: Some(rel("work/rel")),
+            sources: vec![rel("src")],
+            ..Default::default()
+        };
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "arlecchino",
+            f.root.join("arl").to_string_lossy().into_owned(),
+        );
+        let lines = run(&s, &f.r, Path::new(&rel("work")), &vars);
+        assert_eq!(verdict_of(&lines, "a"), "OK", "{lines:?}");
+        let args = std::fs::read_to_string(f.root.join("mpc.args")).unwrap();
+        for a in args
+            .split_whitespace()
+            .filter(|a| a.starts_with('-') && a.len() > 2)
+        {
+            if matches!(&a[..2], "-s" | "-o" | "-l" | "-p") {
+                assert!(a[2..].starts_with('/'), "{a} in {args}");
+            }
+        }
+    }
+
+    /// A `uses` that comes from an `{$I …}` include: the unit is found
+    /// after the preprocessor and compiled before the program.
+    #[test]
+    fn a_unit_used_from_an_include_is_compiled_first() {
+        let f = fake("include", false);
+        let pp = f.root.join("pp");
+        std::fs::write(
+            &pp,
+            "#!/bin/sh\nsrc=$1; out=$2; d=$(dirname \"$src\")\n: > \"$out\"\n\
+             while IFS= read -r l; do\n  case \"$l\" in\n\
+             \x20   '{$I '*'}') f=${l#'{$I '}; f=${f%'}'}; cat \"$d/$f\" >> \"$out\" ;;\n\
+             \x20   *) printf '%s\\n' \"$l\" >> \"$out\" ;;\n  esac\ndone < \"$src\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&pp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        f.src("uone.mpsrc", "unit uone;\ninterface\n");
+        f.src("uses.inc", "uses uone;\n");
+        f.src(
+            "p.pas",
+            "program p;\n{ expect: version 3.x }\n{$I uses.inc}\nbegin end.\n",
+        );
+        let s = Suite {
+            name: "pt".into(),
+            kind: "pascal-twins".into(),
+            compiler: Some(f.root.join("mpc").to_string_lossy().into_owned()),
+            preprocessor: Some(pp.to_string_lossy().into_owned()),
+            libs: Some(f.root.join("libs").to_string_lossy().into_owned()),
+            sources: vec![f.root.join("src").to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "arlecchino",
+            f.root.join("arl").to_string_lossy().into_owned(),
+        );
+        let lines = run(&s, &f.r, &f.root.join("work"), &vars);
+        assert_eq!(verdict_of(&lines, "p"), "OK", "{lines:?}");
+        let args = std::fs::read_to_string(f.root.join("mpc.args")).unwrap();
+        let order: Vec<&str> = args.lines().collect();
+        assert_eq!(order.len(), 2, "{args}");
+        assert!(
+            order[0].contains("/uone.mpsrc") && order[1].contains("/p.mpsrc"),
+            "{args}"
+        );
+    }
+
+    /// A unit whose file is named like the program (from another source
+    /// folder): preparing it must not overwrite the program's prepared text.
+    #[test]
+    fn a_unit_named_like_the_program_keeps_the_program_text() {
+        let f = fake("same-stem", false);
+        std::fs::create_dir_all(f.root.join("src2")).unwrap();
+        std::fs::write(f.root.join("src2/p.mpsrc"), "unit uone;\ninterface\n").unwrap();
+        f.src(
+            "p.pas",
+            "program p;\n{ expect: version 3.x }\nuses uone;\nbegin end.\n",
+        );
+        let s = Suite {
+            name: "pt".into(),
+            kind: "pascal-twins".into(),
+            compiler: Some(f.root.join("mpc").to_string_lossy().into_owned()),
+            libs: Some(f.root.join("libs").to_string_lossy().into_owned()),
+            sources: vec![
+                f.root.join("src/p.pas").to_string_lossy().into_owned(),
+                f.root.join("src2").to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "arlecchino",
+            f.root.join("arl").to_string_lossy().into_owned(),
+        );
+        let lines = run(&s, &f.r, &f.root.join("work"), &vars);
+        assert_eq!(verdict_of(&lines, "p"), "OK", "{lines:?}");
+        let args = std::fs::read_to_string(f.root.join("mpc.args")).unwrap();
+        let order: Vec<&str> = args.lines().collect();
+        assert_eq!(order.len(), 2, "{args}");
+        // the program's compile got the program's text, not the unit's
+        let src = order[1]
+            .split_whitespace()
+            .find_map(|a| a.strip_prefix("-s"))
+            .unwrap();
+        let text = std::fs::read_to_string(src).unwrap();
+        assert!(text.starts_with("program p;"), "{src}: {text}");
     }
 }

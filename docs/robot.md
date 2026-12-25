@@ -3239,8 +3239,9 @@ filed, the tracker, the title, the link.
 **Incomplete is not "nothing found".** Every call has a timeout and is tried
 again with a growing pause (the network to GitHub drops at times; a 404 or
 422 is not retried). A tracker that did not answer every search, or said
-its answer was partial (GitHub's `incomplete_results`), is `INCOMPLETE`; one
-that answered nothing is `FAILED`; `archflyspray` is `not supported`. Any of
+its answer was partial (GitHub's `incomplete_results`), or matched more than
+the 50 results read of a search (a duplicate may be on the next page), is
+`INCOMPLETE`; one that answered nothing is `FAILED`; `archflyspray` is `not supported`. Any of
 these makes the verdict `INCOMPLETE — … no candidate there does NOT mean no
 duplicate`.
 
@@ -3342,7 +3343,8 @@ A call that fails in a way worth trying again — the network, a timeout, 429,
 all be read, or whose pages held fewer units than the first one promised
 (`count`), is `[incomplete]` with the reason: what was read is shown, and
 its `--since-last` memory does not move, so nothing is lost for the next
-run.
+run. An answer without `count` (newer Weblate may leave it out) is whole
+once every page up to the last `next` was read.
 
 Exit codes: 0 — every translation read whole; 1 — one or more incomplete;
 2 — bad arguments or config, no key, the state file not writable.

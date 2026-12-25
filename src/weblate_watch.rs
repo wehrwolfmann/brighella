@@ -422,14 +422,14 @@ pub fn read_translation(
             _ => break,
         }
     }
+    // No `count` (newer Weblate may leave it out) is no problem: every page
+    // up to the last `next` was read, and that is the whole list.
     if problems.is_empty() {
-        match count {
-            Some(n) if n as usize != units.len() => problems.push(format!(
+        if let Some(n) = count.filter(|&n| n as usize != units.len()) {
+            problems.push(format!(
                 "units: the answer promised {n}, the pages held {}",
                 units.len()
-            )),
-            None => problems.push("units: no `count` in the answer".into()),
-            _ => {}
+            ));
         }
     }
     let why = (!problems.is_empty()).then(|| problems.join("; "));
@@ -1184,5 +1184,31 @@ mod tests {
         assert_eq!(code, 2);
         assert!(!called.exists(), "curl was called without a key");
         // (The message itself: tests/weblate_watch.rs.)
+    }
+
+    /// Pages without `count` (newer Weblate leaves it out), followed by
+    /// `next` to the end: the list is whole, the memory moves.
+    #[test]
+    fn pages_without_a_count_read_to_the_end_are_whole() {
+        let p2 = format!("{BASE}units/?page=2&q=state%3A%3Ctranslated");
+        let no_count = |next: Option<&str>, units: &[String]| {
+            format!(
+                r#"{{"next":{},"previous":null,"results":[{}]}}"#,
+                next.map(|n| format!("\"{n}\"")).unwrap_or("null".into()),
+                units.join(",")
+            )
+        };
+        let t = Table::new(&[
+            (&format!("{BASE}statistics/"), STATS),
+            (
+                &units_url(),
+                &no_count(Some(&p2), &[unit(1, 0, "Play", ""), unit(2, 0, "B", "")]),
+            ),
+            (&p2, &no_count(None, &[unit(3, 0, "C", "")])),
+        ]);
+        let (ts, st) = run_table(&t, &State::default(), true);
+        assert_eq!(ts[0].incomplete, None);
+        assert_eq!(ts[0].pending, 3);
+        assert_eq!(st.translations[&ts[0].key].ids, BTreeSet::from([1, 2, 3]));
     }
 }
