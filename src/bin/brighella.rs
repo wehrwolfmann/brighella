@@ -31,6 +31,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("agents") {
         std::process::exit(brighella::agents::main(&args[1..]));
     }
+    // Where a J2ME jar of ours lies and what made it.
+    if args.first().map(String::as_str) == Some("jar-info") {
+        std::process::exit(brighella::jar_info::main(&args[1..]));
+    }
     // An automatic player of J2ME games (Go-Explore on a port, or on the original).
     if args.first().map(String::as_str) == Some("autoplay") {
         std::process::exit(brighella::autoplay::main(&args[1..]));
@@ -63,6 +67,7 @@ fn main() {
         eprintln!("       brighella j2me-check [--config FILE] [--scout JAR…] (see docs/robot.md)");
         eprintln!("       brighella upstream-status [--config FILE] [--since-state FILE] [--json] [--all]");
         eprintln!("       brighella upstream-main --config FILE [--only NAME] [--build] [--json]");
+        eprintln!("       brighella jar-info [--reindex] [--json] [--summary] NAME_OR_PATH… (see docs/jar-info.md)");
         std::process::exit(2);
     };
     let exe = Path::new(&window)

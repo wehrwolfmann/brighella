@@ -70,6 +70,16 @@
   per core, `Tctl` and available memory. A state from honest signs only
   (`testing`, `building`, `queued`, `committed`, `editing`, `idle`,
   `unknown-base`, `clean`…), `--json` for programs.
+- `jar-info NAME_OR_PATH…`: finds our J2ME jars by a part of their file
+  name, MIDlet-Name or vendor in an index of configured folders
+  (`~/.config/brighella/jar-index.toml`, kept fresh by folder mtimes,
+  `--reindex`), and tells their path, sha256, copies, manifest, classes,
+  what made them (MIDletPascal by its runtime classes, never by the manifest
+  alone; MobileBASIC; Java, obfuscated ones "undetermined"), the frameworks
+  (Mobile Processing, Hecl, Kahlua, J2ME Polish, LWUIT, ExEn as "probably")
+  and 3D APIs (M3G, MascotCapsule) they use, and our status: corpus entries,
+  recordings, scouting results, work folders. `--summary` counts the whole
+  index by maker and framework. See `docs/jar-info.md`.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
   that no longer replays is recorded again from the same events with the
   midp-rt under test (`replay --hashes-out`); the new file replaces it only
