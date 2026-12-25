@@ -37,9 +37,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::gh::Hand;
 use crate::secret::{self, Lookup, Secret};
 use crate::upstream_status::{
-    bz_host, curl_quote, default_config, enc, load_config, query_enc, Bz, Config, Hand, Runner,
+    bz_host, curl_quote, default_config, enc, load_config, query_enc, Bz, Config, Runner,
 };
 
 // ---------------------------------------------------------------- words
