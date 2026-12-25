@@ -471,7 +471,7 @@ fn the_lexer_tells_code_from_strings_and_comments() {
 #[test]
 fn added_lines_from_a_diff() {
     let d = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -3,0 +4,2 @@ fn x\n+one\n+two\n@@ -10 +12 @@\n-old\n+new\ndiff --git a/gone.rs b/gone.rs\n--- a/gone.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n";
-    let a = added_lines(d);
+    let a = added_lines(d).unwrap();
     assert_eq!(a.len(), 1);
     assert_eq!(a["src/a.rs"], BTreeSet::from([4, 5, 12]));
 }
@@ -587,4 +587,61 @@ fn pr_ranges() {
     assert_eq!(parse_prs("58"), Some(vec![58]));
     assert_eq!(parse_prs("36-34"), None);
     assert_eq!(parse_prs("x"), None);
+}
+
+#[test]
+fn quoted_file_names_are_read_not_skipped() {
+    assert_eq!(
+        unquote_c(r#""b/src/\303\274ber.rs""#).as_deref(),
+        Some("b/src/über.rs")
+    );
+    assert_eq!(
+        unquote_c(r#""b/a\tb \"q\".rs""#).as_deref(),
+        Some("b/a\tb \"q\".rs")
+    );
+    assert_eq!(unquote_c(r#""b/\9""#), None);
+    let d = "diff --git \"a/src/\\303\\274ber.rs\" \"b/src/\\303\\274ber.rs\"\n--- \"a/src/\\303\\274ber.rs\"\n+++ \"b/src/\\303\\274ber.rs\"\n@@ -0,0 +1,2 @@\n+one\n++++ not a header\n";
+    let a = added_lines(d).unwrap();
+    assert_eq!(a["src/über.rs"], BTreeSet::from([1, 2]));
+    // a header that cannot be read is an error, not a clean file
+    let bad = "--- a/x.rs\n+++ \"b/\\9.rs\"\n@@ -0,0 +1 @@\n+x\n";
+    assert!(added_lines(bad).is_err());
+    let no_b = "--- a/x.rs\n+++ x.rs\n@@ -0,0 +1 @@\n+x\n";
+    assert!(added_lines(no_b).is_err());
+}
+
+#[test]
+fn a_file_with_a_non_ascii_name_is_checked() {
+    let d = scratch("umlaut");
+    sh_git(&d, &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(d.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+    sh_git(&d, &["add", "."]);
+    sh_git(&d, &["commit", "-q", "-m", "base"]);
+    // quoted by git unless told otherwise
+    sh_git(&d, &["config", "core.quotePath", "true"]);
+    std::fs::write(
+        d.join("src/über.rs"),
+        "fn s(p: &std::path::Path) {\n    let _ = std::fs::write(p, \"x\");\n}\n",
+    )
+    .unwrap();
+    sh_git(&d, &["add", "."]);
+    sh_git(&d, &["commit", "-q", "-m", "ü"]);
+    let r = review(&d, "HEAD~1", Some("HEAD"));
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.findings.len(), 1, "{:?}", r.findings);
+    assert_eq!(
+        (r.findings[0].file.as_str(), r.findings[0].line),
+        ("src/über.rs", 2)
+    );
+    // untracked, in the working tree
+    std::fs::write(
+        d.join("src/ñu.rs"),
+        "fn s(p: &std::path::Path) {\n    let _ = std::fs::write(p, \"x\");\n}\n",
+    )
+    .unwrap();
+    let r = review(&d, "HEAD~1", None);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.findings.len(), 2, "{:?}", r.findings);
+    let _ = std::fs::remove_dir_all(&d);
 }

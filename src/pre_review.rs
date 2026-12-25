@@ -27,14 +27,33 @@ const USAGE: &str =
     "usage: brighella pre-review [--repo DIR] [--base REV] [--head REV] [--json]\n       \
 brighella pre-review --replay [--repo DIR] [--gh-repo OWNER/REPO] [--gh PATH] [--json] PR|FROM-TO…";
 
-/// Added lines per file (1-based), from `git diff -U0`.
-pub fn added_lines(diff: &str) -> BTreeMap<String, BTreeSet<usize>> {
+/// Added lines per file (1-based), from `git diff -U0`. A file header that
+/// cannot be read is an error, never a file skipped: a skipped file would
+/// pass for a clean one.
+pub fn added_lines(diff: &str) -> Result<BTreeMap<String, BTreeSet<usize>>, String> {
     let mut out: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut file: Option<String> = None;
     let mut next = 0usize;
+    let mut prev = "";
     for l in diff.lines() {
-        if let Some(p) = l.strip_prefix("+++ ") {
-            file = p.strip_prefix("b/").map(str::to_string);
+        // `+++ ` is a header only right after `--- `; inside a hunk it is
+        // an added line that begins with `++`
+        if let (Some(p), true) = (l.strip_prefix("+++ "), prev.starts_with("--- ")) {
+            file = if p == "/dev/null" {
+                None
+            } else {
+                let name = if p.starts_with('"') {
+                    unquote_c(p)
+                        .ok_or_else(|| format!("git diff: cannot read the file name in {l:?}"))?
+                } else {
+                    p.to_string()
+                };
+                Some(
+                    name.strip_prefix("b/")
+                        .ok_or_else(|| format!("git diff: a file name without b/ in {l:?}"))?
+                        .to_string(),
+                )
+            };
         } else if let Some(h) = l.strip_prefix("@@ ") {
             // @@ -a,b +c,d @@
             next = h
@@ -42,7 +61,7 @@ pub fn added_lines(diff: &str) -> BTreeMap<String, BTreeSet<usize>> {
                 .find_map(|w| w.strip_prefix('+'))
                 .and_then(|w| w.split(',').next())
                 .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
+                .ok_or_else(|| format!("git diff: cannot read the hunk header {l:?}"))?;
         } else if l.starts_with('+') {
             if let Some(f) = &file {
                 out.entry(f.clone()).or_default().insert(next);
@@ -51,8 +70,48 @@ pub fn added_lines(diff: &str) -> BTreeMap<String, BTreeSet<usize>> {
         } else if l.starts_with(' ') {
             next += 1;
         }
+        prev = l;
     }
-    out
+    Ok(out)
+}
+
+/// A name git wrote in C quotes (`"b/src/\303\274ber.rs"`): escapes and
+/// octal bytes decoded, the bytes read as UTF-8.
+pub fn unquote_c(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
+    let b = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let c = *b.get(i + 1)?;
+        i += 2;
+        out.push(match c {
+            b'\\' => b'\\',
+            b'"' => b'"',
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'a' => 7,
+            b'b' => 8,
+            b'f' => 12,
+            b'v' => 11,
+            b'0'..=b'3' => {
+                let d = b.get(i - 1..i + 2)?;
+                if !d.iter().all(|x| (b'0'..=b'7').contains(x)) {
+                    return None;
+                }
+                i += 2;
+                (d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0')
+            }
+            _ => return None,
+        });
+    }
+    String::from_utf8(out).ok()
 }
 
 /// The findings for the added lines of one file.
@@ -125,7 +184,15 @@ pub fn review(repo: &Path, base: &str, head: Option<&str>) -> Report {
             return r;
         }
     };
-    let mut args = vec!["diff", "-U0", "--no-color", "--no-ext-diff", mb.as_str()];
+    let mut args = vec![
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        mb.as_str(),
+    ];
     if let Some(h) = head {
         args.push(h);
     }
@@ -136,13 +203,22 @@ pub fn review(repo: &Path, base: &str, head: Option<&str>) -> Report {
             return r;
         }
     };
-    let mut files = added_lines(&diff);
+    let mut files = match added_lines(&diff) {
+        Ok(f) => f,
+        Err(e) => {
+            r.errors.push(e);
+            return r;
+        }
+    };
     if head.is_none() {
-        match git(repo, &["ls-files", "--others", "--exclude-standard"]) {
+        match git(repo, &["ls-files", "-z", "--others", "--exclude-standard"]) {
             Ok(list) => {
-                for p in list.lines().filter(|p| p.ends_with(".rs")) {
-                    if let Ok(t) = std::fs::read_to_string(repo.join(p)) {
-                        files.insert(p.to_string(), (1..=t.lines().count()).collect());
+                for p in list.split('\0').filter(|p| p.ends_with(".rs")) {
+                    match std::fs::read_to_string(repo.join(p)) {
+                        Ok(t) => {
+                            files.insert(p.to_string(), (1..=t.lines().count()).collect());
+                        }
+                        Err(e) => r.errors.push(format!("{p}: {e}")),
                     }
                 }
             }
