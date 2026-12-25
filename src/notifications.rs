@@ -785,8 +785,8 @@ pub fn kinds(findings: &[Finding]) -> BTreeSet<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::shell_quote;
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     const ME: &str = "wehrwolfmann";
@@ -1077,12 +1077,12 @@ mod tests {
             let mut case = String::from("case \"$*\" in\n");
             for (pat, body) in routes {
                 let f = self.file(&format!("r{}.json", case.len()), body);
-                case.push_str(&format!("  {pat}) cat '{f}' ;;\n"));
+                case.push_str(&format!("  {pat}) cat {} ;;\n", shell_quote(&f)));
             }
             case.push_str("  *) echo \"fake gh: $*\" >&2; exit 1 ;;\nesac\n");
-            let p = self.file("gh", &format!("#!/bin/sh\n{case}"));
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let mut g = Gh::new(&p);
+            let p = self.dir.join("gh");
+            crate::test_support::write_script(&p, &format!("#!/bin/sh\n{case}"));
+            let mut g = Gh::new(&p.to_string_lossy());
             g.retry_delay = std::time::Duration::ZERO;
             g.timeout = std::time::Duration::from_secs(10);
             g

@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::test_support::write_script;
+use crate::util::shell_quote;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let o = Command::new("git")
@@ -23,7 +24,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 const FAKE_GH: &str = r#"#!/bin/sh
-G="git --git-dir=$D/origin.git"
+G() { git --git-dir="$D/origin.git" "$@"; }
 echo "$*" >> "$D/gh.log"
 arg_after() { k=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$k" ] && { echo "$2"; return; }; shift; done; }
 num() { for a in "$@"; do case "$a" in number=*) echo "${a#number=}";; esac; done; }
@@ -33,9 +34,9 @@ pr_json() {
   if [ -f "$P/merged_oid" ]; then
     oid=$(cat "$P/merged_oid"); commits=$(cat "$P/commits.json"); files=''
   else
-    oid=$($G rev-parse -q --verify "refs/heads/$head" || echo 0000000000)
-    commits=$($G log --reverse --format='{"oid":"%H","messageHeadline":"%s","authoredDate":"%aI","committedDate":"%cI"}' "refs/heads/$base..refs/heads/$head" 2>/dev/null | paste -sd, -)
-    files=$($G diff --name-only "refs/heads/$base...refs/heads/$head" 2>/dev/null | sed 's/.*/{"path":"&"}/' | paste -sd, -)
+    oid=$(G rev-parse -q --verify "refs/heads/$head" || echo 0000000000)
+    commits=$(G log --reverse --format='{"oid":"%H","messageHeadline":"%s","authoredDate":"%aI","committedDate":"%cI"}' "refs/heads/$base..refs/heads/$head" 2>/dev/null | paste -sd, -)
+    files=$(G diff --name-only "refs/heads/$base...refs/heads/$head" 2>/dev/null | sed 's/.*/{"path":"&"}/' | paste -sd, -)
   fi
   [ -f "$P/hide_commits" ] && { commits=''; oid=''; }
   green='[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]'
@@ -54,8 +55,8 @@ case "$1 $2" in
     limit=$(arg_after --limit "$@"); limit=${limit:-30}; got=0
     want_state=$(arg_after --state "$@" | tr a-z A-Z); want_head=$(arg_after --head "$@"); want_base=$(arg_after --base "$@")
     printf '['; sep=''
-    for p in $(ls -d "$D"/pr/* | sort -t/ -k1,1 -V -r); do
-      n=$(basename "$p")
+    for n in $(ls "$D/pr" | sort -r); do
+      p="$D/pr/$n"
       [ "$got" -lt "$limit" ] || break
       [ -z "$want_state" ] || [ "$(cat "$p/state")" = "$want_state" ] || continue
       [ -z "$want_head" ] || [ "$(cat "$p/head")" = "$want_head" ] || continue
@@ -76,9 +77,9 @@ case "$1 $2" in
   "pr reopen") echo OPEN > "$D/pr/$3/state"; touch "$D/pr/$3/reopened" ;;
   "pr merge")
     P="$D/pr/$3"; head=$(cat "$P/head"); base=$(cat "$P/base")
-    oid=$($G rev-parse "refs/heads/$head")
+    oid=$(G rev-parse "refs/heads/$head")
     [ "$(arg_after --match-head-commit "$@")" = "$oid" ] || { echo "head moved" >&2; exit 1; }
-    $G log --reverse --format='{"oid":"%H","messageHeadline":"%s","authoredDate":"%aI","committedDate":"%cI"}' "refs/heads/$base..refs/heads/$head" | paste -sd, - > "$P/commits.json"
+    G log --reverse --format='{"oid":"%H","messageHeadline":"%s","authoredDate":"%aI","committedDate":"%cI"}' "refs/heads/$base..refs/heads/$head" | paste -sd, - > "$P/commits.json"
     W="$D/merger-$3"; rm -rf "$W"
     git clone -q "$D/origin.git" "$W" 2>/dev/null && cd "$W" && git checkout -q "$base" \
       && git merge -q --squash "origin/$head" >/dev/null \
@@ -100,7 +101,7 @@ case "$1 $2" in
     if [ -f "$f" ]; then cat "$f"; else echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}'; fi ;;
   "api repos/"*)
     n=$(echo "$2" | sed 's|.*/issues/\([0-9]*\)/comments.*|\1|'); P="$D/pr/$n"
-    cur=$($G rev-parse -q --verify "refs/heads/$(cat "$P/head")" || echo none)
+    cur=$(G rev-parse -q --verify "refs/heads/$(cat "$P/head")" || echo none)
     {     if [ -f "$P/comments.seq" ]; then
       f=$(head -n 1 "$P/comments.seq")
       [ "$(wc -l < "$P/comments.seq")" -gt 1 ] && sed -i 1d "$P/comments.seq"
@@ -177,7 +178,7 @@ impl Lab {
             &gh_path,
             &FAKE_GH.replacen(
                 "#!/bin/sh\n",
-                &format!("#!/bin/sh\nD='{}'\n", dir.display()),
+                &format!("#!/bin/sh\nD={}\n", shell_quote(&dir.to_string_lossy())),
                 1,
             ),
         );
@@ -1043,12 +1044,13 @@ fn apply_unites_lists_both_sides_added_to_and_runs_the_checks() {
     write_script(
         &check,
         &format!(
-            "#!/bin/sh\necho \"checked $(pwd)\" >> '{}'\n",
-            marks.display()
+            "#!/bin/sh\necho \"checked $(pwd)\" >> {}\n",
+            shell_quote(&marks.to_string_lossy())
         ),
     );
     let mut o = lab.opts();
-    o.check = check.to_string_lossy().into_owned();
+    // `--check` is a shell command line: the path is one word of it
+    o.check = shell_quote(&check.to_string_lossy());
 
     let out = apply(&o, &[1]).unwrap();
     assert_eq!(out, [(1, Outcome::Merged)]);

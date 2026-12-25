@@ -276,7 +276,7 @@ fn parent(path: &str) -> String {
 /// inside, because the overlay that holds it is the sandbox's own. Then the
 /// window replaces the shell (`exec "$@"`).
 pub fn presence_lock_script(locks: &[(String, String)]) -> String {
-    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let q = crate::util::shell_quote;
     let mut s = String::from("set -e\n");
     for (path, flag) in locks {
         s.push_str(&format!(

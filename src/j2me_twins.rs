@@ -1261,7 +1261,8 @@ mod tests {
     /// A compiler that copies `tiny.class` to `-o` as `M.class` (and fails on
     /// a source holding `BROKEN`), and a pascal-check that writes
     /// `verdict.json` unless the class is spoiled (`SPOIL_BLIND` set: it
-    /// never sees a spoil).
+    /// never sees a spoil). The compiler logs each run as one line of
+    /// `mpc.args`, its arguments split by tabs (a path may hold a space).
     fn fake(name: &str, blind: bool) -> Fake {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
@@ -1281,7 +1282,7 @@ mod tests {
         };
         script(
             "mpc",
-            "src=${1#-s}; out=${2#-o}\necho \"$@\" >> \"$(dirname \"$0\")/mpc.args\"\n\
+            "src=${1#-s}; out=${2#-o}\n{ printf '%s' \"$1\"; shift; printf '\\t%s' \"$@\"; echo; } >> \"$(dirname \"$0\")/mpc.args\"\n\
              if grep -q BROKEN \"$src\"; then echo \"[Pascal Error] x.pas(3): E429 nope\"; exit 2; fi\n\
              cp \"$(dirname \"$0\")/tiny.class\" \"$out/M.class\"\n",
         );
@@ -1381,12 +1382,12 @@ mod tests {
         let args = std::fs::read_to_string(f.root.join("mpc.args")).unwrap();
         assert!(
             args.lines()
-                .any(|l| l.contains("e_mode") && l.ends_with(" -m2")),
+                .any(|l| l.contains("e_mode") && l.ends_with("\t-m2")),
             "{args}"
         );
         assert!(
             args.lines()
-                .any(|l| l.contains("a_good") && l.ends_with(" -m1")),
+                .any(|l| l.contains("a_good") && l.ends_with("\t-m1")),
             "{args}"
         );
         // the three controls, on a_good
@@ -1473,7 +1474,8 @@ mod tests {
         assert_eq!(verdict_of(&lines, "a"), "OK", "{lines:?}");
         let args = std::fs::read_to_string(f.root.join("mpc.args")).unwrap();
         for a in args
-            .split_whitespace()
+            .lines()
+            .flat_map(|l| l.split('\t'))
             .filter(|a| a.starts_with('-') && a.len() > 2)
         {
             if matches!(&a[..2], "-s" | "-o" | "-l" | "-p") {
@@ -1563,7 +1565,7 @@ mod tests {
         assert_eq!(order.len(), 2, "{args}");
         // the program's compile got the program's text, not the unit's
         let src = order[1]
-            .split_whitespace()
+            .split('\t')
             .find_map(|a| a.strip_prefix("-s"))
             .unwrap();
         let text = std::fs::read_to_string(src).unwrap();

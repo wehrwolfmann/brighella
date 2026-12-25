@@ -801,8 +801,8 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::shell_quote as q;
     use std::cell::RefCell;
-    use std::os::unix::fs::PermissionsExt;
 
     /// Answers by URL from a table; a URL missing from it is a network error.
     /// Each answer can fail its first few tries.
@@ -1112,8 +1112,7 @@ mod tests {
 
     fn script(d: &Path, name: &str, body: &str) -> String {
         let p = d.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
         p.to_string_lossy().into_owned()
     }
 
@@ -1135,11 +1134,11 @@ mod tests {
             &d,
             "curl",
             &format!(
-                "echo \"$*\" >> '{a}'\ncat >> '{s}'\nfor u; do :; done\ncase \"$u\" in\n  *statistics/) cat '{st}'; printf '\\n200' ;;\n  *units/*) cat '{un}'; printf '\\n200' ;;\n  *) printf '{{\"detail\":\"bad token {KEY}\"}}\\n401' ;;\nesac",
-                a = args.display(),
-                s = stdin.display(),
-                st = stats.display(),
-                un = units.display()
+                "echo \"$*\" >> {a}\ncat >> {s}\nfor u; do :; done\ncase \"$u\" in\n  *statistics/) cat {st}; printf '\\n200' ;;\n  *units/*) cat {un}; printf '\\n200' ;;\n  *) printf '{{\"detail\":\"bad token {KEY}\"}}\\n401' ;;\nesac",
+                a = q(&args.to_string_lossy()),
+                s = q(&stdin.to_string_lossy()),
+                st = q(&stats.to_string_lossy()),
+                un = q(&units.to_string_lossy())
             ),
         );
         let key = Secret::new(KEY);
@@ -1171,7 +1170,11 @@ mod tests {
         let d = dir("nokey");
         let st = script(&d, "secret-tool", "exit 1");
         let called = d.join("called");
-        let curl = script(&d, "curl", &format!("touch '{}'; exit 7", called.display()));
+        let curl = script(
+            &d,
+            "curl",
+            &format!("touch {}; exit 7", q(&called.to_string_lossy())),
+        );
         let conf = d.join("weblate.toml");
         std::fs::write(
             &conf,

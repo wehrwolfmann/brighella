@@ -61,6 +61,7 @@ pub mod tray;
 pub mod upstream_dupes;
 pub mod upstream_main;
 pub mod upstream_status;
+pub mod util;
 pub mod visual_compare;
 pub mod vm_stand;
 pub mod weblate_watch;

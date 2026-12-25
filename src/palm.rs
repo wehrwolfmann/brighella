@@ -2340,8 +2340,8 @@ mod tests {
             &port,
             &format!(
                 "#!/bin/sh\n[ \"$1\" = --help ] && {{ echo 'edge-replay ACTIONS'; exit 0; }}\n\
-                 while [ $# -gt 0 ]; do [ \"$1\" = -o ] && cp '{}' \"$2\"; shift; done\n",
-                port_tl.display()
+                 while [ $# -gt 0 ]; do [ \"$1\" = -o ] && cp {} \"$2\"; shift; done\n",
+                crate::util::shell_quote(&port_tl.to_string_lossy())
             ),
         );
         let out = d.join("out");
@@ -2418,13 +2418,13 @@ mod tests {
             &port,
             &format!(
                 "#!/bin/sh\n[ \"$1\" = --help ] && {{ echo 'edge-replay ACTIONS [--original]'; exit 0; }}\n\
-                 P='{}'\n\
+                 P={}\n\
                  while [ $# -gt 0 ]; do case \"$1\" in\n\
                    -o) cp \"$P/tl.jsonl\" \"$2\";;\n\
                    --hashes-out) cp \"$P/hashes.json\" \"$2\";;\n\
                    --frames-dir) mkdir -p \"$2\"; cp \"$P\"/frames/*.png \"$2\";;\n\
                  esac; shift; done\n",
-                prep.display()
+                crate::util::shell_quote(&prep.to_string_lossy())
             ),
         );
         let out = d.join("out");
