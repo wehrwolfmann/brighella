@@ -1339,36 +1339,90 @@ impl StandDirs {
 
     /// [`StandFile::text`] with the folder placeholders filled in.
     pub fn expand(&self, text: &str) -> String {
-        self.fill_with(text, None, |v| v.to_string())
+        self.fill_with(text, None)
     }
 
     /// `text` with the folder placeholders and `{app}` (the application's
     /// binary, `app`) filled in: what a session stand does to its
     /// `[[stand.file]]` texts and `run` arguments.
     pub fn fill(&self, text: &str, app: &str) -> String {
-        self.fill_with(text, Some(app), |v| v.to_string())
+        self.fill_with(text, Some(app))
     }
 
-    /// [`StandDirs::fill`] for a `sh -c` command line (`stand_run`): a value
-    /// with a character the shell would read (a space, a quote) goes in
-    /// single quotes, so `{app} --page settings` runs the binary whatever
-    /// its path.
+    /// [`StandDirs::fill`] for a `sh -c` command line (`stand_run`): each
+    /// placeholder is quoted for the place it stands in. Bare, a value with
+    /// a character the shell would read (a space, a quote) goes in single
+    /// quotes, so `{app} --page settings` runs the binary whatever its path;
+    /// inside the command's own quotes (`cat "{home}/a file"`, `'{app}' -v`)
+    /// it is escaped for those quotes instead, so no quote of ours becomes
+    /// part of the path. A value is never read again for placeholders.
     pub fn fill_shell(&self, text: &str, app: Option<&str>) -> String {
-        self.fill_with(text, app, shell_word)
+        let marks = self.marks(app);
+        let mut ctx = ShellCtx::Bare;
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            if let Some((mark, value)) = marks.iter().find(|(m, _)| rest.starts_with(m)) {
+                out.push_str(&match ctx {
+                    ShellCtx::Bare => shell_word(value),
+                    ShellCtx::Single => value.replace('\'', "'\\''"),
+                    ShellCtx::Double => value.chars().fold(String::new(), |mut s, c| {
+                        if matches!(c, '\\' | '"' | '$' | '`') {
+                            s.push('\\');
+                        }
+                        s.push(c);
+                        s
+                    }),
+                });
+                rest = &rest[mark.len()..];
+                continue;
+            }
+            let mut take = c.len_utf8();
+            match (ctx, c) {
+                (ShellCtx::Bare, '\'') => ctx = ShellCtx::Single,
+                (ShellCtx::Bare, '"') => ctx = ShellCtx::Double,
+                (ShellCtx::Single, '\'') | (ShellCtx::Double, '"') => ctx = ShellCtx::Bare,
+                // Outside single quotes a backslash keeps the next character
+                // as it is: an escaped quote opens or closes nothing.
+                (ShellCtx::Bare | ShellCtx::Double, '\\') => {
+                    take += rest[take..].chars().next().map_or(0, char::len_utf8);
+                }
+                _ => {}
+            }
+            out.push_str(&rest[..take]);
+            rest = &rest[take..];
+        }
+        out
     }
 
-    fn fill_with(&self, text: &str, app: Option<&str>, quote: impl Fn(&str) -> String) -> String {
-        let t = self
+    /// The placeholders and their values: the folders, and `{app}` when
+    /// there is a binary.
+    fn marks(&self, app: Option<&str>) -> Vec<(&'static str, String)> {
+        let mut marks: Vec<(&'static str, String)> = self
             .roots()
             .into_iter()
-            .fold(text.to_string(), |t, (_, mark, dir)| {
-                t.replace(mark, &quote(dir.trim_end_matches('/')))
-            });
-        match app {
-            Some(app) => t.replace("{app}", &quote(app)),
-            None => t,
+            .map(|(_, mark, dir)| (mark, dir.trim_end_matches('/').to_string()))
+            .collect();
+        if let Some(app) = app {
+            marks.push(("{app}", app.to_string()));
         }
+        marks
     }
+
+    fn fill_with(&self, text: &str, app: Option<&str>) -> String {
+        self.marks(app)
+            .into_iter()
+            .fold(text.to_string(), |t, (mark, value)| t.replace(mark, &value))
+    }
+}
+
+/// Where a `sh -c` command line stands at a character: outside quotes, in
+/// single quotes or in double quotes ([`StandDirs::fill_shell`]).
+#[derive(Clone, Copy, PartialEq)]
+enum ShellCtx {
+    Bare,
+    Single,
+    Double,
 }
 
 /// `s` as one word of a `sh -c` command line: as it is when the shell reads
@@ -13228,6 +13282,54 @@ mod stand_system_tests {
         // The session stand's argv fill: no quotes.
         assert_eq!(d.fill("{app}:{data}", "/a b"), "/a b:/p/data");
         assert_eq!(d.expand("{app} {cache}"), "{app} /p/cache");
+    }
+
+    #[test]
+    fn stand_run_quotes_a_placeholder_for_the_quotes_it_stands_in() {
+        let d = StandDirs {
+            home: "/p/my home".into(),
+            config: "/p/it's".into(),
+            data: "/p/$x \"q\" `b` \\".into(),
+            cache: "/p/cache".into(),
+            state: "/p/state".into(),
+        };
+        let app = Some("/my apps/it's");
+        // In the command's double quotes: escaped for them, no quotes of ours.
+        assert_eq!(
+            d.fill_shell("cat \"{home}/a file\"", app),
+            "cat \"/p/my home/a file\""
+        );
+        assert_eq!(
+            d.fill_shell("echo \"{data}\"", app),
+            "echo \"/p/\\$x \\\"q\\\" \\`b\\` \\\\\""
+        );
+        // In its single quotes: a quote in the value closes, escapes, reopens.
+        assert_eq!(d.fill_shell("'{app}' -v", app), "'/my apps/it'\\''s' -v");
+        // Bare after quoted parts, an escaped quote opening nothing.
+        assert_eq!(
+            d.fill_shell("echo \\\" 'x' \"y\" {home}", app),
+            "echo \\\" 'x' \"y\" '/p/my home'"
+        );
+        // The shell itself reads each back as the value, whatever the quotes.
+        let echo = |cmd: &str| {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &d.fill_shell(cmd, app)])
+                .output()
+                .expect("sh");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        for cmd in [
+            "printf '%s|' {home} {config} {data} {app}",
+            "printf '%s|' \"{home}\" \"{config}\" \"{data}\" \"{app}\"",
+            "printf '%s|' '{home}' '{config}' '{data}' '{app}'",
+        ] {
+            assert_eq!(
+                echo(cmd),
+                "/p/my home|/p/it's|/p/$x \"q\" `b` \\|/my apps/it's|",
+                "{cmd}"
+            );
+        }
+        assert_eq!(echo("printf '%s' \"{home}/a file\""), "/p/my home/a file");
     }
 
     #[test]

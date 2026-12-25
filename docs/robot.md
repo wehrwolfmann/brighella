@@ -684,8 +684,9 @@ In `command`, `{app}` is the application's binary (`--window`) and `{home}`,
 `{config}`, `{data}`, `{cache}`, `{state}` are the stand's folders — the same
 placeholders a session stand fills in its `run` arguments and `[[stand.file]]`
 texts. A value the shell would split (a space, a quote) is put in single
-quotes, so the scenario starts the same application a second time without
-naming its path:
+quotes — or, inside the command's own quotes (`cat "{home}/a file"`,
+`'{app}'`), escaped for those quotes — so the scenario starts the same
+application a second time without naming its path:
 
 ```toml
 [[step]]
