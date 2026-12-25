@@ -24,6 +24,17 @@
   comments on our open pull requests — priority, file:line, gist, whether
   we answered in the thread, and "maybe fixed" when a newer commit touches
   the file; sums up how many are without an answer.
+- `brighella load-watch [--every 120] [--log FILE] [--warn-temp 88] [--hot-temp 92] [--once] [--json]`:
+  a night watch over load and heat. Every N seconds one line, in the format of
+  the shell loop it replaces plus new fields: `HH:MM load=… temp=+…°C mem=…G
+  heavy=N(kind:n,…)` (CPU temperature from hwmon k10temp Tctl / coretemp
+  Package without `sensors`, `temp=unknown` when there is no sensor, never 0;
+  heavy jobs: cargo, rustc, linkers, javac, qemu), marked `WARN` / `HOT` past
+  the limits. HOT for two samples in a row adds a `HOT for N min` line with
+  the five processes that took the most CPU since the previous sample.
+  `load-watch summary FILE` summarises a log, old lines included: peak
+  temperature and load with their times, minutes at or above warn and hot,
+  averages, the longest hot stretch.
 - `brighella machine-health [--json] [--strict]`: is this machine fit for a
   run — the running kernel has its modules (`/usr/lib/modules/$(uname -r)`;
   a kernel update had taken them away and an NTFS disk would not mount), a

@@ -31,6 +31,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("machine-health") {
         std::process::exit(brighella::machine_health::main(&args[1..]));
     }
+    // A night watch over load and heat, and the summary of its log.
+    if args.first().map(String::as_str) == Some("load-watch") {
+        std::process::exit(brighella::load_watch::main(&args[1..]));
+    }
     // What the background agents on this machine are busy with.
     if args.first().map(String::as_str) == Some("agents") {
         std::process::exit(brighella::agents::main(&args[1..]));
@@ -88,6 +92,7 @@ fn main() {
         );
         eprintln!("       brighella agents [--config FILE] [--json] [--all] (see docs/agents.md)");
         eprintln!("       brighella machine-health [--json] [--strict] (see docs/robot.md)");
+        eprintln!("       brighella load-watch [--every S] [--log FILE] [--once] | load-watch summary FILE");
         eprintln!("       brighella j2me-check [--config FILE] [--scout JAR…] (see docs/robot.md)");
         eprintln!("       brighella upstream-status [--config FILE] [--since-state FILE] [--json] [--all]");
         eprintln!("       brighella upstream-dupes (--where SPEC)… [--json] \"QUERY\"");
