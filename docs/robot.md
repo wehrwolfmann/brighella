@@ -2998,13 +2998,16 @@ changed title, the last line adding up.
 
 When several of our pull requests wait in one repository, `land` tells what
 stands in the way of each and, for a list the owner names, does the routine
-of merging them one after another: rebase on the fresh base, push, wait for
-the CI, merge. It never chooses PRs by itself.
+of merging them one after another: wait for Codex, rebase on the fresh base
+(or move a stacked PR off a squash-merged one), unite conflicts where both
+sides only added lines, push, wait for the CI, merge. It never chooses PRs
+by itself.
 
 ```text
-brighella land --plan [--repo OWNER/REPO] [--checkout DIR] [PR…]
+brighella land --plan [--repo OWNER/REPO] [--checkout DIR] [--no-codex-ok] [PR…]
 brighella land --apply 32,34,35 [--repo OWNER/REPO] [--checkout DIR]
-               [--work-dir DIR] [--ci-timeout MIN] [--poll SECS]
+               [--work-dir DIR] [--ci-timeout MIN] [--codex-wait MIN]
+               [--no-codex-ok] [--check CMD] [--poll SECS]
 ```
 
 `--repo` defaults to the repository of the checkout (`gh repo view`);
@@ -3019,11 +3022,16 @@ each:
 
 - **CI** of the head commit: green, red (which checks), running, no checks;
 - **mergeable** as GitHub has it (`UNKNOWN` while it still computes);
-- **conflict with the base**, found locally: `git fetch origin` of the base
-  and head branches (only `origin/*` refs move), then `git merge-tree
-  --write-tree` of the two — no worktree, nothing on disk changes. *none*,
-  *only CHANGELOG.md* (`--apply` keeps both sides), or *in code* with the
-  files;
+- **stacked**: built on a PR of ours merged by squash (see below), with how
+  many commits are its own;
+- **conflict with the base** (for a stacked PR: with the merged PR's base,
+  without the merged PR's commits — `--merge-base`), found locally: `git
+  fetch origin` of the branches (only `origin/*` refs move), then `git
+  merge-tree --write-tree` with diff3 markers — no worktree, nothing on disk
+  changes. *none*, *only added lines* in the files listed (`--apply` keeps
+  both sides, see below), or *in code* with the files;
+- **Codex review**: where Codex's own review stands (running, reviewed with
+  or without findings, failed, usage limits, none);
 - **Codex**: review threads started by `chatgpt-codex-connector` that are not
   resolved and that nobody else has answered, each marked newer or older
   than the PR's last commit, every page of threads read. A newer one is a
@@ -3033,40 +3041,64 @@ each:
 Then the **order**: a PR whose base is another listed PR's branch comes after
 it; otherwise the one sharing fewer files with the others first, then the
 lower number. **Ready now** is the `--apply` line for the PRs that would not
-stop now (not a draft, not from a fork, CI not red, no conflict in code, no
-newer unanswered Codex note, not stacked on a PR that would stop). The
-conflicts are against the base as it is now: after the first merge a later
-PR may conflict where it did not.
+stop now (not a draft, not from a fork, CI not red, no conflict in code, a
+Codex review that is not failed or out of quota — unless `--no-codex-ok` —,
+no newer unanswered Codex note, not stacked on a PR that would stop). A
+running review is not a stop: `--apply` waits for it. The conflicts are
+against the base as it is now: after the first merge a later PR may conflict
+where it did not.
 
 A PR from a fork (`isCrossRepository`) is left alone: its branch is not in
 `origin`, and a same-named branch there would be another one. Each PR
-fetches its own two branches, so one that cannot be fetched leaves the
-others' conflicts known.
+fetches its own branches, so one that cannot be fetched leaves the others'
+conflicts known.
 
-### `--apply`: exactly the list, in its order
+### `--apply`: exactly the list, in its order, one at a time
 
 Nothing outside the list is touched. For each PR:
 
-1. stop if it is not open, is a draft, comes from a fork, or has an
-   unanswered Codex note newer than its last commit;
-2. `git fetch origin` of its base and head; the worktree of the checkout that
-   holds its branch is used (it must be clean and at the PR's head), else a
-   detached worktree of our own in `--work-dir` (default `~/build`), removed
-   afterwards;
-3. `git rebase origin/<base>`. A conflict only in `CHANGELOG.md` is resolved
-   by keeping both sides (`git merge-file --union`: the base's lines, then
-   the PR's) and the rebase goes on; any other conflict aborts the rebase and
-   stops with the files;
-4. `git push --force-with-lease=refs/heads/<head>:<the PR's head>` (nothing
-   is pushed when the branch was already on its base);
-5. wait until GitHub shows the new head and its checks are done
+1. stop if it is not open, is a draft or comes from a fork;
+2. **Codex**: while its review runs, wait (`--codex-wait`, default 15
+   minutes; see below); then stop on usage limits, a failed review or one
+   still running, unless `--no-codex-ok`; stop on an unanswered Codex note
+   newer than the PR's last commit;
+3. `git fetch origin` of its head; is it **stacked** on a PR of ours merged
+   by squash? Then it goes onto that PR's base without that PR's commits;
+   otherwise onto its own base;
+4. the worktree of the checkout that holds its branch is used (it must be
+   clean and at the PR's head), else a detached worktree of our own in
+   `--work-dir` (default `~/build`), removed afterwards;
+5. `git rebase origin/<base>` — for a stacked PR `git rebase --onto
+   origin/<merged PR's base> <the merged PR's last commit in it>`. Conflicts
+   where both sides only added lines are resolved by keeping both (below)
+   and the rebase goes on; any other conflict aborts the rebase and stops
+   with the files, nothing pushed;
+6. after such a union, the **local checks** in the worktree (`--check`,
+   default `cargo fmt --check`, `cargo clippy --all-targets -- -D
+   warnings`, `cargo test`, through `heavy-run` where there is one; nothing
+   in a checkout without `Cargo.toml`; `--check ''` for none). Red stops,
+   nothing pushed; a person's worktree is reset to where it was;
+7. a stacked PR whose base on GitHub is still the merged PR's branch gets
+   the new base (`gh pr edit --base`), believed when GitHub shows it — the
+   base first, the push second, so that the push starts the CI against the
+   new base: a base change alone sends only `edited`, which a
+   `pull_request` workflow does not run on by default;
+8. `git push --force-with-lease=refs/heads/<head>:<the PR's head>` — only
+   the PR's own branch, only leased on the head GitHub showed (nothing is
+   pushed when the branch was already on its base). A push whose answer is
+   lost counts when `origin` shows the branch at the new head;
+9. wait until GitHub shows the new head and its checks are done
    (`--ci-timeout`, default 20 minutes; a PR that had no checks and gets
-   none within 2 minutes counts as one without CI). Red stops;
-6. the Codex check again (a note may have come while waiting);
-7. `gh pr merge --squash --delete-branch --match-head-commit <new head>`,
-   and wait until the PR shows merged;
-8. wait while GitHub still computes whether the next PR of the list is
-   mergeable (`UNKNOWN`).
+   none within 2 minutes counts as one without CI). A PR that had checks
+   and gets none on the new head within 2 minutes is closed and reopened
+   once (`reopened` starts a `pull_request` workflow), believed when GitHub
+   shows it open again. Red stops;
+10. the Codex check again (a note may have come while waiting);
+11. `gh pr merge --squash --delete-branch --match-head-commit <new head>`.
+    Its exit status is not believed either way (the network drops answers):
+    the PR counts as merged only when `gh pr view` shows it `MERGED`;
+12. wait while GitHub still computes whether the next PR of the list is
+    mergeable (`UNKNOWN`).
 
 The first stop ends the run. At the end, a table:
 
@@ -3079,14 +3111,111 @@ PR     result
 
 Exit status: 0 when all merged, 1 on a stop, 2 on a wrong command line.
 
-The tests (`src/land/tests.rs`) run real git on a bare `origin` in
-`target/land-tests` with a fake `gh` that answers from files and from that
-repository and merges by squashing into it: the plan (green, red, conflict
-only in CHANGELOG, conflict in code, Codex unanswered, the order), the
-CHANGELOG union and merging, the stops on a conflict in code, on red CI and on
-an unanswered Codex note (also one on a later page of threads), on a PR from a
-fork (the others planned as usual), and that a PR outside the list is not
-touched.
+### Stacked on a PR merged by squash
+
+PR B was built on PR A's branch; A was merged by squash, so main has A's
+changes as one new commit, while B still carries A's own commits. A plain
+rebase of B on main replays them on top of their squash and conflicts.
+`land` finds A in one of two ways:
+
+- B's base is still A's branch, and `gh pr list --head <that branch>
+  --state merged` shows A;
+- GitHub already moved B's base to main (it does when A's branch is deleted
+  on merge), and B's commits (`gh pr view --json commits`) carry A's: the
+  same commit, or the same commit rebased — the same headline and author
+  date, which a rebase keeps (`land` itself rebases A before merging it).
+  The candidates are our PRs merged into B's base (`--state merged --base`),
+  read in full up to 1000; a list that long may be cut, and a parent past
+  the cut would pass for none, so it stops.
+  A headline and date alike under another id is only a hint: it counts
+  when `git patch-id --verbatim` of the two commits is equal (A's commit is
+  fetched by id or from `refs/pull/<A>/head` into `refs/land/` if it is not
+  here). Two different changes that look alike, or a hint that cannot be
+  checked, stop — otherwise a commit of B's own could be taken for the old
+  base and dropped by the rebase without a word.
+  The cut is made only when every commit of B before it is one of A's (by
+  id or confirmed patch): a commit of B's own earlier in the list stops,
+  since the rebase would drop it with A's.
+
+The last of B's commits that is A's is the old base; `git rebase --onto
+origin/main <old base>` replays only B's own commits. When B's list leaves
+A's commits out (A's branch still holds them unchanged), A's merged head
+must be in B's history. A PR made only of A's commits, or one whose base is
+A's branch but where A's commits end cannot be told, stops.
+
+### Conflicts kept from both sides
+
+During the rebase (`merge.conflictStyle=diff3`, so each conflict shows its
+base), a conflict is resolved only when, in every hunk, the base part is
+empty — both sides inserted lines at one place, neither changed a line —
+and the file is one of these lists:
+
+| file | what may be added | how both are kept |
+| --- | --- | --- |
+| `CHANGELOG.md`, `docs/*.md` | any lines | the base branch's lines, then the PR's |
+| `src/lib.rs` | `pub mod NAME;` lines only | the run of `pub mod` lines sorted by name, no repeats |
+| `src/commands.rs` | rows `Command { name: "…", … },` only | the run of rows sorted by name, no repeats; one name with two different rows stops |
+
+Anything else — another file, a changed line, code among the `pub mod`
+lines or the table rows, a side that deleted the file — aborts the rebase
+and stops. A hunk ends only at the real delimiter (the marker length it
+opened with — git's 7 or a `conflict-marker-size` — and the same label as
+every other hunk of the file); a line inside a hunk that looks like a
+delimiter, such as a doc showing a conflict, is an "ambiguous conflict" and
+stops too, so no added line can be lost.
+
+### Codex's review
+
+Codex keeps one summary comment per PR with `<!-- codex-review-state:v1
+{…} -->`: `code_review.status` (`running`, `completed`, `failed`), its
+commit, `has_any_findings`, `has_unresolved_findings`. `land` reads every
+page of the PR's comments and takes the state edited last:
+
+- **running** (or anything not finished): wait, looking every `--poll`,
+  at most `--codex-wait`; still running then is a stop;
+- **completed** for the head: the decision is the inline notes' — an
+  unanswered one newer than the last commit stops, otherwise it goes on
+  (with or without findings, as the plan shows);
+- **completed for another commit** than the head (a push since; Codex
+  reviews by itself only when a PR is opened, after that only when asked):
+  if the whole PR is the same change at both — equal `git patch-id
+  --verbatim` (whitespace kept) of each against where it left the base,
+  as after `land`'s own
+  rebase — the review stands and the log says so. Otherwise `--apply`
+  comments ` review` once (only on a PR whose author is the `gh`
+  user) and waits for a review of the head, at most `--codex-wait`; none by
+  then, or "usage limits" in answer, stops. `--plan` asks nothing, it says
+  "review is for <commit>, head is <commit>" and whether it stands;
+- **usage limits** (Codex's comment "You have reached your Codex usage
+  limits…" after the last commit, or a failed state with such a comment):
+  said as it is and a stop — no review is no clean review;
+- **failed** for another reason: a stop;
+- no state comment and no limit notice: Codex did not review this PR; it
+  goes on, the plan says "no review on this PR".
+
+`--no-codex-ok` is the owner's word to merge without Codex's review: usage
+limits, a failed review and one still running after the wait then go on
+(the log says so). An unanswered note still stops.
+
+The tests (`src/land/tests.rs`, `src/land/resolve.rs`,
+`src/land/review.rs`) run real git on a bare `origin` in
+`target/land-tests` with a fake `gh` (written out of process,
+`test_support::write_script`) that answers from files and from that
+repository, merges by squashing into it, deletes the branch and moves the
+PRs based on it to main as GitHub does: the plan (green, red, list-only
+conflicts, conflict in code, code among `pub mod` lines, Codex unanswered,
+the order, a stack), the union of each kind and the local checks after it
+(green: merged; red: stopped, nothing pushed), merging; stacks — moved to
+main by GitHub and found by headline and author date, on a kept branch
+(the base changed before the push), and the control: the same stack with
+the merged PR's commits unknown must stop on a conflict in code; Codex —
+running then completed (merged), running past the wait, a finding on the
+last commit, usage limits (stop, then merged with `--no-codex-ok`); a merge
+whose answer is lost; a new head without checks (closed and reopened once);
+the stops on a conflict in code, on red CI and on an unanswered Codex note
+(also one on a later page of threads), on a PR from a fork (the others
+planned as usual), and that a PR outside the list is not touched.
+
 ## GitHub notifications: `notifications`
 
 `brighella notifications` reads what GitHub notified us about, so that the

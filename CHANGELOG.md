@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- `land` lands stacked PRs and waits for Codex. A PR built on a PR of ours
+  merged by squash (its base still that branch, or moved to main by GitHub
+  while its commits carry the merged PR's — matched by id or, after a
+  rebase, by headline and author date) goes onto main with `git rebase
+  --onto` without the merged PR's commits; its base is changed before the
+  push so the push starts the CI; a new head without checks is closed and
+  reopened once. Conflicts where both sides only added lines are kept from
+  both: `CHANGELOG.md`, `docs/*.md`, the `pub mod` list of `src/lib.rs`
+  and the table of `src/commands.rs` (sorted, no repeats; a line inside a
+  hunk shaped like a conflict marker is an ambiguous conflict and stops); then fmt,
+  clippy `-D warnings` and the tests run locally (`--check`, through
+  `heavy-run`), red stops before the push; a conflict in code stops.
+  Codex's review state (`codex-review-state:v1`) is waited for while it
+  runs (`--codex-wait`, 15 min); usage limits, a failed review or one still
+  running stop unless the owner gives `--no-codex-ok`. A review of another
+  commit than the head stands only when the whole PR is the same change
+  (patch-id, as after our own rebase); otherwise `@codex review` is asked
+  once and its review of the head waited for. A stacked commit matched by
+  headline and date must have the same patch-id (`--verbatim`: whitespace
+  counts), else the stack stops; so must every commit before the cut (an
+  own commit there stops); merged PRs are read in full (a list that
+  may be cut stops). A merge counts only when GitHub shows the PR MERGED,
+  whatever `gh` exited with.
 - Codex review notes on #34–#54 checked on main and the real ones fixed:
   `notifications` reads a PR's review comments always (a reply in an old
   thread was missed); `machine-health` and `load-watch` take an unread
