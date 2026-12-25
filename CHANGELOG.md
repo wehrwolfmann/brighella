@@ -11,6 +11,13 @@
 - `[stand] vm_only`: the robot inside the machine (`--vm-guest`, a live run
   there) runs the scenario; it was skipped there as off its machine, so a
   `vm_only` scenario never ran anywhere.
+- `j2me-check --suite`: an `engine-order` suite decompiles the same jars
+  with several Arlecchino engine lists (`[[suite.variant]]`: another order,
+  an engine more or less) and compares each with the reference on the
+  gate's numbers — isolated errors, whole-tree errors, classes still
+  failing, semdiff — by jar (`engine-order.md`) and in total; a variant's
+  `claim` (`not-worse`, `better`) must hold. Its built-in negative control
+  cuts the reference down to one engine and requires it to be judged worse.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
   that no longer replays is recorded again from the same events with the
   midp-rt under test (`replay --hashes-out`); the new file replaces it only

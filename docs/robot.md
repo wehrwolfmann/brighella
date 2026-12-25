@@ -2516,6 +2516,37 @@ samples = ["~/…/a.mp3", "~/…/b.amr"]
   argv = ["{arlecchino}", "twin", "ios", "names", "{golden}/ios-elven/out", "~/…/names.map", "{out}/names.map"]
   ```
 
+* `engine-order`: the same jars (`jars`; a folder stands for its `*.jar`)
+  decompiled with several engine lists, each a `[[suite.variant]]` with an
+  Arlecchino engine config (`config`: another order — the first engine wins
+  a tie —, an engine more or less, another build of an engine). Every run is
+  `{arlecchino} decompile JAR -o … --config CONFIG` plus `decompile_args`
+  (default `--no-metrics --semdiff`); its numbers are the gate's: the
+  isolated error sum, the whole-tree errors (javac stops at 100), the
+  classes still failing, the semdiff-flagged methods. Each variant is
+  compared with the `reference` (default: the first) on the totals: better
+  (lower in one number, higher in none), equal, worse or mixed; a `claim`
+  (`not-worse`, `better`) must be borne out, else the row is `FAIL`. All
+  numbers by jar land in `engine-order.md` of the suite's folder. Its
+  built-in control cuts the reference down to its first engine and requires
+  it to be judged worse (`BLIND` otherwise; `SKIP` when the reference gave
+  no result). `resume = true` keeps a run whose log already holds a result
+  (an interrupted comparison goes on where it stopped).
+
+```toml
+[[suite]]
+name = "sporeflower-first"
+kind = "engine-order"
+jars = ["~/j2me"]
+[[suite.variant]]
+name = "current"
+config = "~/cfg/current.toml"
+[[suite.variant]]
+name = "sporeflower-first"
+config = "~/cfg/sporeflower-first.toml"
+claim = "not-worse"
+```
+
 **Every check can fail.** A check that cannot fail proves nothing, so each
 suite carries negative controls — the same check on a spoiled input, which
 must come out FAILED, or the suite is `BLIND` (a failure):
