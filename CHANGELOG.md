@@ -89,6 +89,19 @@
   SDDM…» translated with another sentence in de, es, fr (fixed since).
   Plural forms are checked one by one against their source; CJK is told by
   the header or by all translations.
+- `pre-review`: the kinds of mistakes Codex kept finding in our pull requests,
+  looked for in a branch before the pull request: only the added lines of
+  Rust files (diff against the merge base with `--base`, origin/main by
+  default), each with its function around it. Fourteen kinds: first page
+  only, a cut result called complete, unknown taken as 0, a swallowed write
+  error, stale state, look-alike identity, relative paths into another cwd,
+  a path told by its `/`, same-name collisions, non-atomic replacement,
+  env against config, a key overwritten in a loop, hand-quoted shell
+  scripts, guessed parsing of another program's output. A finding names the
+  Codex note it comes from; `// pre-review: allow KIND — reason` silences one
+  on purpose. `--replay PR…` runs the rules on the diffs Codex reviewed: on
+  #34–#60 they would have caught 28 of 51 notes (25 for the right reason);
+  what stays with Codex is in docs/pre-review.md.
 - Codex review notes on #34–#54 checked on main and the real ones fixed:
   `notifications` reads a PR's review comments always (a reply in an old
   thread was missed); `machine-health` and `load-watch` take an unread
