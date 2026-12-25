@@ -48,6 +48,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "load-watch", reach: Brighella, run: crate::load_watch::main, usage: "load-watch [--every S] [--log FILE] [--once] | load-watch summary FILE" },
     Command { name: "machine-health", reach: AllRobots, run: crate::machine_health::main, usage: "machine-health [--json] [--strict] (see docs/robot.md)" },
     Command { name: "merge-sanity", reach: Brighella, run: crate::merge_sanity::main, usage: "merge-sanity [--repo DIR] [--since REV] [--json] (see docs/merge-sanity.md)" },
+    Command { name: "mutate", reach: Brighella, run: crate::mutate::main, usage: "mutate [--repo DIR] [--base REV] [--max N] [--timeout SECS] [--json] [-- TEST_CMD…] (see docs/mutate.md)" },
     Command { name: "notifications", reach: Brighella, run: crate::notifications::main, usage: "notifications [--since 12h] [--all] [--json] [--mark-read]" },
     Command { name: "package-watch", reach: Brighella, run: crate::package_watch::main, usage: "package-watch [--config FILE] [--force NAME] [--updates FILE|-] [--json] (see docs/package-watch.md)" },
     Command { name: "path-robust", reach: Brighella, run: crate::path_robust::main, usage: "path-robust --repo DIR [--work DIR] [--name NAME]… [--no-heavy] [--no-control] [--keep] [-- CMD…] (see docs/path-robust.md)" },

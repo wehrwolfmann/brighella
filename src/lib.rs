@@ -46,6 +46,7 @@ pub mod land;
 pub mod load_watch;
 pub mod machine_health;
 pub mod merge_sanity;
+pub mod mutate;
 pub mod name_grade;
 pub mod notifications;
 pub mod package_watch;

@@ -13,6 +13,19 @@
   itself: the session stand's beacon wrote to `'LOG'` unquoted, so a log
   path with a `'` broke it; now quoted. `shell_quote` lives once in
   `src/util.rs` (was in `vm_stand`, `scenario`, `stand_system`).
+- `mutate`: do the tests of a branch's new lines catch anything? The added
+  lines of Rust code under `src/` (not tests, not `#[cfg(test)]`) get one
+  small mistake at a time — `==` ↔ `!=`, `<` ↔ `>=`, `>` ↔ `<=`, `&&` ↔
+  `||`, a dropped `!`, `true` ↔ `false`, an early `return Err`/`bail!`
+  that never fires, a returned `Some(x)` → `None`, `+ 1` ↔ `- 1`,
+  `x.is_empty()` → `!x.is_empty()` — each built and tested in a copy made by
+  `git archive` under `~/build/mutate/` (the checkout is only read; its own
+  build folder kept between mutants), through `heavy-run`, with a time
+  limit. Survivors are where the tests are blind: `file:line`, rule, change;
+  exit 3. Mutants that do not build are skipped. `--max` (40) spreads the
+  choice evenly over files and places, the same every time. A crate of its
+  own checks the method first (one mutant must die, one must live), else
+  BLIND, exit 1. See `docs/mutate.md`.
 - `land` lands stacked PRs and waits for Codex. A PR built on a PR of ours
   merged by squash (its base still that branch, or moved to main by GitHub
   while its commits carry the merged PR's — matched by id or, after a
