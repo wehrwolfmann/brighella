@@ -12521,33 +12521,16 @@ except = ["Restore"]
         std::fs::create_dir_all(&dir).unwrap();
         // The script calls itself by name: the guard stops the second level.
         let real = dir.join("real");
-        std::fs::write(&real, "#!/bin/sh\necho level\nfakecmd \"$@\"\n").unwrap();
+        crate::test_support::write_script(&real, "#!/bin/sh\necho level\nfakecmd \"$@\"\n");
         let guard = dir.join("fakecmd");
-        std::fs::write(
+        crate::test_support::write_script(
             &guard,
-            stand_command_guard("fakecmd", &real.to_string_lossy()),
-        )
-        .unwrap();
-        for f in [&real, &guard] {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        // A parallel test that forks while the script was open for writing
-        // leaves the child a copy of that descriptor until its exec: the
-        // kernel answers ETXTBSY for that moment. Try again, as a shell would.
-        let mut tries = 0;
-        let out = loop {
-            match std::process::Command::new(&guard)
-                .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
-                .output()
-            {
-                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 => {
-                    tries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                r => break r.unwrap(),
-            }
-        };
+            &stand_command_guard("fakecmd", &real.to_string_lossy()),
+        );
+        let out = std::process::Command::new(&guard)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .output()
+            .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "level\n");
         assert!(String::from_utf8_lossy(&out.stderr).contains("called itself"));
         assert_eq!(out.status.code(), Some(125));

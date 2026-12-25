@@ -2159,17 +2159,14 @@ mod tests {
         // a fake `arlecchino replay`: the runtime under test draws "fresh";
         // the flaky game draws something else in the second verifying replay
         let arl = root.join("arlecchino");
-        std::fs::write(
+        crate::test_support::write_script(
             &arl,
             "#!/bin/sh\nfile=$2; shift 2; hashes=; jar=; out=\n\
              while [ $# -gt 0 ]; do case $1 in --hashes-out) hashes=$2; shift;; --jar) jar=$2; shift;; -o) out=$2; shift;; esac; shift; done\n\
              [ -n \"$hashes\" ] && printf '{\"ticks\": 3, \"env\": {\"codec\": \"codec-1/x\"}, \"frames\": [{\"tick\": 0, \"sha256\": \"fresh\"}]}\\n' > \"$hashes\"\n\
-             case $jar$out in *flaky*verify-2*) exit 5;; esac\n\
+             case ${jar##*/}:${out##*/} in flaky.jar:verify-2) exit 5;; esac\n\
              grep -q '\"fresh\"' \"$file\" && exit 0\nexit 5\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&arl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let old = r#"{"format":"midp-playthrough","ticks":3,"env":{"text":"t"},"meta":{"source":"tick script"},"events":[{"tick":1,"key":"FIRE","action":"press"}],"frames":[{"tick":0,"sha256":"stale"}]}"#;
         let mut list = String::from("# name\tticks\tplaythrough\tjar\n");
         for g in ["good", "flaky"] {
@@ -2392,16 +2389,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("work")).unwrap();
         let arl = root.join("arlecchino");
-        std::fs::write(
+        crate::test_support::write_script(
             &arl,
             "#!/bin/sh\necho run >> \"$(dirname \"$0\")/runs\"\n\
              n=$(sed -n 's/^n=//p' \"$6\"); j=$(cat \"$2\")\n\
              echo \"RESULT merged: isolated-sum=$((n + j)), whole-tree errors=0 (classes still failing: 0)\"\n\
              echo '  no semantic drift flagged.'\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&arl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let r = Runner {
             env: quiet_env(&root.join("work")),
             timeout: Duration::from_secs(30),
@@ -2448,7 +2442,7 @@ mod tests {
         assert_eq!((isolated(&s), runs(&root)), (8, 4), "other options");
         let mut script = std::fs::read_to_string(&arl).unwrap();
         script.push_str("# rebuilt\n");
-        std::fs::write(&arl, script).unwrap();
+        crate::test_support::write_script(&arl, &script);
         assert_eq!((isolated(&s), runs(&root)), (8, 5), "another binary");
         assert_eq!((isolated(&s), runs(&root)), (8, 5), "and reused again");
         let _ = std::fs::remove_dir_all(&root);

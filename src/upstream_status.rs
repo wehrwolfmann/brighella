@@ -2511,7 +2511,6 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
     fn act(who: &str, at: &str) -> Activity {
@@ -2952,9 +2951,9 @@ mod tests {
         }
 
         fn script(&self, name: &str, body: &str) -> String {
-            let p = self.file(name, &format!("#!/bin/sh\n{body}\n"));
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            p
+            let p = self.dir.join(name);
+            crate::test_support::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
+            p.to_string_lossy().into_owned()
         }
 
         fn page(&self, name: &str, nodes: &[&str]) -> String {

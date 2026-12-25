@@ -57,6 +57,8 @@ pub mod secret;
 pub mod session_stand;
 pub mod stand_network;
 pub mod stand_system;
+#[cfg(test)]
+mod test_support;
 pub mod tray;
 pub mod upstream_main;
 pub mod upstream_status;
