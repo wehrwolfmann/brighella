@@ -10893,6 +10893,13 @@ fn attach_live(
     Ok(Session::new(at, found.0, found.1, found.2))
 }
 
+/// A `vm_only` scenario is skipped off its machine: on this machine's live
+/// session or stand (`--live`, `--no-vm`). The robot INSIDE the machine
+/// (`--vm-guest`, which is a live run there) is where it belongs.
+fn vm_only_skipped(a: &Args, vm_only: bool) -> bool {
+    vm_only && !a.vm_guest && (a.live || a.no_vm)
+}
+
 fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut scen: Scenario = sc::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -10900,7 +10907,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     clean_out(&a.out)?;
     // A VM stand: the machine boots and the robot runs inside it.
     let vm = a.vm.as_deref().or(scen.stand.vm.as_deref());
-    if scen.stand.vm_only && (a.live || a.no_vm) {
+    if vm_only_skipped(a, scen.stand.vm_only) {
         let why = format!(
             "SKIPPED: the scenario runs only in its virtual machine \"{}\" (use --with-vm)",
             vm.unwrap_or("?")
@@ -12007,6 +12014,23 @@ mod tests {
         assert_eq!(a.query, "cat");
         assert_eq!(a.tabs, 5);
         assert!(parse_args(&["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn a_vm_only_scenario_runs_in_its_guest_and_nowhere_else() {
+        let with = |live: bool, no_vm: bool, guest: bool| {
+            let mut a = parse_args(&[]).unwrap();
+            (a.live, a.no_vm, a.vm_guest) = (live, no_vm, guest);
+            a
+        };
+        // Inside the machine (--vm-guest is a live run there): it runs.
+        assert!(!vm_only_skipped(&with(true, false, true), true));
+        // On this machine's live session or stand: skipped.
+        assert!(vm_only_skipped(&with(true, false, false), true));
+        assert!(vm_only_skipped(&with(false, true, false), true));
+        // The host that boots the machine, and scenarios without vm_only.
+        assert!(!vm_only_skipped(&with(false, false, false), true));
+        assert!(!vm_only_skipped(&with(true, false, false), false));
     }
 
     #[test]

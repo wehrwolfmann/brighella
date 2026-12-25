@@ -8,6 +8,9 @@
   image-based systems (Fedora Kinoite, openSUSE Aeon, Vanilla OS, NixOS,
   SteamOS) boot only in UEFI mode. The machine's own files are never
   written.
+- `[stand] vm_only`: the robot inside the machine (`--vm-guest`, a live run
+  there) runs the scenario; it was skipped there as off its machine, so a
+  `vm_only` scenario never ran anywhere.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
   that no longer replays is recorded again from the same events with the
   midp-rt under test (`replay --hashes-out`); the new file replaces it only
