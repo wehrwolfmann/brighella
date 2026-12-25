@@ -1,6 +1,7 @@
 //! `brighella weblate-watch` through the binary, on stand-ins for curl and
 //! secret-tool: the message without a key, and no key in any output.
 
+use brighella::util::shell_quote as q;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -87,10 +88,10 @@ fn the_key_stays_out_of_every_output() {
         &d,
         "curl",
         &format!(
-            "echo \"$*\" >> '{}'\ncat > /dev/null\nfor u; do :; done\ncase \"$u\" in\n  *statistics/) cat '{}'; printf '\\n200' ;;\n  *) cat '{}'; printf '\\n200' ;;\nesac",
-            args_log.display(),
-            stats.display(),
-            units.display()
+            "echo \"$*\" >> {}\ncat > /dev/null\nfor u; do :; done\ncase \"$u\" in\n  *statistics/) cat {}; printf '\\n200' ;;\n  *) cat {}; printf '\\n200' ;;\nesac",
+            q(&args_log.to_string_lossy()),
+            q(&stats.to_string_lossy()),
+            q(&units.to_string_lossy())
         ),
     );
     let conf = config(&d, &curl, &st);

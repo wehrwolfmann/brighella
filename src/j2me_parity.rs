@@ -524,16 +524,24 @@ mod tests {
         std::fs::write(golden.join("stderr.txt"), "").unwrap();
         std::fs::write(golden.join("exit.txt"), "exit 0\n").unwrap();
         std::fs::write(golden.join("out/a.tsv"), "x\t1\n").unwrap();
+        // `{out}` as an argument of its own (`$1`): a folder with a space or
+        // a quote in its name stays one word
         let case = |argv: &str| Case {
             name: "echo".into(),
-            argv: vec!["sh".into(), "-c".into(), argv.into()],
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                argv.into(),
+                "sh".into(),
+                "{out}".into(),
+            ],
             compare: None,
             tolerance: None,
         };
         let vars = BTreeMap::new();
         let g = d.join("golden").to_string_lossy().into_owned();
         let work = d.join("work");
-        let good = case("echo 'pairs: 14'; mkdir out; printf 'x\\t1\\n' > {out}/out/a.tsv");
+        let good = case("echo 'pairs: 14'; mkdir out; printf 'x\\t1\\n' > \"$1/out/a.tsv\"");
         let rows = run(
             &g,
             std::slice::from_ref(&good),
@@ -603,8 +611,11 @@ mod tests {
             argv: vec![
                 "sh".into(),
                 "-c".into(),
-                "cat {golden}/rel/stdout.txt; mkdir -p {out}/out; printf 'x\\t1\\n' > {out}/out/a.tsv"
+                "cat \"$1/rel/stdout.txt\"; mkdir -p \"$2/out\"; printf 'x\\t1\\n' > \"$2/out/a.tsv\""
                     .into(),
+                "sh".into(),
+                "{golden}".into(),
+                "{out}".into(),
             ],
             compare: None,
             tolerance: None,

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Tests pass in a folder with a space, a quote or non-ASCII letters in its
+  name (found by `path-robust`: 29 tests were red there). The fake tools of
+  the tests take paths through `util::shell_quote` or as arguments of their
+  own (`"$1"`) instead of pasting them into `'…'` or bare: `land`'s fake
+  `gh` (its `$G` and its loop over `ls` split on a space; a `--check`
+  path not quoted), `j2me_parity` (wrote outside its folder),
+  `j2me_twins` (the fake compiler logs its arguments split by tabs),
+  `notifications`, `upstream_status`, `weblate_watch`, `palm`. The program
+  itself: the session stand's beacon wrote to `'LOG'` unquoted, so a log
+  path with a `'` broke it; now quoted. `shell_quote` lives once in
+  `src/util.rs` (was in `vm_stand`, `scenario`, `stand_system`).
 - `land` lands stacked PRs and waits for Codex. A PR built on a PR of ours
   merged by squash (its base still that branch, or moved to main by GitHub
   while its commits carry the merged PR's — matched by id or, after a

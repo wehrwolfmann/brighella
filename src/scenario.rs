@@ -1031,7 +1031,7 @@ pub const STAND_BLOCKED_COMMANDS: &[&str] = &[
 /// as an argument (`pkexec bash -c '… > /tmp/x.log'`), each file once. The
 /// stub never runs what it was given.
 pub fn blocked_stub_script(blocked_log: &str, replies: &[(String, String, i32)]) -> String {
-    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let q = crate::util::shell_quote;
     // Every call with its time (epoch seconds): `called … after_lock` tells
     // a call made while a lock was held from one made after.
     let mut out = format!(
@@ -1098,8 +1098,8 @@ pub fn stand_command_guard(name: &str, script: &str) -> String {
          fi\n\
          BRIGHELLA_STAND_IN_{var}=1\n\
          export BRIGHELLA_STAND_IN_{var}\n\
-         exec '{}' \"$@\"\n",
-        script.replace('\'', "'\\''")
+         exec {} \"$@\"\n",
+        crate::util::shell_quote(script)
     )
 }
 
@@ -1434,7 +1434,7 @@ pub fn shell_word(s: &str) -> String {
     if plain {
         s.to_string()
     } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
+        crate::util::shell_quote(s)
     }
 }
 

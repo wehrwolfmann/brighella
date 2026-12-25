@@ -2531,6 +2531,7 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::shell_quote as q;
     use std::time::Instant;
 
     fn act(who: &str, at: &str) -> Activity {
@@ -2828,7 +2829,10 @@ mod tests {
         );
         let gh = f.script(
             "gh",
-            &format!("case \"$*\" in\n  'api user'*) echo me ;;\n  *) cat '{page}' ;;\nesac"),
+            &format!(
+                "case \"$*\" in\n  'api user'*) echo me ;;\n  *) cat {page} ;;\nesac",
+                page = q(&page)
+            ),
         );
         let cfg = f.config(&gh, "false", "false", "");
         let mut old = State::default();
@@ -2871,7 +2875,11 @@ mod tests {
         let p2 = f.file("p2.json", &mr_page(1000, 1));
         let glab = f.script(
             "glab",
-            &format!("case \"$*\" in\n  *'&page=2') cat '{p2}' ;;\n  *) cat '{p1}' ;;\nesac"),
+            &format!(
+                "case \"$*\" in\n  *'&page=2') cat {p2} ;;\n  *) cat {p1} ;;\nesac",
+                p1 = q(&p1),
+                p2 = q(&p2)
+            ),
         );
         let cfg = f.config(
             "false",
@@ -2887,7 +2895,7 @@ mod tests {
             Some("2026-12-21T00:00:00Z")
         );
         // A list that never ends: read up to the limit, the source not complete.
-        let glab = f.script("glab", &format!("cat '{p1}'"));
+        let glab = f.script("glab", &format!("cat {}", q(&p1)));
         let cfg = f.config(
             "false",
             &glab,
@@ -2993,7 +3001,9 @@ mod tests {
             self.script(
                 "gh",
                 &format!(
-                    "case \"$*\" in\n  'api user'*) echo me ;;\n  *is:open*) cat '{o}' ;;\n  *is:closed*) cat '{c}' ;;\n  *) echo \"fake gh: $*\" >&2; exit 1 ;;\nesac"
+                    "case \"$*\" in\n  'api user'*) echo me ;;\n  *is:open*) cat {o} ;;\n  *is:closed*) cat {c} ;;\n  *) echo \"fake gh: $*\" >&2; exit 1 ;;\nesac",
+                    o = q(&o),
+                    c = q(&c),
                 ),
             )
         }
@@ -3149,7 +3159,11 @@ mod tests {
         let glab = f.script(
             "glab",
             &format!(
-                "case \"$*\" in\n  *notes*) cat '{notes}' ;;\n  *pipelines*) cat '{pipes}' ;;\n  *merge_requests/1601*) cat '{mr_one}' ;;\n  *scope=created_by_me*) cat '{mr_list}' ;;\n  *) exit 1 ;;\nesac"
+                "case \"$*\" in\n  *notes*) cat {notes} ;;\n  *pipelines*) cat {pipes} ;;\n  *merge_requests/1601*) cat {mr_one} ;;\n  *scope=created_by_me*) cat {mr_list} ;;\n  *) exit 1 ;;\nesac",
+                notes = q(&notes),
+                pipes = q(&pipes),
+                mr_one = q(&mr_one),
+                mr_list = q(&mr_list),
             ),
         );
         let bugs = f.file(
@@ -3163,7 +3177,7 @@ mod tests {
         );
         let curl = f.script(
             "curl",
-            &format!("for a; do last=$a; done\ncase \"$last\" in\n  */comment*) cat '{comments}' ;;\n  *) cat '{bugs}' ;;\nesac"),
+            &format!("for a; do last=$a; done\ncase \"$last\" in\n  */comment*) cat {comments} ;;\n  *) cat {bugs} ;;\nesac", comments = q(&comments), bugs = q(&bugs)),
         );
         let cfg = f.config(
             "false",
@@ -3216,9 +3230,12 @@ mod tests {
         let curl = f.script(
             "curl",
             &format!(
-                "printf '%s\\n' \"$@\" >> '{a}'\ncase \" $* \" in *' --config - '*) cat >> '{i}' ;; esac\nfor x; do last=$x; done\ncase \"$last\" in\n  */rest/whoami) echo '{{\"id\":7,\"name\":\"me@example.org\"}}' ;;\n  */comment*) cat '{comments}' ;;\n  *resolution=---*) cat '{open}' ;;\n  *rest/bug?id=*) cat '{listed}' ;;\n  *) echo '{{\"bugs\":[]}}' ;;\nesac",
-                a = args.display(),
-                i = stdin.display()
+                "printf '%s\\n' \"$@\" >> {a}\ncase \" $* \" in *' --config - '*) cat >> {i} ;; esac\nfor x; do last=$x; done\ncase \"$last\" in\n  */rest/whoami) echo '{{\"id\":7,\"name\":\"me@example.org\"}}' ;;\n  */comment*) cat {comments} ;;\n  *resolution=---*) cat {open} ;;\n  *rest/bug?id=*) cat {listed} ;;\n  *) echo '{{\"bugs\":[]}}' ;;\nesac",
+                a = q(&args.to_string_lossy()),
+                i = q(&stdin.to_string_lossy()),
+                comments = q(&comments),
+                open = q(&open),
+                listed = q(&listed),
             ),
         );
         (curl, args, stdin)
@@ -3329,9 +3346,9 @@ mod tests {
         let glab = f.script(
             "glab",
             &format!(
-                "printf '%s' \"$GITLAB_TOKEN\" > '{}'\nprintf '%s\\n' \"$@\" >> '{}'\necho '[]'",
-                tok.display(),
-                args.display()
+                "printf '%s' \"$GITLAB_TOKEN\" > {}\nprintf '%s\\n' \"$@\" >> {}\necho '[]'",
+                q(&tok.to_string_lossy()),
+                q(&args.to_string_lossy())
             ),
         );
         let st = f.script(
@@ -3486,7 +3503,10 @@ mod tests {
         let gh = f.script(
             "gh",
             &format!(
-                "case \"$*\" in\n  'api user'*) echo me ;;\n  *is:open*) cat '{open}' ;;\n  *pulls/1524/files*) cat '{files}' ;;\n  *contents/src/plan.zig?ref=master*) cat '{plan}' ;;\n  *contents/*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;\n  *) exit 1 ;;\nesac"
+                "case \"$*\" in\n  'api user'*) echo me ;;\n  *is:open*) cat {open} ;;\n  *pulls/1524/files*) cat {files} ;;\n  *contents/src/plan.zig?ref=master*) cat {plan} ;;\n  *contents/*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;\n  *) exit 1 ;;\nesac",
+                open = q(&open),
+                files = q(&files),
+                plan = q(&plan),
             ),
         );
         let cfg = f.config(&gh, "false", "false", "");

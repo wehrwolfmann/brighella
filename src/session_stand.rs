@@ -264,8 +264,9 @@ pub fn beacon_script(id: &str, log: &str) -> String {
         "#!/bin/sh\n\
          how=direct\n\
          [ -n \"${{INVOCATION_ID:-}}\" ] && how=\"unit:$(sed 's#.*/##' /proc/self/cgroup)\"\n\
-         echo \"$(date +%T.%N) STAYS id={id} how=$how args=[$*] XDG_CURRENT_DESKTOP=${{XDG_CURRENT_DESKTOP:-}} WAYLAND_DISPLAY=${{WAYLAND_DISPLAY:-}}\" >> '{log}'\n\
-         exec sleep 600\n"
+         echo \"$(date +%T.%N) STAYS id={id} how=$how args=[$*] XDG_CURRENT_DESKTOP=${{XDG_CURRENT_DESKTOP:-}} WAYLAND_DISPLAY=${{WAYLAND_DISPLAY:-}}\" >> {log}\n\
+         exec sleep 600\n",
+        log = crate::util::shell_quote(log)
     )
 }
 
@@ -2780,6 +2781,29 @@ fn run_steps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A log in a folder with a space, a quote and a non-ASCII letter is
+    /// still the one the beacon writes to.
+    #[test]
+    fn the_beacon_writes_to_a_log_with_a_quote_in_its_path() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("beacon it's ü {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("beacon.log");
+        let script = beacon_script("rexon", &log.to_string_lossy()).replace("exec sleep 600\n", "");
+        let ok = std::process::Command::new("sh")
+            .args(["-c", &script, "beacon", "--tray"])
+            .env_remove("INVOCATION_ID")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(starts_of(&text, "rexon"), ["direct"], "{text}");
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     #[test]
     fn gdm_logs_the_user_in_by_its_own_config() {

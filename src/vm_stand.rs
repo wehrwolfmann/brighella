@@ -34,6 +34,7 @@
 //! Pure decisions (the description, the qemu command line, the busy check,
 //! the typed line, the newest delivered file) have tests here.
 
+use crate::util::shell_quote;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -1688,10 +1689,6 @@ fn take_machine(
         ));
         std::thread::sleep((end - now).min(Duration::from_secs(60)));
     }
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Runs the scenario in the machine. `Ok((report, code))` as a scenario
