@@ -108,6 +108,11 @@ What people wait for from us in our own repositories (`brighella inbox`) is
 in [docs/inbox.md](docs/inbox.md); the traces of a conflict merged badly
 (`brighella merge-sanity`) in [docs/merge-sanity.md](docs/merge-sanity.md).
 
+Tests that depend on the name of their folder: [docs/path-robust.md](docs/path-robust.md);
+bringing the installed Arlecchino tools up to its main:
+[docs/tools-refresh.md](docs/tools-refresh.md); checking the CI workflow files
+before a push: [docs/ci-lint.md](docs/ci-lint.md).
+
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE).

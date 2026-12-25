@@ -1,0 +1,31 @@
+# brighella tools-refresh --config FILE [--dry-run]  (see docs/tools-refresh.md)
+# The tools built from Arlecchino's checkout and where they are installed.
+
+# The source checkout: what is installed must be a build of its HEAD.
+source = "~/Projects/arlecchino"
+# Builds and suites go through the shared queue (6 threads); [] — directly.
+heavy = ["heavy-run"]
+# Refuse a checkout with uncommitted changes to tracked files.
+require_clean = true
+# Build and suite logs.
+log_dir = "~/build/tools-refresh"
+
+[[tool]]
+name = "arlecchino"
+build = ["cargo", "build", "--release", "--bin", "arlecchino"]
+built = "target/release/arlecchino"
+install = ["~/build/teach-arl/arl-bin/arlecchino"]
+mode = "755"
+
+[[tool]]
+name = "midp-rt"
+build = ["bash", "midp-rt/build.sh"]
+built = "midp-rt/build/midp-rt.jar"
+install = ["~/.arlecchino/engines/midp-rt.jar", "~/build/teach-arl/rt/midp-rt.jar"]
+mode = "644"
+# built only when the checkout's build is missing or older than its sources
+fresh = "midp-rt"
+
+[after]
+config = "~/.config/brighella/j2me-corpus.toml"
+suites = ["midp-rt-fresh-installed", "game-regressions"]

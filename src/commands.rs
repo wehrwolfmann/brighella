@@ -37,6 +37,7 @@ use Reach::{AllRobots, Brighella};
 pub const COMMANDS: &[Command] = &[
     Command { name: "agents", reach: Brighella, run: crate::agents::main, usage: "agents [--config FILE] [--json] [--all] (see docs/agents.md)" },
     Command { name: "autoplay", reach: Brighella, run: crate::autoplay::main, usage: "autoplay (build|run|export|edge-check|witness|status|service|install-service) [GAME.toml] … (see docs/autoplay.md)" },
+    Command { name: "ci-lint", reach: Brighella, run: crate::ci_lint::main, usage: "ci-lint [--repo DIR] [--no-actionlint] [--json] (see docs/ci-lint.md)" },
     Command { name: "codex-review", reach: Brighella, run: crate::codex_review::main, usage: "codex-review [--repo OWNER/REPO]… [--json]" },
     Command { name: "edge-check", reach: AllRobots, run: crate::palm::main, usage: "edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]" },
     Command { name: "grade", reach: Brighella, run: crate::name_grade::main, usage: "grade (metrics|truth|twin|map|corpus-sum|…) … (see brighella grade --help)" },
@@ -49,7 +50,9 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "merge-sanity", reach: Brighella, run: crate::merge_sanity::main, usage: "merge-sanity [--repo DIR] [--since REV] [--json] (see docs/merge-sanity.md)" },
     Command { name: "notifications", reach: Brighella, run: crate::notifications::main, usage: "notifications [--since 12h] [--all] [--json] [--mark-read]" },
     Command { name: "package-watch", reach: Brighella, run: crate::package_watch::main, usage: "package-watch [--config FILE] [--force NAME] [--updates FILE|-] [--json] (see docs/package-watch.md)" },
+    Command { name: "path-robust", reach: Brighella, run: crate::path_robust::main, usage: "path-robust --repo DIR [--work DIR] [--name NAME]… [--no-heavy] [--no-control] [--keep] [-- CMD…] (see docs/path-robust.md)" },
     Command { name: "playthrough", reach: AllRobots, run: crate::playthrough::main, usage: "playthrough (record|replay|compare) ... --runtime FACTS.toml" },
+    Command { name: "tools-refresh", reach: Brighella, run: crate::tools_refresh::main, usage: "tools-refresh [--config FILE] [--dry-run] (see docs/tools-refresh.md)" },
     Command { name: "upstream-dupes", reach: Brighella, run: crate::upstream_dupes::main, usage: "upstream-dupes (--where SPEC)… [--json] \"QUERY\"" },
     Command { name: "upstream-main", reach: Brighella, run: crate::upstream_main::main, usage: "upstream-main --config FILE [--only NAME] [--build] [--json]" },
     Command { name: "upstream-status", reach: AllRobots, run: crate::upstream_status::main, usage: "upstream-status [--config FILE] [--since-state FILE] [--json] [--all]" },

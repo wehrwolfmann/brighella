@@ -40,3 +40,5 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # Upstream checks (`upstream-main`): a line a merged change must have left;
 # `package-watch`: expected output of a check as a regular expression.
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
+# `ci-lint`: GitHub workflow files read as YAML when actionlint is not there.
+yaml-rust2 = { version = "0.13", default-features = false }
