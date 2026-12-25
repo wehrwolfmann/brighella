@@ -29,6 +29,17 @@
   `right-wrong` prints the JSON line a `[[grade]]` of `j2me-check --audits`
   reads; `self-test` spoils a known case and fails when a spoil goes unseen.
   The outputs are those of the scripts, byte for byte.
+- `upstream-status`: a summary of our pull requests, merge requests,
+  issues and bugs in other projects — GitHub (`gh`), GitLab instances
+  (`glab`), Bugzilla (REST) — grouped by what needs doing: merged/closed
+  since the last summary, a person (not a bot) answered (with the first 200
+  characters of it), needs a rebase, CI red (marked when their base branch
+  is red too), needs a look (whatever the rules cannot settle: a bot-like
+  login not on the bot list, changes requested, closed without a merge, a
+  changed title, an unknown state, a part that could not be read),
+  unchanged. The last line accounts for every item checked. A state file
+  remembers the last look; a failing or hanging source is named and the
+  others still report. `--json` for scripts.
 - `j2me-check --suite … --update-recordings`: a `replay-list` recording
   that no longer replays is recorded again from the same events with the
   midp-rt under test (`replay --hashes-out`); the new file replaces it only

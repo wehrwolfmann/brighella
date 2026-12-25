@@ -2639,3 +2639,89 @@ hold_ms = 600
 The facts say where the game's screen is in the window: `screen_origin =
 [0, 23]` for midp-rt's window (its menu bar is 23 pixels high). A recording
 with such touches is version 5; one with keys only stays version 4.
+
+## Our pull requests elsewhere: `upstream-status`
+
+What happened to our pull requests, merge requests, issues and bugs in
+other people's projects since the last look — a few lines instead of a pile
+of notification mails.
+
+```text
+<robot> upstream-status [--config FILE] [--since-state FILE] [--json] [--all] [--no-save]
+```
+
+Sources, each asked in a thread of its own, every call with a timeout
+(`timeout_s`) and one retry; a source that fails is named on a `!` line and
+the others still report:
+
+* **GitHub** through `gh` (logged in): one GraphQL search for every open PR
+  and issue whose author we are, outside our own repositories
+  (`exclude_owners`, default: our login) — state, mergeability, the checks
+  of the head commit and of the base branch, the last comments and reviews.
+  Once there is a state file, a second search finds what was merged or
+  closed since.
+* **GitLab** through `glab api --hostname HOST`: the open merge requests we
+  opened on each of `[gitlab] hosts`, and single ones by URL
+  (`merge_requests`) — conflicts, the head pipeline (and their base
+  branch's last pipeline when ours is red), the notes.
+* **Bugzilla** through `curl` and its REST API (`/rest/bug`,
+  `/rest/bug/N/comment`): the bugs listed in `[[bugzilla]]`.
+
+Without a config (`--config`, else `~/.config/brighella/upstream-status.toml`)
+only GitHub is asked. A commented example: `docs/upstream-status.example.toml`.
+
+Brighella here is a filter, not a judge: what its rules cannot settle goes
+to "needs a look", never to "unchanged", and nothing is dropped unsaid.
+Every item lands in ONE group, the first that fits:
+
+1. **merged / closed** since the last summary (an item listed by hand in the
+   config is reported even on the first run); closed WITHOUT a merge (a PR
+   or MR closed, an issue closed as not planned, a bug resolved other than
+   `FIXED`) goes to "needs a look" instead;
+2. **a person answered**: a comment or review newer than the newest one seen
+   last time — on the first look at an item, newer than our own last word —
+   by someone who is neither us nor a bot (a login ending in `[bot]`, a
+   GitHub `Bot` account, a GitLab account marked `bot`, or one of the bot
+   list: built in, `bots`, `extra_bots`). The line below shows who, when and
+   the first 200 characters of what they wrote (quoted lines left out);
+3. **needs a rebase**: `CONFLICTING` / `DIRTY` on GitHub, `has_conflicts`,
+   `conflict` or `need_rebase` on GitLab;
+4. **CI red**: the red checks; `[red on main too: not ours]` when every one
+   of them is red on their base branch as well (such lines come last);
+5. **needs a look**: anything the rules could not settle — a new comment by
+   a login named like a bot (`…bot`, `-ci`, `robot`, `jenkins`, …) that is
+   not on the bot list, changes requested in a review, a changed title, a
+   state the rules do not know (GitHub `LOCKED`, GitLab `locked`, an unknown
+   Bugzilla status), a part of the item that could not be read (its notes,
+   its pipeline, its comments);
+6. **unchanged**: only counted (`--all` lists them).
+
+They are printed in the order: answered, needs a look, rebase, CI red,
+merged/closed.
+Doubts and further facts ride along in brackets when an item is in another
+group (`[CI red]` on an answered PR, a bot-like comment next to a person's).
+An item that could not be read at all is a `?` line, a failed source a `!`
+line. The last line accounts for every item checked:
+
+```text
+checked 98 items: 9 need action, 3 need a look, 81 unchanged, 0 failed to load, 2 merged/closed, 3 red only as their base
+```
+
+The state file (`--since-state`, default
+`~/.local/state/brighella/upstream-status.json`) keeps per item its state,
+`updated_at`, number of comments, title and the newest activity seen, and
+per source when it was last asked without an error (what was merged or
+closed after that is news). A source that
+failed keeps its old records, so nothing is "new" twice or lost.
+`--no-save` leaves the file alone. `--json` prints every item with its
+group, tags and the answering comment.
+
+Exit codes: 0 — the summary is printed (even with a failed source); 1 —
+every source failed; 2 — bad arguments or config.
+
+Its tests (`cargo test upstream_status`) run the whole command on fake `gh`,
+`glab` and `curl` scripts: a person against a bot, a conflict, a merge seen
+through the state file, red CI against red on the base branch, a hanging
+and a failing source next to a working one, a login named like a bot
+(`something-bot`) landing in "needs a look", closed without a merge, a
+changed title, the last line adding up.

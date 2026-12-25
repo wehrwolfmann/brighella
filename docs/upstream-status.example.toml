@@ -1,0 +1,39 @@
+# Example config of `brighella upstream-status`.
+# Default place: ~/.config/brighella/upstream-status.toml (without one, only
+# GitHub is asked). Every key is optional.
+
+# Our own logins and e-mail addresses on every site (Bugzilla knows us by
+# e-mail). The author of each item counts as us anyway.
+me = ["you@example.org"]
+
+# Logins that are not persons, besides the built-in list (deepin-ci-robot,
+# sourcery-ai, chatgpt-codex-connector, github-actions, renovate, …).
+# `bots = [...]` replaces the built-in list instead.
+extra_bots = ["kde-ci-bot"]
+
+# Seconds one call of gh / glab / curl may take, and before its one retry.
+timeout_s = 60
+retry_delay_s = 3
+
+[tools]
+gh = "gh"
+glab = "glab"
+curl = "curl"
+
+[github]
+enabled = true
+# login = "you"                 # else asked from `gh api user`
+# exclude_owners = ["you", "your-org"]   # default: your login
+
+[gitlab]
+# Every open merge request we opened on these instances (`glab auth status`
+# must show a login there: the notes of a merge request need a token).
+hosts = ["invent.kde.org", "gitlab.com"]
+# Single merge requests by URL (the host needs no entry in `hosts`).
+merge_requests = [
+  "https://gitlab.archlinux.org/archlinux/packaging/packages/po4a/-/merge_requests/1",
+]
+
+[[bugzilla]]
+url = "https://bugs.winehq.org"
+bugs = [50000]
