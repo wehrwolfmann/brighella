@@ -27,6 +27,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("upstream-status") {
         std::process::exit(brighella::upstream_status::main(&args[1..]));
     }
+    // What the background agents on this machine are busy with.
+    if args.first().map(String::as_str) == Some("agents") {
+        std::process::exit(brighella::agents::main(&args[1..]));
+    }
     // An automatic player of J2ME games (Go-Explore on a port, or on the original).
     if args.first().map(String::as_str) == Some("autoplay") {
         std::process::exit(brighella::autoplay::main(&args[1..]));
@@ -55,6 +59,7 @@ fn main() {
         eprintln!(
             "       brighella edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]"
         );
+        eprintln!("       brighella agents [--config FILE] [--json] [--all] (see docs/agents.md)");
         eprintln!("       brighella j2me-check [--config FILE] [--scout JAR…] (see docs/robot.md)");
         eprintln!("       brighella upstream-status [--config FILE] [--since-state FILE] [--json] [--all]");
         eprintln!("       brighella upstream-main --config FILE [--only NAME] [--build] [--json]");
