@@ -18,6 +18,9 @@
 //!   name the jar, and our work on it (records, ports, scouting results)
 //!   found by name among the entries of the configured work folders.
 //!
+//! `--risk` tells, without running it, where a jar sends SMS, opens the
+//! network, calls or reads personal data ([`risk`]).
+//!
 //! `--summary` counts the jars of the whole index (one per distinct sha256)
 //! by maker, framework and 3D API: which engine to take on next.
 //!
@@ -43,11 +46,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::j2me::{expand, parse_class, parse_manifest};
 
-const USAGE: &str = "usage: brighella jar-info [--reindex] [--json] [--config FILE] NAME_OR_PATH…
+pub mod risk;
+
+const USAGE: &str =
+    "usage: brighella jar-info [--reindex] [--json] [--risk] [--config FILE] NAME_OR_PATH…
        brighella jar-info [--reindex] [--json] --summary
        brighella jar-info --reindex            (only rebuild the index)
   NAME  a part of a jar's file name, MIDlet-Name or MIDlet-Vendor (any case)
-  PATH  a jar file (analysed even when it is outside the index)";
+  PATH  a jar file (analysed even when it is outside the index)
+  --risk  also tell, without running it, where it sends SMS, opens the
+          network, calls or reads contacts, files or the location";
 
 /// Bumped when the cached analysis changes shape or meaning.
 const CACHE_VERSION: u32 = 3;
@@ -1103,6 +1111,7 @@ pub fn main(args: &[String]) -> i32 {
     let mut reindex = false;
     let mut json = false;
     let mut want_summary = false;
+    let mut want_risk = false;
     let mut config = expand("~/.config/brighella/jar-index.toml");
     let mut queries = Vec::new();
     let mut it = args.iter();
@@ -1111,6 +1120,7 @@ pub fn main(args: &[String]) -> i32 {
             "--reindex" => reindex = true,
             "--json" => json = true,
             "--summary" => want_summary = true,
+            "--risk" => want_risk = true,
             "--config" => match it.next() {
                 Some(p) => config = expand(p),
                 None => {
@@ -1204,11 +1214,27 @@ pub fn main(args: &[String]) -> i32 {
                 continue;
             }
             let s = status_of(j, &ix, corpus.as_ref(), &catalog);
+            // read from the file when asked: the index keeps no bytecode
+            let rk = want_risk.then(|| match std::fs::read(&j.path) {
+                Ok(b) => risk::analyse(&b, j.maker == Maker::MidletPascal),
+                Err(e) => risk::Risk {
+                    error: Some(e.to_string()),
+                    summary: "unreadable".into(),
+                    ..risk::Risk::default()
+                },
+            });
             if json {
-                out_json
-                    .push(serde_json::json!({"query": q, "found": true, "jar": j, "status": s}));
+                let mut v = serde_json::json!({"query": q, "found": true, "jar": j, "status": s});
+                if let Some(r) = &rk {
+                    v["risk"] = serde_json::json!(r);
+                }
+                out_json.push(v);
             } else {
-                println!("{}", render(j, &s));
+                let mut text = render(j, &s);
+                if let Some(r) = &rk {
+                    text.push_str(&risk::render(r));
+                }
+                println!("{text}");
             }
         }
     }
