@@ -45,6 +45,7 @@ pub mod j2me_parity;
 pub mod j2me_suite;
 pub mod jar_info;
 pub mod land;
+pub mod machine_health;
 pub mod name_grade;
 pub mod notifications;
 pub mod package_watch;

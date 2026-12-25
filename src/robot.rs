@@ -4711,6 +4711,9 @@ struct Args {
     /// `--vm-console NAME`: the machine boots and runs the scripts that
     /// appear in `<out>/cmd/` (`crate::vm_stand::console`).
     vm_console: Option<String>,
+    /// `--skip-health`: no machine health check before `--all` or a scenario
+    /// on a stand (`crate::machine_health::precheck`).
+    skip_health: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -4740,6 +4743,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         vm_wait: Duration::ZERO,
         vm: None,
         vm_console: None,
+        skip_health: false,
     };
     let mut confirmed = false;
     let mut it = args.iter();
@@ -4803,6 +4807,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 a.vm = Some(v);
             }
             "--vm-console" => a.vm_console = Some(val()?),
+            "--skip-health" => a.skip_health = true,
             "--keep-size" => a.keep_size = true,
             "--update-golden" => a.update_golden = true,
             "--display-client" => a.display_client = Some(PathBuf::from(val()?)),
@@ -11860,6 +11865,10 @@ fn run_all(a: &Args, dir: &Path, args: &[String]) -> i32 {
     if !a.with_vm {
         pass.push("--no-vm".into());
     }
+    // The machine was checked once for the whole run (`run`).
+    if !a.skip_health {
+        pass.push("--skip-health".into());
+    }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(app().tool_name()));
     let mut results = Vec::new();
     for (i, file) in names.iter().enumerate() {
@@ -11915,6 +11924,9 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
     if args.first().map(String::as_str) == Some("upstream-status") {
         std::process::exit(crate::upstream_status::main(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("machine-health") {
+        std::process::exit(crate::machine_health::main(&args[1..]));
+    }
     let a = match parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
@@ -11923,12 +11935,21 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
             }
             let r = app().tool_name();
             eprintln!(
-                "usage: {r} [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       {r} --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--live {}] [--no-vm] [--vm-wait S]\n       {r} --all[=DIR] [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--with-vm]",
+                "usage: {r} [--out DIR] [--window PATH] [--sections a,b] [--query WORD] [--settle S] [--tabs N] [--language LANG]\n       {r} --scenario FILE [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--live {}] [--no-vm] [--vm-wait S] [--skip-health]\n       {r} --all[=DIR] [--out DIR] [--window PATH] [--language LANG] [--update-golden] [--display-client PATH] [--with-vm] [--skip-health]\n       {r} machine-health [--json] [--strict]",
                 sc::LIVE_CONFIRM_FLAG
             );
             std::process::exit(2);
         }
     };
+    // A machine that lost its kernel modules, overheats or runs out of
+    // room fails a run with errors that do not name the cause: check it
+    // first. Not inside a VM stand (the host checked) nor for an audit.
+    if (a.all.is_some() || a.scenario.is_some()) && !a.vm_guest && !a.skip_health {
+        if let Err(e) = crate::machine_health::precheck() {
+            eprintln!("robot: {e}");
+            std::process::exit(1);
+        }
+    }
     if let Some(dir) = &a.all {
         std::process::exit(run_all(&a, dir, &args));
     }
