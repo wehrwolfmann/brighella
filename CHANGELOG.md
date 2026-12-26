@@ -42,6 +42,23 @@
   - `jar-info`: a jar found but not readable (cut short, not a zip) is exit
     1, like a query that found none; it was 0 — a false "fine" for scripts
     (found by `faults`, #65).
+- `reply-facts`: the facts and numbers for an answer to a person, gathered
+  by the robot instead of by hand. For `OWNER/REPO#N`: what the last person
+  asked (sentences ending in `?`, quoted lines), what we said before and the
+  promises in it, each matched against our commits (done, done locally but
+  not pushed, open); where the names the question gives — code spans, flags,
+  files, identifiers, exit codes, versions — are in our checkout
+  (`path:line`); our commits, branches and pull requests since our last
+  answer, and how far main is ahead of its remote. Numbers come only from
+  files: each `[[run]]` of the config reads a `j2me-check --suite` summary
+  (with its `engine-order.md` tables) or JSON, optionally after running the
+  command that makes it (through `heavy-run`); a table puts the runs side by
+  side with the change, every row with its source files; a run not finished
+  is named, never filled in. `--draft FILE` checks a draft against the
+  summary: numbers in no source, numbers only from a run a later one
+  replaced, promises already kept or kept by nothing, branches only local,
+  paths and flags that do not exist; exit 3. No network is an error (exit
+  1), not an empty summary. Reading only. See `docs/reply-facts.md`.
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its
   name (found by `path-robust`: 29 tests were red there). The fake tools of
   the tests take paths through `util::shell_quote` or as arguments of their
