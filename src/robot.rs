@@ -112,11 +112,12 @@ fn window_clips_flat_item(rect: (i32, i32, i32, i32), window: (i32, i32, i32, i3
     !wholly && cx >= wx && cx < wx + ww && w > 0 && h > 0
 }
 
-/// The visible horizontal span `(left, right)` of the nearest ancestor that
-/// clips `rect` across: one whose rectangle does not hold it from left to
-/// right (a strip of cards that scrolls sideways, without a bar), cut to the
-/// window `(x, width)`. `ancestors`: the rectangles of the element's
-/// ancestors on screen, nearest first. `None`: no ancestor clips it across.
+/// The visible horizontal span `(left, right)` that the ancestors which clip
+/// `rect` across leave of it: those whose rectangle does not hold it from
+/// left to right (a strip of cards that scrolls sideways, without a bar),
+/// every one of them intersected and cut to the window `(x, width)`. An
+/// empty span (`left >= right`) is nothing seen. `ancestors`: the rectangles
+/// of the element's ancestors on screen. `None`: no ancestor clips it across.
 fn clip_across(
     rect: (i32, i32, i32, i32),
     ancestors: &[(i32, i32, i32, i32)],
@@ -124,14 +125,15 @@ fn clip_across(
 ) -> Option<(i32, i32)> {
     let (x, _, w, _) = rect;
     let (wx, ww) = window;
+    let mut span: Option<(i32, i32)> = None;
     for &(ax, _, aw, ah) in ancestors {
         if aw <= 0 || ah <= 0 || (x >= ax && x + w <= ax + aw) {
             continue;
         }
-        let (left, right) = (ax.max(wx), (ax + aw).min(wx + ww));
-        return (right > left).then_some((left, right));
+        let (l, r) = span.unwrap_or((wx, wx + ww));
+        span = Some((l.max(ax), r.min(ax + aw)));
     }
-    None
+    span
 }
 
 /// The part of a scroll bar's vertical span `(top, bottom)` inside the window
@@ -4408,7 +4410,7 @@ impl Session {
         }
         // The loop above decides by the height only: a strip of cards that
         // scrolls sideways without a bar holds its cards' height and clips
-        // them across. The nearest ancestor that does narrows the width.
+        // them across. Every ancestor that does narrows the width.
         if let Some(me) = me {
             let mut ancestors = Vec::new();
             let mut depth = nodes[me].depth;
@@ -12376,6 +12378,22 @@ mod tests {
             clip_across((-600, 320, 120, 80), &wide, win),
             Some((0, 1280))
         );
+        // Nested strips without a bar: every clip counts. The card overlaps
+        // the inner strip (200…900) but the outer one ends at 800.
+        let nested = [(200, 300, 700, 120), (0, 290, 800, 140)];
+        let span = clip_across((850, 320, 100, 80), &nested, win).unwrap();
+        assert_eq!(span, (200, 800));
+        let mut f = crate::in_sight::SightFacts {
+            showing: true,
+            visible: true,
+            rect: Some((850, 320, 100, 80)),
+            window: Some((0, 0, 1280, 800)),
+            port_x: Some(span),
+            ..Default::default()
+        };
+        assert!(crate::in_sight::out_of_sight(&f).is_some());
+        f.rect = Some((700, 320, 100, 80));
+        assert_eq!(crate::in_sight::out_of_sight(&f), None);
         // An ancestor of no size says nothing.
         assert_eq!(clip_across((60, 320, 120, 80), &[(0, 0, 0, 0)], win), None);
     }
