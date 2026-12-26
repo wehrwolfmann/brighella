@@ -600,6 +600,7 @@ pub fn trigger_there(p: &Path) -> bool {
 /// into `out`, the opened `log` (opened by the caller: before read-only, its
 /// folder may be in the read-only tree); kills the group at `kill` or at
 /// `limit`, and stops `unit` (systemd-run) then too.
+#[allow(clippy::too_many_arguments)]
 fn run_cmd(
     argv: &[String],
     dir: &Path,
