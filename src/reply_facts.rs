@@ -1420,7 +1420,9 @@ pub fn collect(g: &Gh, inp: &Inputs) -> Result<Report, String> {
         for (h, d, s, b) in gi.log_since(&since) {
             let msg = format!("{s}\n{b}").to_lowercase();
             r.commits.push(CommitRef {
-                pushed: gi.pushed(&h),
+                // Filled in below, for the shown commits only: one git
+                // process per commit.
+                pushed: false,
                 related: terms.iter().any(|t| msg.contains(t.as_str())),
                 hash: h,
                 date: iso_utc(&d),
@@ -1432,6 +1434,9 @@ pub fn collect(g: &Gh, inp: &Inputs) -> Result<Report, String> {
         r.commits.sort_by_key(|c| !c.related);
         r.commits_omitted = r.commits.len().saturating_sub(LIST_MAX);
         r.commits.truncate(LIST_MAX);
+        for c in &mut r.commits {
+            c.pushed = gi.pushed(&c.hash);
+        }
         r.branches = gi.branches_since(&since);
         r.unpushed = gi.unpushed();
     }
