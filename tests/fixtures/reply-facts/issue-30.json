@@ -1,0 +1,12 @@
+{
+  "number": 30,
+  "title": "Suggestion: test Sporeflower and promote it to put it first in ties",
+  "state": "open",
+  "html_url": "https://github.com/wehrwolfmann/arlecchino/issues/30",
+  "created_at": "2026-11-30T20:22:06Z",
+  "body": "### What would you like to do\n\nCurrently Sporeflower is used last in the engines, despite (based on a lot of real world jars) being better than all other decompilation in Arlecchino on real J2ME jars. Honestly, with the recent Rust release I'm quite confident to say that Sporeflower alone is better at J2ME than all other decompiler engines in Arlecchino combined. You're free to do tests for this.\n\nAlso, separately, I don't think there's any need to keep the old Java version of Sporeflower active, since the Rust version was developed while fixing bugs and mistakes from that older version.\n\n### How it could work\n\n_No response_\n\n### Anything else\n\n_No response_",
+  "user": {
+    "login": "hourianto",
+    "type": "User"
+  }
+}

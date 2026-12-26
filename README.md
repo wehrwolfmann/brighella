@@ -107,6 +107,8 @@ and work there, is in [docs/upstream-main.md](docs/upstream-main.md).
 What people wait for from us in our own repositories (`brighella inbox`) is
 in [docs/inbox.md](docs/inbox.md); the traces of a conflict merged badly
 (`brighella merge-sanity`) in [docs/merge-sanity.md](docs/merge-sanity.md).
+The facts and numbers for an answer to a person, and a draft checked
+against them (`brighella reply-facts`), are in [docs/reply-facts.md](docs/reply-facts.md).
 Everything to check before a release, one command for every project
 (`brighella release-check`), is in [docs/release-check.md](docs/release-check.md);
 the state of the translations of a gettext catalog and the suspicious ones

@@ -57,6 +57,7 @@ pub mod playthrough;
 pub mod po_status;
 pub mod pre_review;
 pub mod release_check;
+pub mod reply_facts;
 mod robot;
 pub mod scenario;
 pub mod secret;
