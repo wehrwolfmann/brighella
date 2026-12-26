@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `brighella` without a window (its usage) ends with a short line asking for
+  a star on GitHub; README has a "Support" section saying the same.
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its
   name (found by `path-robust`: 29 tests were red there). The fake tools of
   the tests take paths through `util::shell_quote` or as arguments of their

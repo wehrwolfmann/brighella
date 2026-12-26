@@ -33,6 +33,9 @@ fn main() {
                 brighella::commands::Reach::Brighella
             )
         );
+        eprintln!(
+            "\nBrighella helps you? A star on GitHub helps others find it: https://github.com/wehrwolfmann/brighella"
+        );
         std::process::exit(2);
     };
     let exe = Path::new(&window)

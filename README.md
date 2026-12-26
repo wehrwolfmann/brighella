@@ -117,6 +117,10 @@ bringing the installed Arlecchino tools up to its main:
 [docs/tools-refresh.md](docs/tools-refresh.md); checking the CI workflow files
 before a push: [docs/ci-lint.md](docs/ci-lint.md).
 
+## Support
+
+If Brighella helps you, a star on GitHub helps other people find it.
+
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE).
