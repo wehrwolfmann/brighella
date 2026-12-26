@@ -698,9 +698,11 @@ fn not_a_count(s: &str, i: usize, j: usize) -> bool {
 /// (1999, 2026) and measures (30 s, 2 GB, 50%).
 pub fn count_like(s: &str) -> Option<(String, &'static str)> {
     if s.trim().chars().all(|c| c.is_ascii_digit()) && !s.trim().is_empty() {
+        // The same exceptions as a number inside a text: a year, a code with
+        // a leading zero (007, 0023).
         let t = s.trim();
-        let year = t.len() == 4 && (t.starts_with("19") || t.starts_with("20"));
-        return (!year).then(|| (t.to_string(), "the whole text is a number"));
+        return (!not_a_count(t, 0, t.len()))
+            .then(|| (t.to_string(), "the whole text is a number"));
     }
     let b = s.as_bytes();
     let mut i = 0;
@@ -1018,6 +1020,11 @@ mod tests {
 
     #[test]
     fn counts_of_live_data_are_caught() {
+        // A whole text that is a code with a leading zero is no count either.
+        assert_eq!(hit("007"), None);
+        assert_eq!(hit(" 0023 "), None);
+        assert_eq!(hit("0").as_deref(), Some("0"));
+        assert_eq!(hit("42").as_deref(), Some("42"));
         assert_eq!(hit("Startup movies available: 9").as_deref(), Some("9"));
         assert_eq!(hit("9 items").as_deref(), Some("9"));
         assert_eq!(hit("Found 12").as_deref(), Some("12"));
