@@ -12,10 +12,12 @@
 //! and every number equal within `tolerance`, default 0). A file missing on
 //! either side is a difference.
 //!
-//! **It can fail:** after a case matches, its golden is spoiled — one byte of
-//! its first non-empty file changed (`numbers`: its first number moved by
-//! one, more than any tolerance) — and the same comparison must reject it,
-//! or the case is BLIND.
+//! **It can fail:** after a case matches, its golden is spoiled — every
+//! non-empty golden file on its own (or only those the case's `spoil` names),
+//! one byte changed (`numbers`: its first number moved by more than any
+//! tolerance) — and the same comparison must reject each change, or the
+//! case is BLIND. A case whose only non-empty file is `exit.txt` says so:
+//! it compares the exit code and empty output, nothing more.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -42,6 +44,11 @@ pub struct Case {
     /// numbers: the largest difference allowed (default 0: equal).
     #[serde(default)]
     pub tolerance: Option<f64>,
+    /// The golden files the control spoils, relative to the case's folder
+    /// (`["names.tsv"]`): each must be there and not empty. Default: every
+    /// non-empty golden file, each spoiled on its own.
+    #[serde(default)]
+    pub spoil: Option<Vec<String>>,
 }
 
 /// One line of the summary: what, verdict, detail.
@@ -63,6 +70,27 @@ pub fn validate(suite: &str, golden: &Option<String>, cases: &[Case]) -> Result<
                 "suite {suite}: case {}: compare is bytes or numbers",
                 c.name
             ));
+        }
+        if let Some(s) = &c.spoil {
+            if s.is_empty() {
+                return Err(format!(
+                    "suite {suite}: case {}: spoil names no file (leave it out for every file)",
+                    c.name
+                ));
+            }
+            for f in s {
+                let p = Path::new(f);
+                let inside = !f.is_empty()
+                    && p.is_relative()
+                    && p.components()
+                        .all(|x| matches!(x, std::path::Component::Normal(_)));
+                if !inside {
+                    return Err(format!(
+                        "suite {suite}: case {}: spoil {f:?} is not a path inside the case's golden folder",
+                        c.name
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -131,30 +159,89 @@ pub fn run(
 }
 
 /// The case's comparison on its golden spoiled: it must find the change.
+///
+/// Every compared file is spoiled on its own (or those the case's `spoil`
+/// names), the others left as they are, and each change must be rejected:
+/// spoiling only the first file by name would test `exit.txt` when the
+/// table the case is about is `names.tsv`.
 fn control(c: &Case, want: &Path, got: &Path, numbers: bool, tol: f64) -> Line {
     let what = format!("can-fail: {} against a spoiled golden", c.name);
-    let files = list_files(want).unwrap_or_default();
-    let pick = files
-        .iter()
-        .find(|f| std::fs::metadata(want.join(f)).is_ok_and(|m| m.len() > 0));
-    let Some(rel) = pick else {
+    let non_empty = |f: &Path| std::fs::metadata(want.join(f)).is_ok_and(|m| m.len() > 0);
+    let picks: Vec<PathBuf> = match &c.spoil {
+        Some(named) => {
+            let mut v = Vec::new();
+            for f in named {
+                let p = PathBuf::from(f);
+                if !want.join(&p).is_file() {
+                    return (
+                        what,
+                        "BLIND".into(),
+                        format!("spoil {f}: not in the golden"),
+                    );
+                }
+                if !non_empty(&p) {
+                    return (
+                        what,
+                        "BLIND".into(),
+                        format!("spoil {f}: empty in the golden, nothing to spoil"),
+                    );
+                }
+                v.push(p);
+            }
+            v
+        }
+        None => list_files(want)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| non_empty(f))
+            .collect(),
+    };
+    if picks.is_empty() {
         return (
             what,
             "BLIND".into(),
             "every golden file is empty: nothing to spoil".into(),
         );
-    };
-    let golden = std::fs::read(want.join(rel)).unwrap_or_default();
-    let mine = std::fs::read(got.join(rel)).unwrap_or_default();
-    let spoiled = spoil(&golden, numbers, tol);
-    match compare_bytes(&spoiled, &mine, numbers, tol) {
-        Err(e) => (what, "OK".into(), format!("{}: {e}", rel.display())),
-        Ok(_) => (
+    }
+    let mut caught = Vec::new();
+    let mut missed = Vec::new();
+    for rel in &picks {
+        let read = |p: PathBuf| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
+        let (golden, mine) = match (read(want.join(rel)), read(got.join(rel))) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
+                return (what, "BLIND".into(), format!("cannot spoil: {e}"));
+            }
+        };
+        let spoiled = spoil(&golden, numbers, tol);
+        match compare_bytes(&spoiled, &mine, numbers, tol) {
+            Err(_) => caught.push(rel.display().to_string()),
+            Ok(_) => missed.push(rel.display().to_string()),
+        }
+    }
+    if !missed.is_empty() {
+        return (
             what,
             "BLIND".into(),
-            format!("{}: a spoiled golden still matches", rel.display()),
-        ),
+            format!("a spoiled golden still matches: {}", missed.join(", ")),
+        );
     }
+    if caught == ["exit.txt"] {
+        return (
+            what,
+            "OK".into(),
+            "exit.txt caught; it is the only file with content: this case compares the exit code and empty output, nothing more".into(),
+        );
+    }
+    (
+        what,
+        "OK".into(),
+        format!(
+            "each of {} spoiled files caught: {}",
+            caught.len(),
+            caught.join(", ")
+        ),
+    )
 }
 
 /// One byte changed (the last), or — numbers — the first number moved by
@@ -537,6 +624,7 @@ mod tests {
             ],
             compare: None,
             tolerance: None,
+            spoil: None,
         };
         let vars = BTreeMap::new();
         let g = d.join("golden").to_string_lossy().into_owned();
@@ -619,6 +707,7 @@ mod tests {
             ],
             compare: None,
             tolerance: None,
+            spoil: None,
         };
         let work = PathBuf::from(rel(&d.join("work")));
         let rows = run(
@@ -630,6 +719,82 @@ mod tests {
             &BTreeMap::new(),
         );
         assert_eq!(rows[0].1, "OK", "{rows:?}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A golden like arc-names-parity's: `-o names.tsv` in `{out}`, nothing
+    /// on stdout. By name `exit.txt` comes first; the table must be spoiled
+    /// (and caught) too, not only the exit code.
+    #[test]
+    fn the_control_spoils_the_table_not_just_the_first_file_by_name() {
+        let d = scratch("control-table");
+        let golden = d.join("golden/names");
+        std::fs::create_dir_all(&golden).unwrap();
+        std::fs::write(golden.join("exit.txt"), "exit 0\n").unwrap();
+        std::fs::write(golden.join("names.tsv"), "0x1f\tGR/menu.png\n").unwrap();
+        std::fs::write(golden.join("stdout.txt"), "").unwrap();
+        std::fs::write(golden.join("stderr.txt"), "").unwrap();
+        let case = |spoil: Option<Vec<String>>| Case {
+            name: "names".into(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "printf '0x1f\\tGR/menu.png\\n' > names.tsv".into(),
+            ],
+            compare: None,
+            tolerance: None,
+            spoil,
+        };
+        let g = d.join("golden").to_string_lossy().into_owned();
+        let work = d.join("work");
+        let go = |c: Case| {
+            run(
+                &g,
+                &[c],
+                &[],
+                Duration::from_secs(20),
+                &work,
+                &BTreeMap::new(),
+            )
+        };
+        let rows = go(case(None));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1].1, "OK", "{rows:?}");
+        assert!(
+            rows[1].2.contains("names.tsv") && rows[1].2.contains("exit.txt"),
+            "the table was not spoiled: {rows:?}"
+        );
+        // the main file named in the config: only it is spoiled
+        let rows = go(case(Some(vec!["names.tsv".into()])));
+        assert_eq!(rows[1].1, "OK", "{rows:?}");
+        assert!(rows[1].2.contains("names.tsv"), "{rows:?}");
+        assert!(!rows[1].2.contains("exit.txt"), "{rows:?}");
+        // a named file the golden lacks, or one that is empty: BLIND, not OK
+        for bad in ["names.json", "stdout.txt"] {
+            let rows = go(case(Some(vec![bad.into()])));
+            assert_eq!(rows[1].1, "BLIND", "{bad}: {rows:?}");
+            assert!(rows[1].2.contains(bad), "{rows:?}");
+        }
+        // a run that writes nothing: only the exit code to spoil, said so
+        std::fs::remove_file(golden.join("names.tsv")).unwrap();
+        let mut quiet = case(None);
+        quiet.argv = vec!["true".into()];
+        let rows = go(quiet);
+        assert_eq!(rows[1].1, "OK", "{rows:?}");
+        assert!(rows[1].2.contains("only file with content"), "{rows:?}");
+        // spoil must point inside the case's folder
+        let g2 = Some(g.clone());
+        for bad in [
+            vec![],
+            vec!["../x".to_string()],
+            vec!["/etc/passwd".to_string()],
+        ] {
+            assert!(
+                validate("s", &g2, &[case(Some(bad.clone()))]).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(validate("s", &g2, &[case(Some(vec!["out/a.tsv".into()]))]).is_ok());
         let _ = std::fs::remove_dir_all(d);
     }
 }

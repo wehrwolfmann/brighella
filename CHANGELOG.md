@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- New subcommand `fetch-ia IDENTIFIER [--file NAME]… [--glob PAT]… --out DIR
+  [--note TEXT]`: files of an Internet Archive record downloaded with curl
+  (resumed, with a stall and a time limit), checked against the record's
+  metadata (SHA-1, size, MD5; zips and jars read through, every CRC), a
+  mismatch renamed `.bad` with exit code 1; `SHA1SUMS` and a `SOURCE.txt`
+  section (identifier, URL, date, title, sums, the owner's terms from
+  `--note`) written beside them; no network is said as such. See
+  [docs/fetch-ia.md](docs/fetch-ia.md).
+- Fixed — `tool-parity`: the built-in control spoiled only the first
+  non-empty golden file by name — `exit.txt` in a case whose table is
+  `names.tsv`, so it proved the exit code was compared, not the table. Every
+  non-empty golden file is now spoiled on its own and each change must be
+  caught (`BLIND` names the ones that are not); `spoil = ["FILE", …]` on a
+  case limits it to the files named; a case with nothing but `exit.txt` to
+  spoil says so.
 - Fixed — what was left after the reviews of #58–#63:
   - `inbox`: check runs that are queued or in progress are "CI still
     running", not a clean PR; a PR whose `mergeable` is still null is read
