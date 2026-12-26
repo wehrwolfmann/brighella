@@ -253,7 +253,9 @@ fn run_logged(heavy: &[String], argv: &[String], cwd: &Path, log: &Path) -> Opti
     {
         Ok(s) => s.code(),
         Err(e) => {
-            let _ = std::fs::write(log, format!("{}: {e}\n", all[0]));
+            if let Err(w) = std::fs::write(log, format!("{}: {e}\n", all[0])) {
+                eprintln!("{}: {e} (and the log {}: {w})", all[0], log.display());
+            }
             None
         }
     }
@@ -334,6 +336,7 @@ fn roll_back(done: &[Replaced]) -> Vec<(PathBuf, String)> {
     let mut errs = Vec::new();
     for r in done.iter().rev() {
         let res = match &r.backup {
+            // pre-review: allow non-atomic-replace — `install` writes a temporary file and renames it
             Some(b) => install(b, &r.dest, &r.mode),
             None => std::fs::remove_file(&r.dest).map_err(|e| format!("{}: {e}", r.dest.display())),
         };

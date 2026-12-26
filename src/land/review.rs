@@ -115,6 +115,7 @@ pub fn review_of(comments: &[Value], cutoff: &str) -> Review {
     let commit = s(&cr, "commit_sha").to_string();
     let flag = |k: &str| cr.get(k).and_then(Value::as_bool).unwrap_or(false);
     match cr.get("status").and_then(Value::as_str) {
+        // pre-review: allow stale-state — the commit goes along in Done; land compares it with the head
         Some("completed") => Review::Done {
             commit,
             findings: flag("has_any_findings"),

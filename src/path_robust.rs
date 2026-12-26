@@ -79,7 +79,9 @@ pub fn parse_tests(log: &str) -> Results {
     for line in log.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("Running ") {
-            section = match rest.rfind(" (") {
+            // pre-review: allow guessed-parse — cargo writes `Running TARGET (PATH)`;
+            // the target (`unittests src/lib.rs`) has no " (", the path may (`a (b)`)
+            section = match rest.find(" (") {
                 Some(i) if rest.ends_with(')') => match crate_of(&rest[i + 2..rest.len() - 1]) {
                     Some(c) => format!("{} [{c}]", &rest[..i]),
                     None => rest[..i].to_string(),
@@ -109,6 +111,7 @@ pub fn parse_tests(log: &str) -> Results {
         } else {
             format!("{section} :: {name}")
         };
+        // pre-review: allow overwrite-key — one test runs once per binary; the key holds binary and name
         out.insert(key, outcome);
     }
     out
@@ -286,7 +289,9 @@ pub fn run_in(plan: &Plan, dir: &Path, log: &Path) -> Run {
             .stderr(err)
             .status()
             .map_err(|e| {
-                let _ = std::fs::write(log, format!("{}: {e}\n", argv[0]));
+                if let Err(w) = std::fs::write(log, format!("{}: {e}\n", argv[0])) {
+                    eprintln!("{}: {e} (and the log {}: {w})", argv[0], log.display());
+                }
             })
             .ok()?
             .code()
@@ -677,6 +682,19 @@ test src/lib.rs - f (line 3) ... ok
         assert_eq!(r["unittests src/lib.rs [x] :: a::three"], Outcome::Ignored);
         assert_eq!(r["tests/cli.rs [cli] :: one"], Outcome::Ok);
         assert_eq!(r["Doc-tests x :: src/lib.rs - f (line 3)"], Outcome::Ok);
+    }
+
+    /// pre-review on main: a run folder with " (" in its name gave another key
+    /// than the plain run, so every test of it looked missing.
+    #[test]
+    fn a_folder_with_a_bracket_keeps_the_key() {
+        let log = "     Running unittests src/lib.rs (/w/a (b) c/target/debug/deps/x-0123abcd)\ntest a::one ... ok\n";
+        let r = parse_tests(log);
+        assert_eq!(
+            r["unittests src/lib.rs [x] :: a::one"],
+            Outcome::Ok,
+            "{r:?}"
+        );
     }
 
     #[test]

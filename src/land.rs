@@ -313,7 +313,9 @@ impl CommitInfo {
     fn same(&self, other: &CommitInfo) -> bool {
         (!self.oid.is_empty() && self.oid == other.oid)
             || (!self.authored.is_empty()
+                // pre-review: allow look-alike — only a hint: stack_on confirms it with `git patch-id --verbatim`
                 && self.authored == other.authored
+                // pre-review: allow look-alike — only a hint, confirmed by patch-id in stack_on
                 && self.headline == other.headline)
     }
 }
