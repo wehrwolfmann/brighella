@@ -42,6 +42,17 @@
   - `jar-info`: a jar found but not readable (cut short, not a zip) is exit
     1, like a query that found none; it was 0 — a false "fine" for scripts
     (found by `faults`, #65).
+- `grade ref REF.map NAMES.map [DEC_DIR]`: grades the guessed names of an
+  obfuscated game against a person's own rename map, one name a line —
+  `class:OBF=Name` and `OWNER.member:DESCRIPTOR=Name` (a descriptor with
+  `(` is a method's), as decompiler renaming tools write them. Members the
+  decompile's member renamer renamed are taken back to their jar names
+  through `DEC_DIR`'s `rename-map.txt`, and a member pairs only with a guess
+  of the same descriptor. Per kind: exact, close, miss, none, without a
+  pair, the precision (right of the names given) and the recall (right of
+  the whole reference), the sources; `--misses N` or `--show` lists them,
+  `--json OUT` writes every row. `self-test` spoils the same known case
+  through it.
 - `reply-facts`: the facts and numbers for an answer to a person, gathered
   by the robot instead of by hand. For `OWNER/REPO#N`: what the last person
   asked (sentences ending in `?`, quoted lines), what we said before and the
