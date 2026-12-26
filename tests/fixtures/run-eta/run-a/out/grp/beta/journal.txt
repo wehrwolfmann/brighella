@@ -1,0 +1,4 @@
+[    0.0s] scenario "beta" (/x/tools/robot-scenarios/grp/beta.toml) — stand
+[    0.2s] stand: screen 1280×800
+       a line with no stamp of its own
+[    30.0s] step 1: the end

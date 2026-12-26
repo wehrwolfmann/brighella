@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- `push-gate`: the checks CI would run, here, before a push — `cargo fmt
+  --check`, `cargo clippy --all-targets -D warnings`, the tests the change
+  can break and `pre-review`, for the commits from the merge base of the
+  upstream (or `--base`) to `HEAD`. Tests: only `--test NAME` when nothing
+  but `tests/NAME.rs` changed, none for Markdown no Rust file names, all of
+  the package otherwise. A test that did not run — ignored, a target with 0
+  tests, no `test result:` at all — fails the gate unless `--allow-skipped`;
+  a working tree that differs from `HEAD` fails it unless `--allow-dirty`.
+  One verdict, "READY TO PUSH" / "NOT READY TO PUSH: …" with the first
+  failing line, exit 0/1, `--json`; every step's output kept under
+  `.git/push-gate/`. `--install-hook` writes a pre-push hook that runs it
+  (refusing a push of a commit other than `HEAD`; never over a hook of
+  someone else without `--force`; `git push --no-verify` skips it once).
+- `run-eta`: how long each scenario of the robot takes (median, longest,
+  runs, skipped, failed) from the folders of earlier runs (`journal.txt`
+  stamps of finished scenarios), the slow ones over `--slow` seconds, and
+  for a `--all` run that is going (`--live run.log`) when it will end: the
+  medians of the scenarios still to come (names from `--scenarios DIR`, or
+  from history in `--all`'s order), an unknown one at the median of all,
+  what the current one usually has left, and the worst case — with what the
+  estimate rests on.
 - Fixed — what was left after the reviews of #58–#63:
   - `inbox`: check runs that are queued or in progress are "CI still
     running", not a clean PR; a PR whose `mergeable` is still null is read

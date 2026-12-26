@@ -1,0 +1,4 @@
+[    0.0s] scenario "alpha" (/x/tools/robot-scenarios/alpha.toml) — stand
+[    0.2s] stand: screen 1280×800
+       a line with no stamp of its own
+[    10.0s] step 1: the end

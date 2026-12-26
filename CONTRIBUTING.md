@@ -63,6 +63,11 @@ Before a pull request: `brighella pre-review` — the mistakes Codex used to
 find, looked for in the branch (docs/pre-review.md). Fix a finding or allow
 it with a reason.
 
+Before a push: `brighella push-gate` — fmt, clippy, the tests the change can
+break and `pre-review`, with one verdict (docs/push-gate.md); a test that did
+not run is not a pass. `brighella push-gate --install-hook` makes it a
+pre-push hook (`git push --no-verify` skips it once).
+
 
 The decisions are covered by unit tests that need no X server and no bus:
 the scenario format, the safety door, matching, picture comparison, and the
