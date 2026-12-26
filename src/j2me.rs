@@ -876,6 +876,32 @@ pub fn parse_class(b: &[u8]) -> Result<ClassInfo, String> {
             {
                 back.push((target, pc));
             }
+            // tableswitch, lookupswitch: the default and every case that
+            // jumps back close a loop too
+            if matches!(code[pc], 0xaa | 0xab) {
+                let base = pc + 1 + (3 - pc % 4);
+                let int_at = |i: usize| {
+                    code.get(i..i + 4)
+                        .map(|s| i64::from(i32::from_be_bytes([s[0], s[1], s[2], s[3]])))
+                };
+                let mut offsets: Vec<i64> = int_at(base).into_iter().collect();
+                if code[pc] == 0xaa {
+                    if let (Some(lo), Some(hi)) = (int_at(base + 4), int_at(base + 8)) {
+                        for k in 0..usize::try_from(hi - lo + 1).unwrap_or(0) {
+                            offsets.extend(int_at(base + 12 + 4 * k));
+                        }
+                    }
+                } else if let Some(pairs) = int_at(base + 4) {
+                    for k in 0..usize::try_from(pairs).unwrap_or(0) {
+                        offsets.extend(int_at(base + 12 + 8 * k));
+                    }
+                }
+                for o in offsets.into_iter().filter(|o| *o <= 0) {
+                    if let Ok(target) = usize::try_from(pc as i64 + o) {
+                        back.push((target, pc));
+                    }
+                }
+            }
             let idx = match code[pc] {
                 0x12 => Some(code[pc + 1] as usize),
                 0x13 | 0xb6..=0xb9 => u16_at(code, pc + 1).ok(),

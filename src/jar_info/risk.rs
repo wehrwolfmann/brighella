@@ -591,18 +591,43 @@ pub fn needed_permissions(r: &Risk) -> Vec<String> {
     if schemes.contains("cbs") {
         add("javax.wireless.messaging.cbs.receive");
     }
-    if !sends.is_empty() {
-        let multipart = program
-            .iter()
-            .any(|s| base_api(&s.api).starts_with("MultipartMessage"));
-        if schemes.contains("mms") || multipart {
+    // the send permission goes by the connection of each send: the message
+    // schemes written in its own method (its Connector.open, setAddress) or
+    // a multipart message there; a send whose address the constants do not
+    // tell needs sms.send (and mms.send when the program writes mms://)
+    for s in &sends {
+        if base_api(&s.api).starts_with("SM.send") {
+            add("javax.wireless.messaging.sms.send");
+            continue;
+        }
+        let mut own: BTreeSet<&str> = BTreeSet::new();
+        let mut multipart = false;
+        for o in program.iter().filter(|o| o.at == s.at) {
+            multipart |= base_api(&o.api).starts_with("MultipartMessage");
+            if o.category != Category::Sms {
+                continue;
+            }
+            for a in o.addresses.iter().chain(&o.prefixes) {
+                let l = a.trim().to_ascii_lowercase();
+                for k in ["sms", "mms", "cbs"] {
+                    if l.starts_with(&format!("{k}://")) {
+                        own.insert(k);
+                    }
+                }
+            }
+        }
+        if own.contains("mms") || multipart {
             add("javax.wireless.messaging.mms.send");
         }
-        // a send on sms://, or on an address the constants do not tell
-        if schemes.contains("sms")
-            || !(schemes.contains("mms") || multipart || schemes.contains("cbs"))
-        {
+        if own.contains("sms") {
             add("javax.wireless.messaging.sms.send");
+        }
+        // a cbs:// connection cannot send: nothing more for it
+        if own.is_empty() && !multipart {
+            add("javax.wireless.messaging.sms.send");
+            if schemes.contains("mms") {
+                add("javax.wireless.messaging.mms.send");
+            }
         }
     }
     for s in &program {
@@ -1964,5 +1989,66 @@ mod tests {
         assert_eq!(p, ["javax.microedition.location.Location"]);
         assert_eq!(base_api("Lib_geo.loc (library: Location)"), "Location");
         assert_eq!(base_api("MessageConnection.send"), "MessageConnection.send");
+    }
+
+    /// A switch that jumps back closes a loop: its default or one of its
+    /// cases. After the 27 bytes of the send: iconst_0 (27), the switch at
+    /// 28, padded to 32, 20 bytes long; the return at 48.
+    #[test]
+    fn a_switch_jumping_back_is_a_loop() {
+        let table_default_back = vec![
+            0x03, 0xaa, 0, 0, 0, // iconst_0, tableswitch, padding
+            0xff, 0xff, 0xff, 0xe4, // default -28: back to the first ldc
+            0, 0, 0, 0, 0, 0, 0, 0, // low 0, high 0
+            0, 0, 0, 0x14, // case 0: +20, the return
+        ];
+        let lookup_case_back = vec![
+            0x03, 0xab, 0, 0, 0, // iconst_0, lookupswitch, padding
+            0, 0, 0, 0x14, // default +20
+            0, 0, 0, 1, // one pair
+            0, 0, 0, 0, 0xff, 0xff, 0xff, 0xe4, // case 0: -28
+        ];
+        let forward = vec![
+            0x03, 0xaa, 0, 0, 0, 0, 0, 0, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x14,
+        ];
+        for (name, tail, looped) in [
+            ("tableswitch default", table_default_back, true),
+            ("lookupswitch case", lookup_case_back, true),
+            ("forward switch", forward, false),
+        ] {
+            let j = jar(&[(
+                "Spam.class",
+                class("Spam", MIDLET, &[("run", "()V", sender(tail))]),
+            )]);
+            let r = analyse(&j, false);
+            assert_eq!(send_site(&r).in_loop, looped, "{name}: {:?}", r.sites);
+        }
+    }
+
+    /// A cbs:// connection elsewhere in the program does not make a send on
+    /// an unknown address need no send permission.
+    #[test]
+    fn a_broadcast_connection_elsewhere_leaves_the_send_needing_sms_send() {
+        let p = needs(vec![
+            site(Category::Sms, "MessageConnection.send", &[], SMS),
+            Site {
+                at: "Listen.run".into(),
+                ..site(Category::Sms, "Connector.open", &["cbs://:50"], Kind::Open)
+            },
+        ]);
+        assert_eq!(
+            p,
+            [
+                "javax.microedition.io.Connector.cbs",
+                "javax.wireless.messaging.cbs.receive",
+                "javax.wireless.messaging.sms.send"
+            ]
+        );
+        // a send in the method that opens cbs:// itself sends nothing more
+        let p = needs(vec![
+            site(Category::Sms, "Connector.open", &["cbs://:50"], Kind::Open),
+            site(Category::Sms, "MessageConnection.send", &[], SMS),
+        ]);
+        assert!(!p.iter().any(|x| x.ends_with(".send")), "{p:?}");
     }
 }

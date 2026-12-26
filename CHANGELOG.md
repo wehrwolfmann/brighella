@@ -3,10 +3,11 @@
 ## Unreleased
 
 - `jar-info --risk` marks a call made in a loop (between a backward jump
-  of its method and the jump's target) `[in a loop]`, and an SMS sent in a
-  loop (the send itself, not the composing) says so in the summary (`sends
-  SMS to 1 number (1234) in a loop`): the old paid-SMS trojans send the same
-  message again and again. It also lists the manifest's `MIDlet-Permissions`
+  of its method, a `switch` included, and the jump's target) `[in a loop]`,
+  and an SMS sent in a loop (the send itself, not the composing) says so in
+  the summary (`sends SMS to 1 number (1234) in a loop`): the old paid-SMS
+  trojans send the same message again and again. It also lists the
+  manifest's `MIDlet-Permissions`
   (and `-Opt`) and the MIDP 2.0 permissions the calls need that the manifest
   does not ask for (the WMA table: `Connector.sms`/`.mms`/`.cbs` for a message
   connection, `cbs.receive` for a broadcast one, `sms.send`/`mms.send` only
