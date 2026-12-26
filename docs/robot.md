@@ -1991,6 +1991,73 @@ longest hot stretch, the number of samples at or above crit with their times, sa
 `temp=` with nothing when `sensors` failed) and the HOT reports. `--warn-temp`,
 `--hot-temp` and `--crit-temp` apply to the summary as well.
 
+## Thermal guard: `thermal-guard`
+
+```bash
+brighella thermal-guard                    # the guard: one per machine, exits by itself
+brighella thermal-guard --once             # one reading and the decision; changes nothing
+brighella thermal-guard --slice test-heat.slice --log /tmp/heat.log --every 5 --idle-exit 60
+```
+
+Heavy jobs (heavy-run and the build queue) run in the systemd user slice
+`rexon-build.slice`. Every 15 s (`--every`) the guard reads the CPU temperature
+from hwmon, as `load-watch` and `machine-health` read it (k10temp Tctl,
+zenpower Tdie, coretemp Package id 0), and limits the slice's CPU with
+`systemctl --user set-property --runtime SLICE CPUQuota=…`:
+
+| temperature (whole degrees) | CPUQuota of the slice              |
+|-----------------------------|------------------------------------|
+| ≥ 95 °C                     | 400 % (4 threads)                  |
+| ≥ 90 °C                     | 800 % (8 threads); stays 400 % if it was |
+| ≤ 82 °C                     | no limit                           |
+| 83–89 °C                    | what it was (hysteresis)           |
+
+Jobs are never stopped or killed, only slowed, so the time limits of scenarios
+do not fire falsely. `--runtime` keeps the limit until the next boot at most.
+
+The guard starts from the quota the slice already has (a guard killed while hot
+left one behind) and sets what the temperature asks for; a quota it did not set
+(not 400 %, 800 % or none) is left alone until the temperature changes the
+level. It exits by itself, lifting the limit, when for 10 minutes
+(`--idle-exit 600`) the slice has had no task and no run of Brighella has held
+the machine; SIGINT and SIGTERM lift the limit too. A guard started from a job
+of the slice does not count itself as work.
+
+One guard per machine: it locks `$XDG_RUNTIME_DIR/thermal-guard.lock` (the
+shell guard it replaces locks the same file, so the two never run at once); a
+second one says so and exits 0. Another `--slice` has a lock of its own
+(`thermal-guard-NAME.slice.lock`), for trying the guard on a test slice next to
+the running one. No temperature sensor, or a user's systemd that does not
+answer, is said and exit 1: the guard never pretends to guard.
+
+The log (`--log`, `~/build/thermal-guard.log` by default; every line on stdout
+too) keeps the shell guard's stamps:
+
+```text
+26.12 03:51:07 started (slice rexon-build.slice, limits 90/95 °C, lifted at 82 °C, k10temp Tctl; now no CPUQuota)
+26.12 03:51:07 temp 91.4 °C: cool → warm
+26.12 03:51:07 load=9.12 temp=91°C level=warm tasks=41 runs=yes
+26.12 04:20:37 temp 81.9 °C: warm → cool
+26.12 04:31:22 no jobs for 600 s — exiting, limit lifted
+```
+
+A `load=… temp=… level=… tasks=…` line comes every 2 minutes; `runs=yes` when
+a run of Brighella holds the machine. A limit that cannot be set is logged
+once (and tried again at every reading); an unreadable sensor keeps the level.
+
+**Started by itself.** A run of scenarios (`--scenario`, `--all`; on this
+machine's stand or in a VM — a VM run does not go through heavy-run) and the
+commands `j2me-check`, `mutate`, `path-robust`, `tools-refresh` and
+`upstream-main` start the guard in the background when none runs: in a scope
+of its own (`systemd-run --user --scope`), so it outlives the command and does
+not sit in the slice it limits. While they work they hold
+`$XDG_RUNTIME_DIR/thermal-guard.busy` (shared), and the guard does not exit
+while anyone holds it. The qemu of a VM run is not in the slice, so it is not
+slowed; the guard still slows the builds next to it. Not inside a VM stand
+(`--vm-guest`: the host's guard watches), not for `--help`, not on a machine
+without a sensor or a user's systemd, never in tests. `NO_THERMAL_GUARD=1`
+turns it off, as it does for heavy-run.
+
 ## Safety
 
 ⛔ Every action goes through one door, `scenario::action_allowed` (tests:

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `brighella thermal-guard [--once] [--slice NAME] [--log FILE]`: cooling for
+  heavy jobs, in place of the shell guard. One per machine (the shell guard's
+  lock); every 15 s it reads the CPU temperature and limits the CPU of
+  `rexon-build.slice`: 800 % at 90 °C, 400 % at 95 °C, no limit again at
+  82 °C (hysteresis); jobs are slowed, never stopped. It exits by itself,
+  lifting the limit, after 10 minutes without work. Runs of scenarios (VM
+  runs too, which go past heavy-run) and `j2me-check`, `mutate`,
+  `path-robust`, `tools-refresh`, `upstream-main` start it in the background
+  when none runs and keep it while they work; `NO_THERMAL_GUARD=1` turns
+  that off. `--once`: one reading and the decision, nothing changed.
 - Fixed — what was left after the reviews of #58–#63:
   - `inbox`: check runs that are queued or in progress are "CI still
     running", not a clean PR; a PR whose `mergeable` is still null is read

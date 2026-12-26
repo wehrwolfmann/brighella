@@ -87,6 +87,7 @@ use crate::scenario::{
     self as sc, action_allowed, Action, ClickPoint, Intent, NodeView, Only, Policy, Scenario, Step,
     Target, WindowSel,
 };
+use crate::util::which;
 use crate::visual_compare;
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -953,13 +954,6 @@ fn missing_bridge_hint(root: u32) -> String {
         return String::new();
     }
     String::new()
-}
-
-fn which(cmd: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join(cmd))
-        .find(|p| p.is_file())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -12009,6 +12003,12 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
             eprintln!("robot: {e}");
             std::process::exit(1);
         }
+    }
+    // Runs of scenarios heat the machine (a VM run does not go through
+    // heavy-run): the thermal guard watches while they go. Not inside a VM
+    // stand, where the host's guard watches. `NO_THERMAL_GUARD=1` — none.
+    if (a.all.is_some() || a.scenario.is_some()) && !a.vm_guest {
+        crate::thermal_guard::autostart();
     }
     if let Some(dir) = &a.all {
         std::process::exit(run_all(&a, dir, &args));

@@ -66,6 +66,7 @@ pub mod stand_network;
 pub mod stand_system;
 #[cfg(test)]
 mod test_support;
+pub mod thermal_guard;
 pub mod tools_refresh;
 pub mod tray;
 pub mod upstream_dupes;
