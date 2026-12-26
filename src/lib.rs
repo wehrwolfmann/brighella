@@ -56,6 +56,7 @@ pub mod pkg_cache;
 pub mod playthrough;
 pub mod po_status;
 pub mod pre_review;
+pub mod queue_check;
 pub mod release_check;
 pub mod reply_facts;
 mod robot;

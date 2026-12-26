@@ -106,6 +106,9 @@ heavy_slice = "rexon-build.slice"  # where heavy-run puts its jobs
 # scan_depth = 6
 # scan_budget = 20000
 # scan_skip = ["build"]
+logs = ["~/build/*/run.log"]       # run logs: see "Run logs" below
+# hung_minutes = 30
+# finished_hours = 12
 
 [[repo]]
 path = "~/Projects/brighella"      # any checkout: all its worktrees are listed
@@ -132,3 +135,58 @@ then runs the command with `systemd-run --user --scope --slice=<slice>` and
 named after. That is how `brighella agents` tells the job's root from its
 children. Without such a queue, `heavy_slice = ""` turns the `heavy` kind
 off; cargo, rustc and the rest are still listed.
+
+## Run logs: finished and stuck runs
+
+A run started in the background — a full robot pass, a long test — is best
+started so that its log ends with its exit code:
+
+```sh
+(heavy-run brighella --all; echo "EXIT $?") > ~/build/robot-all-2012/run.log 2>&1
+```
+
+With the logs named in the config, `brighella agents` adds a section after
+the table: what has finished, when, with what code and its last words, and
+what seems stuck. No more "the full pass is still running" about a run that
+ended an hour ago with `EXIT 4`.
+
+```text
+RUN LOG                                  STATE    EXIT   QUIET LAST LINE
+~/build/vm-stand/run.log                 hung?       -     61m waiting for the VM
+~/build/robot-all-2012/run.log           finished    4     35m test result: FAILED. 211 passed; 1 failed
+~/build/pkg/run.log                      no EXIT     -     20m Compiling rexon v0.1.5
+~/build/wt-brighella-queue/run.log       running     -      1m Compiling brighella v0.1.0
+possibly hung: ~/build/vm-stand/run.log — no write for 61m (over 30m), held by 200 (qemu-system-x86)
+… and 3 logs that ended over 12h ago
+```
+
+```toml
+logs = ["~/build/*/run.log", "~/build/robot-all-*/run.log"]
+hung_minutes = 30      # held open, nothing written for so long → possibly hung
+finished_hours = 12    # list runs that ended this recently
+```
+
+`~/` and `*` (within one path component; hidden folders only when the
+pattern names them) are allowed; a file named by two patterns is one log.
+
+| state      | sign |
+|------------|------|
+| `hung?`    | no `EXIT` line, a process still holds the log open for writing, and nothing was written for over `hung_minutes`: possibly hung (a line below names the process) |
+| `finished` | the last line with words in it is `EXIT N` (also `EXIT=N`, `EXIT: N`): the run ended with code N |
+| `no EXIT`  | no `EXIT` line and no process holds the log for writing: killed, or a run that does not write one |
+| `running`  | a process holds it for writing and wrote lately |
+
+QUIET is the time since the log's last write (mtime): for a finished run,
+when it ended. LAST LINE is the last line with words in it before `EXIT`
+(colours, carriage-return progress, separator lines and `sh -x` traces such
+as `+ echo …` removed; only the
+last 64 KiB are read). Who holds a log is read from `/proc/PID/fd` and the
+access mode in `/proc/PID/fdinfo`: a reader such as `tail -f` is not a
+writer. Finished and `no EXIT` logs older than `finished_hours` are only
+counted; `--json` has every log, with the writers' PIDs and Unix times. A
+log, or a folder of a pattern, that is there but cannot be read is listed as
+`run logs: can't read …` — never as a run that ended without `EXIT`.
+
+heavy-run's queue (`build-queue`) writes no log per job, so its jobs are
+seen in the process table above, not here; a run that wants its ending seen
+writes its own log as shown.

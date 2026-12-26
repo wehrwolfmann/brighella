@@ -1,0 +1,21 @@
+# brighella queue-check docs/queue-check.example.toml
+#
+# Three tasks that were offered to a person on 26.12.2026 although each of
+# them had already been done. Every item names the signs that tell.
+
+[[item]]
+title = "Rebase the Shelly-ALPM pull request on development"
+pr = "Seafoam-Labs/Shelly-ALPM#2339"
+want = "rebased"          # open and not behind its base (or merged)
+
+[[item]]
+title = "waywallen: open the UI on a page with --page"
+pr_head = "waywallen/waywallen@wehrwolfmann:ui/start-page"
+want = "open"             # a pull request from this branch is filed
+
+[[item]]
+title = "Write up how the MIDletPascal compiler works"
+file = "~/Projects/arlecchino:docs/midletpascal.md"
+contains = "recursive-descent parser"
+at = "main"               # the local main: on 26.12 it was 251 commits ahead of
+                          # origin/main, and origin/main had no such file yet

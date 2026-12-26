@@ -20,6 +20,9 @@
 //!   * **The machine**: load per core, the CPU temperature (`Tctl` of
 //!     k10temp, read from `/sys/class/hwmon` as `sensors` shows it) and the
 //!     available memory.
+//!   * **Run logs** (`logs` in the config, [`run_logs`]): runs that finished
+//!     (a last line `EXIT N`) with their code and last line, and logs held
+//!     open by a live process but quiet for long: possibly hung.
 //!
 //! The state of a copy, first rule that holds:
 //!
@@ -62,6 +65,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::j2me::expand;
 
+pub mod run_logs;
+use run_logs::RunLog;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Config
 // ─────────────────────────────────────────────────────────────────────────────
@@ -89,12 +95,26 @@ pub struct Config {
     /// Folder names the walk skips besides `.git`, `target*`, `node_modules`.
     #[serde(default)]
     pub scan_skip: Vec<String>,
+    /// Run logs to watch (`~/` and `*` allowed): a last line `EXIT N` means
+    /// the run finished with N (see docs/agents.md).
+    #[serde(default)]
+    pub logs: Vec<String>,
+    /// A log nobody wrote to for so many minutes while a process still holds
+    /// it open for writing: possibly hung.
+    #[serde(default = "default_hung")]
+    pub hung_minutes: u64,
+    /// Runs that ended this many hours ago or later are listed.
+    #[serde(default = "default_recent")]
+    pub finished_hours: u64,
     #[serde(default)]
     pub repo: Vec<RepoConfig>,
 }
 
 fn default_idle() -> u64 {
     15
+}
+fn default_hung() -> u64 {
+    30
 }
 fn default_recent() -> u64 {
     12
@@ -917,6 +937,13 @@ pub struct Report {
     pub jobs: Vec<Job>,
     pub idle_minutes: u64,
     pub recent_hours: u64,
+    pub logs: Vec<RunLog>,
+    /// Run logs (or folders of their patterns) that could not be read.
+    pub log_errors: Vec<String>,
+    /// Whether the config names any run log (else the table has no such section).
+    pub logs_watched: bool,
+    pub hung_minutes: u64,
+    pub finished_hours: u64,
 }
 
 /// Everything, from the config, the given roots and git.
@@ -955,12 +982,18 @@ pub fn collect(cfg: &Config, roots: &Roots) -> Report {
         c.state = state_of(c, &mine, cfg.idle_minutes);
     }
     copies.sort_by_key(|c| (c.state, c.quiet_minutes.unwrap_or(u64::MAX)));
+    let (logs, log_errors) = run_logs::scan(&cfg.logs, cfg.hung_minutes, roots, &procs, now);
     Report {
         machine: machine(roots),
         copies,
         jobs,
         idle_minutes: cfg.idle_minutes,
         recent_hours: cfg.recent_hours,
+        logs,
+        log_errors,
+        logs_watched: !cfg.logs.is_empty(),
+        hung_minutes: cfg.hung_minutes,
+        finished_hours: cfg.finished_hours,
     }
 }
 
@@ -1111,6 +1144,14 @@ pub fn render(r: &Report, all: bool) -> String {
     if !done.is_empty() {
         let line = format!("committed, nothing running: {}", done.join(", "));
         out.push_str(&format!("\n{}\n", fit(&line, 120, false)));
+    }
+    if r.logs_watched {
+        out.push_str(&run_logs::render(
+            &r.logs,
+            &r.log_errors,
+            r.finished_hours,
+            r.hung_minutes,
+        ));
     }
     out
 }
@@ -1698,6 +1739,11 @@ mod tests {
             jobs: vec![j],
             idle_minutes: 15,
             recent_hours: 12,
+            logs: vec![],
+            log_errors: vec![],
+            logs_watched: false,
+            hung_minutes: 30,
+            finished_hours: 12,
         };
         let t = render(&r, false);
         for l in t.lines() {
@@ -1715,6 +1761,15 @@ mod tests {
             (15, 12, SLICE)
         );
         assert!(c.repo[0].worktrees);
+        assert_eq!(
+            (c.logs.len(), c.hung_minutes, c.finished_hours),
+            (0, 30, 12)
+        );
+        let l = Config::parse("logs = [\"~/build/*/run.log\"]\nhung_minutes = 45\n").unwrap();
+        assert_eq!(
+            (l.logs, l.hung_minutes),
+            (vec!["~/build/*/run.log".to_string()], 45)
+        );
         assert!(
             Config::parse("[[repo]]\npath = \"p\"\n").is_err(),
             "base is required"

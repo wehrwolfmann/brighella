@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Added — `brighella queue-check FILE`: which items of a work queue are
+  already done, partly done, not done, or can't be checked (and why).
+  Signs per item: a pull request (merged / open / closed; `want` =
+  `merged`, `open`, `rebased` — 0 commits behind its base), the pull
+  requests from a head (page by page), an issue, a branch merged into
+  `into` (locally or on any remote, also squashed or rebased), a commit,
+  a file that contains a text (in the working tree or at a revision). The
+  queue is TOML (`[[item]]`), Markdown list items or text lines, with
+  `` `key=value` `` spans, GitHub links and bare `owner/repo#N`. No network
+  or a missing branch is "can't check", never "not done" (exit 1);
+  `--fetch` fetches the repositories first; `--json`. The lesson's three
+  tasks are the example (docs/queue-check.md).
+- Added — `brighella agents`: run logs (`logs` in the config). Runs whose
+  log ends with `EXIT N` are listed as finished, with the code, when and
+  the last line; a log with no `EXIT` that a live process holds open for
+  writing but has not written for `hung_minutes` is "possibly hung"; one
+  nobody holds is "no EXIT" (docs/agents.md, "Run logs").
 - Fixed — what was left after the reviews of #58–#63:
   - `inbox`: check runs that are queued or in progress are "CI still
     running", not a clean PR; a PR whose `mergeable` is still null is read
