@@ -59,6 +59,17 @@
   replaced, promises already kept or kept by nothing, branches only local,
   paths and flags that do not exist; exit 3. No network is an error (exit
   1), not an empty summary. Reading only. See `docs/reply-facts.md`.
+- `deps-diet`: where the dependencies of a Cargo project can be cut.
+  Dependencies whose crate name the member's code never uses (a rename,
+  the library name from `cargo metadata`, build and dev dependencies each
+  in their place; a prefix of a used dependency is marked `check`, the
+  cargo-machete list is honoured), normal dependencies used only by the
+  build script or tests, packages in two versions in `Cargo.lock` with who
+  depends on each, the packages every direct dependency brings and those
+  that would leave the lock without it (built on this machine, and their
+  build seconds from a `cargo build --timings` report; `--build` runs one),
+  default features turned on that nobody else needs. Table or `--json`;
+  exit 3 on an unused dependency or a duplicate. See `docs/deps-diet.md`.
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its
   name (found by `path-robust`: 29 tests were red there). The fake tools of
   the tests take paths through `util::shell_quote` or as arguments of their
