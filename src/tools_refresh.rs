@@ -154,6 +154,44 @@ pub fn backup_path(file: &Path, date: &str) -> PathBuf {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A backup copy that breaks off after this many bytes (a full disk), for tests.
+    static BACKUP_BREAKS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `dest` copied to its backup `b`. A copy that breaks off half-way (a full
+/// disk) leaves no short `b` behind: it would look like a real backup, and
+/// the next run would take the name `-2`. Err: why, and what became of `b`.
+fn backup(dest: &Path, b: &Path) -> Result<(), String> {
+    let res = {
+        #[cfg(test)]
+        let broken = BACKUP_BREAKS.with(|c| c.get());
+        #[cfg(not(test))]
+        let broken: Option<usize> = None;
+        match broken {
+            Some(n) => std::fs::read(dest).and_then(|bytes| {
+                std::fs::write(b, &bytes[..n.min(bytes.len())])?;
+                Err(std::io::Error::other("No space left on device"))
+            }),
+            None => std::fs::copy(dest, b).map(|_| ()),
+        }
+    };
+    let Err(e) = res else { return Ok(()) };
+    let what = if !b.exists() {
+        String::new()
+    } else {
+        match std::fs::remove_file(b) {
+            Ok(()) => format!("; the half-written {} is removed", b.display()),
+            Err(r) => format!(
+                "; the half-written {} could NOT be removed: {r}",
+                b.display()
+            ),
+        }
+    };
+    Err(format!("{e}{what}"))
+}
+
 /// How an installed copy stands against a build.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Standing {
@@ -517,7 +555,7 @@ pub fn refresh(cfg: &Config, dry_run: bool, date: &str, say: &mut dyn FnMut(Stri
         let mode = t.mode.clone().unwrap_or_else(|| "755".into());
         let backup = if dest.exists() {
             let b = backup_path(dest, date);
-            if let Err(e) = std::fs::copy(dest, &b) {
+            if let Err(e) = backup(dest, &b) {
                 say(format!(
                     "FAILED  backup {} → {}: {e}",
                     dest.display(),
@@ -912,6 +950,23 @@ mod tests {
             out.contains(&format!("still the new build: {}", f.dest.display())),
             "{out}"
         );
+        assert!(!read(&f.calls).contains("brighella"));
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    /// `faults` on #65: a backup cut short by a full disk was left as
+    /// `tool.before-DATE` (0 or 64 KiB) and looked real; the next run took `-2`.
+    #[test]
+    fn a_backup_cut_short_is_removed() {
+        let f = fixture("backup-breaks");
+        BACKUP_BREAKS.with(|c| c.set(Some(2)));
+        let (code, out) = go(&config(&f), false);
+        BACKUP_BREAKS.with(|c| c.set(None));
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("No space left on device"), "{out}");
+        assert!(out.contains("half-written"), "{out}");
+        assert_eq!(read(&f.dest), "v1\n");
+        assert!(!f.root.join("bin/tool.before-2026-12-25").exists(), "{out}");
         assert!(!read(&f.calls).contains("brighella"));
         let _ = std::fs::remove_dir_all(&f.root);
     }
