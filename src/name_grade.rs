@@ -3479,8 +3479,13 @@ pub fn ref_rows(refs: &[RefEntry], rmap: &RenameMap, map_text: &str) -> Vec<RefR
                 } else {
                     simple2was.get(s).cloned().flatten()
                 };
+                // A simple name two mapped classes share is theirs, not
+                // java.lang's: it stays unresolved.
+                let ambiguous = !t.contains('.') && matches!(simple2was.get(s), Some(None));
                 if let Some(w) = user {
                     format!("L{w};")
+                } else if ambiguous {
+                    format!("?{s}")
                 } else if let Some(j) = lookup(JL, s) {
                     format!("L{j};")
                 } else {
@@ -4934,5 +4939,22 @@ mod twin_tool_tests {
             &guess.replace("p.Item firstItem", "Item firstItem"),
         );
         assert_eq!(rows[2].pred, None);
+    }
+
+    #[test]
+    fn an_ambiguous_simple_name_is_not_taken_for_java_lang() {
+        // two mapped classes called String: a bare `String` is neither of
+        // them and not java.lang.String either
+        let refs = parse_ref_map("r.d:Ljava/lang/String;=title\n").0;
+        let guess = "class String /* was p.a */ {\n}\n\
+            class String /* was q.a */ {\n}\n\
+            class r /* was r */ {\n\
+            \x20   String title /* was d */; // auto: type 0.40 type String\n\
+            }\n";
+        let rows = ref_rows(&refs, &[], guess);
+        assert_eq!(
+            rows[0].pred, None,
+            "an ambiguous String paired as java.lang"
+        );
     }
 }
