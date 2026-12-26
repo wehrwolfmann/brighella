@@ -626,7 +626,6 @@ fn is_day_month(t: &str) -> bool {
 /// tables it points to: key → (value, file).
 pub fn read_suite_summary(path: &Path) -> Result<BTreeMap<String, (String, String)>, String> {
     static DETAIL: OnceLock<Regex> = OnceLock::new();
-    static TABLE: OnceLock<Regex> = OnceLock::new();
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let src = path.display().to_string();
     let mut rows: Vec<(String, String, String)> = Vec::new();
@@ -661,8 +660,13 @@ pub fn read_suite_summary(path: &Path) -> Result<BTreeMap<String, (String, Strin
                 c[1].to_string(),
             ));
         }
-        for m in re(&TABLE, r"(/\S+?engine-order\.md)").captures_iter(detail) {
-            tables.insert(m[1].trim_end_matches([';', ',']).to_string());
+        // The table link is the last `; `-separated part of the detail; it may
+        // be relative (to the summary's folder) or contain spaces.
+        for part in detail.split("; ") {
+            let part = part.trim().trim_end_matches([';', ',']);
+            if part.ends_with("engine-order.md") {
+                tables.insert(part.to_string());
+            }
         }
     }
     if rows.is_empty() {
@@ -683,11 +687,20 @@ pub fn read_suite_summary(path: &Path) -> Result<BTreeMap<String, (String, Strin
         // pre-review: allow overwrite-key — a variant is one row of its suite, and the suite is in the key when there are several
         out.insert(k, (v.clone(), src.clone()));
     }
+    let base = path.parent().unwrap_or(Path::new("."));
     for t in tables {
-        let tp = PathBuf::from(&t);
-        let Ok(md) = std::fs::read_to_string(&tp) else {
-            continue;
+        let tp = if Path::new(&t).is_absolute() {
+            PathBuf::from(&t)
+        } else {
+            base.join(&t)
         };
+        let md = std::fs::read_to_string(&tp).map_err(|e| {
+            format!(
+                "{}: the table it links, {}, can't be read: {e}",
+                path.display(),
+                tp.display()
+            )
+        })?;
         let suite = md
             .lines()
             .next()
@@ -2200,6 +2213,31 @@ mod tests {
             ("0/0/0/16".to_string(), eo.display().to_string())
         );
         assert!(!v.contains_key("a-current · total vs reference"));
+
+        // A relative link with a space in its folder is read against the
+        // summary's folder; a link to a table that is gone is an error, not
+        // a quietly shorter report.
+        let sub = d.join("out dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::copy(&eo, sub.join("engine-order.md")).unwrap();
+        let rel = d.join("summary-rel.md");
+        std::fs::write(
+            &rel,
+            "| suite | what | verdict | detail |\n|---|---|---|---|\n\
+             | sf | variant c-sf-only | OK | mixed 12/0/3/70 vs 12/4/3/56 (a-current); differs: none; out dir/engine-order.md |\n",
+        )
+        .unwrap();
+        let v = read_suite_summary(&rel).unwrap();
+        assert_eq!(v["c-sf-only · Allods"].0, "0/0/0/16");
+        let gone = d.join("summary-gone.md");
+        std::fs::write(
+            &gone,
+            "| suite | what | verdict | detail |\n|---|---|---|---|\n\
+             | sf | variant c-sf-only | OK | mixed 12/0/3/70 vs 12/4/3/56 (a-current); differs: none; nowhere/engine-order.md |\n",
+        )
+        .unwrap();
+        let e = read_suite_summary(&gone).unwrap_err();
+        assert!(e.contains("can't be read"), "{e}");
         // A run whose summary is not there yet is named, not filled in.
         let missing = do_run(
             &RunConfig {
