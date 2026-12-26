@@ -622,8 +622,10 @@ pub fn needed_permissions(r: &Risk) -> Vec<String> {
         if own.contains("sms") {
             add("javax.wireless.messaging.sms.send");
         }
-        // a cbs:// connection cannot send: nothing more for it
-        if own.is_empty() && !multipart {
+        // A cbs:// connection only receives: it never tells what a send
+        // goes through. A send whose own connection is not sms:// or
+        // mms:// still needs sms.send.
+        if !own.contains("sms") && !own.contains("mms") && !multipart {
             add("javax.wireless.messaging.sms.send");
             if schemes.contains("mms") {
                 add("javax.wireless.messaging.mms.send");
@@ -2044,11 +2046,15 @@ mod tests {
                 "javax.wireless.messaging.sms.send"
             ]
         );
-        // a send in the method that opens cbs:// itself sends nothing more
+        // a cbs:// connection cannot send: a send in the same method goes
+        // through another connection, one the constants do not tell
         let p = needs(vec![
             site(Category::Sms, "Connector.open", &["cbs://:50"], Kind::Open),
             site(Category::Sms, "MessageConnection.send", &[], SMS),
         ]);
-        assert!(!p.iter().any(|x| x.ends_with(".send")), "{p:?}");
+        assert!(
+            p.iter().any(|x| x == "javax.wireless.messaging.sms.send"),
+            "a cbs:// listener hid the send: {p:?}"
+        );
     }
 }
