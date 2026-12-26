@@ -55,6 +55,7 @@ pub mod path_robust;
 pub mod pkg_cache;
 pub mod playthrough;
 pub mod po_status;
+pub mod pre_review;
 pub mod release_check;
 mod robot;
 pub mod scenario;

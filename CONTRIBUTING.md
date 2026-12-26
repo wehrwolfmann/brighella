@@ -59,6 +59,11 @@ cargo clippy --all-targets
 cargo test
 ```
 
+Before a pull request: `brighella pre-review` — the mistakes Codex used to
+find, looked for in the branch (docs/pre-review.md). Fix a finding or allow
+it with a reason.
+
+
 The decisions are covered by unit tests that need no X server and no bus:
 the scenario format, the safety door, matching, picture comparison, and the
 desktop stand's plans. A change to what the robot does on a stand should also
