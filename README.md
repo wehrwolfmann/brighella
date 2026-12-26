@@ -109,6 +109,11 @@ in [docs/inbox.md](docs/inbox.md); the traces of a conflict merged badly
 (`brighella merge-sanity`) in [docs/merge-sanity.md](docs/merge-sanity.md).
 The facts and numbers for an answer to a person, and a draft checked
 against them (`brighella reply-facts`), are in [docs/reply-facts.md](docs/reply-facts.md).
+Which items of a work queue are already done — pull requests, branches,
+commits, files — before one is offered again (`brighella queue-check`) is
+in [docs/queue-check.md](docs/queue-check.md); which background runs have
+finished, and with what code (`brighella agents`, run logs), in
+[docs/agents.md](docs/agents.md#run-logs-finished-and-stuck-runs).
 Everything to check before a release, one command for every project
 (`brighella release-check`), is in [docs/release-check.md](docs/release-check.md);
 the state of the translations of a gettext catalog and the suspicious ones
