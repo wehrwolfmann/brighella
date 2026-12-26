@@ -45,12 +45,15 @@ pub struct SightFacts {
     /// The visible vertical span `(top, bottom)` of the scrolled area that
     /// holds it, cut to the window (`None`: not in a scrolled area).
     pub port: Option<(i32, i32)>,
+    /// The visible horizontal span `(left, right)` of that area, cut to the
+    /// window (`None`: not in a scrolled area, or its width is not known).
+    pub port_x: Option<(i32, i32)>,
 }
 
 /// Why a person does not see the element, or `None` when they do: it is
 /// VISIBLE and SHOWING (see [`SightFacts::showing_inherited`]), has a
 /// rectangle of real size, and the rectangle meets the window and the
-/// visible span of its scrolled area. Meeting is enough: a row cut by the
+/// visible part (both spans) of its scrolled area. Meeting is enough: a row cut by the
 /// bottom edge is seen.
 pub fn out_of_sight(f: &SightFacts) -> Option<String> {
     if !f.visible {
@@ -103,7 +106,30 @@ pub fn out_of_sight(f: &SightFacts) -> Option<String> {
             ));
         }
     }
+    if let Some((left, right)) = f.port_x {
+        if x + w <= left {
+            return Some(format!(
+                "scrolled away left of its area: {w}x{h} at {x},{y}, the area shows x {left}…{right}"
+            ));
+        }
+        if x >= right {
+            return Some(format!(
+                "scrolled away right of its area: {w}x{h} at {x},{y}, the area shows x {left}…{right}"
+            ));
+        }
+    }
     None
+}
+
+/// What `min_count` counts: for a step in sight only the matches a person
+/// sees (`seen`), not every match of the tree (`all`), or a card scrolled
+/// out of its area would make up the number.
+pub fn counted(in_sight: bool, all: impl FnOnce() -> usize, seen: impl FnOnce() -> usize) -> usize {
+    if in_sight {
+        seen()
+    } else {
+        all()
+    }
 }
 
 /// The words of a press that change the layout under it: it folds,
@@ -212,6 +238,7 @@ mod tests {
             rect: Some(rect),
             window: Some((0, 0, 1280, 800)),
             port: None,
+            port_x: None,
         }
     }
 
@@ -267,6 +294,31 @@ mod tests {
         assert_eq!(out_of_sight(&f), None);
     }
 
+    #[test]
+    fn showing_inside_the_window_but_beside_its_scrolled_area() {
+        // A side list shows x 200…900 of a wider window; a card scrolled
+        // past its left or right edge is inside the window and not seen.
+        let mut f = facts((100, 300, 60, 24));
+        f.port = Some((100, 500));
+        f.port_x = Some((200, 900));
+        let why = out_of_sight(&f).unwrap();
+        assert!(why.starts_with("scrolled away left of its area"), "{why}");
+        f.rect = Some((950, 300, 60, 24));
+        let why = out_of_sight(&f).unwrap();
+        assert!(why.starts_with("scrolled away right of its area"), "{why}");
+        // Cut by the edge is seen, as a row cut by the bottom.
+        f.rect = Some((880, 300, 60, 24));
+        assert_eq!(out_of_sight(&f), None);
+        f.rect = Some((150, 300, 60, 24));
+        assert_eq!(out_of_sight(&f), None);
+    }
+
+    #[test]
+    fn min_count_of_a_step_in_sight_counts_what_is_seen() {
+        // Three cards in the tree, two of them scrolled out of their area.
+        assert_eq!(counted(true, || 3, || 1), 1);
+        assert_eq!(counted(false, || 3, || 1), 3);
+    }
     #[test]
     fn hidden_states_come_first() {
         // The installed strip of 25.12.2026: «Show all» focused, neither

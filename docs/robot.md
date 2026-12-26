@@ -484,7 +484,8 @@ With `visible = true` an element counts as found only when
   SHOWING: Qt Quick marks the items of a grid delegate "offscreen");
 * its rectangle has a real size (not 0×0, not missing);
 * the rectangle meets the window and the visible part of the scrolled area that
-  holds it (meeting is enough: a row cut by the bottom edge is seen);
+  holds it, both its height and its width (meeting is enough: a row cut by the
+  bottom edge is seen);
 
 and nothing is scrolled. When none qualifies before the timeout the step fails with
 `in the tree, but not on screen for N s (visible = true): [push button] "Show all"
@@ -492,6 +493,7 @@ and nothing is scrolled. When none qualifies before the timeout the step fails w
 …`, `scrolled away over the top of its area …`), and the run keeps the screenshot
 and `tree-NN-failure.txt` as for every failure. `gone` lookups and `ocr = true`
 steps take no `visible` (away from sight is away; a screen read is in sight).
+An `assert` with `min_count` in sight counts only the matches in sight.
 
 `require_visible = true` at the top of a scenario makes every tree lookup a
 `visible = true` one; a step that means to scroll (a list read to its end) says

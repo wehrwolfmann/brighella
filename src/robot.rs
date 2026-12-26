@@ -3898,6 +3898,9 @@ struct Placement {
     window: (i32, i32, i32, i32),
     /// The visible vertical span of the scrolled area, when there is a bar.
     port: Option<(i32, i32)>,
+    /// The visible horizontal span of that area (the bar's container, or
+    /// the clipping ancestor without a bar), cut to the window.
+    port_x: Option<(i32, i32)>,
     visible: bool,
     /// The scroll bar of the area that holds the element.
     bar: Option<String>,
@@ -4310,6 +4313,7 @@ impl Session {
                 .unwrap_or(nodes.len())
         };
         let mut port: Option<(usize, (i32, i32), usize)> = None;
+        let mut bar_area: Option<usize> = None;
         if let Some(me) = me {
             for (bi, b) in nodes.iter().enumerate() {
                 if b.role != "scroll bar" || !b.on_screen() {
@@ -4326,10 +4330,16 @@ impl Session {
                 };
                 if me > pi && me < end(pi) && port.is_none_or(|(d, _, _)| nodes[pi].depth > d) {
                     port = Some((nodes[pi].depth, (by, by + bh), bi));
+                    bar_area = Some(pi);
                 }
             }
         }
         let bar_node = port.map(|(_, _, bi)| nodes[bi].clone());
+        // Its width: the bar's container, cut to the window.
+        let mut port_x = bar_area
+            .and_then(|pi| self.at.extents(&nodes[pi]))
+            .filter(|&(_, _, aw, _)| aw > 0)
+            .map(|(ax, _, aw, _)| span_in_window((ax, ax + aw), (wx, ww)));
         // A bar may report more than the window shows (a page's bar reaching
         // under the bottom of a small window): what is beyond is not seen.
         let mut port = port.map(|(_, span, _)| span_in_window(span, (wy, wh)));
@@ -4366,6 +4376,7 @@ impl Session {
                     if bottom - top > 0 && right - left > 0 {
                         if !had_bar {
                             port = Some((top, bottom));
+                            port_x = Some((left, right));
                         }
                         area = Some((nodes[j].clone(), (left, top, right - left, bottom - top)));
                     }
@@ -4379,6 +4390,7 @@ impl Session {
         // element's own column.
         if area.is_none() && !had_bar && window_clips_flat_item((x, y, w, h), (wx, wy, ww, wh)) {
             port = Some((wy, wy + wh));
+            port_x = Some((wx, wx + ww));
             area = Some((
                 Node {
                     obj: Some(win.obj.clone()),
@@ -4400,6 +4412,7 @@ impl Session {
             rect: (x, y, w, h),
             window: (wx, wy, ww, wh),
             port,
+            port_x,
             visible: in_window && in_port,
             bar: bar_node
                 .as_ref()
@@ -4450,17 +4463,15 @@ impl Session {
                 let n = &nodes[i];
                 let rect = n.obj.as_ref().and_then(|o| self.at.extents_raw(o));
                 let real = rect.is_some_and(|r| r.2 > 0 && r.3 > 0);
+                let placed = if real { self.placed(n, &w) } else { None };
                 let facts = crate::in_sight::SightFacts {
                     showing: n.has(STATE_SHOWING),
                     showing_inherited: n.shown,
                     visible: n.has(STATE_VISIBLE),
                     rect,
                     window,
-                    port: if real {
-                        self.placed(n, &w).and_then(|p| p.port)
-                    } else {
-                        None
-                    },
+                    port: placed.as_ref().and_then(|p| p.port),
+                    port_x: placed.as_ref().and_then(|p| p.port_x),
                 };
                 match crate::in_sight::out_of_sight(&facts) {
                     None => here.push((n.clone(), title.clone())),
@@ -7726,20 +7737,33 @@ impl Run<'_> {
                 if let Some(want) = *min_count {
                     // Counted on screen, every window the target allows; the
                     // first match is then judged by the states and size below.
+                    // A step in sight counts only what a person sees.
+                    let count = |me: &Self| {
+                        crate::in_sight::counted(
+                            me.in_sight,
+                            || me.s.find(target).len(),
+                            || me.s.find_in_sight(target).0.len(),
+                        )
+                    };
+                    let place = if self.in_sight {
+                        "in sight"
+                    } else {
+                        "on screen"
+                    };
                     let t0 = Instant::now();
-                    let mut have = self.s.find(target).len();
+                    let mut have = count(self);
                     while have < want && t0.elapsed() < grace {
                         std::thread::sleep(Duration::from_millis(250));
-                        have = self.s.find(target).len();
+                        have = count(self);
                     }
                     if have < want {
                         return Outcome::Fail(format!(
-                            "{have} on screen, at least {want} wanted: {}",
+                            "{have} {place}, at least {want} wanted: {}",
                             target.describe()
                         ));
                     }
                     self.drv.log(format!(
-                        "{have} on screen (at least {want}): {}",
+                        "{have} {place} (at least {want}): {}",
                         target.describe()
                     ));
                 }
