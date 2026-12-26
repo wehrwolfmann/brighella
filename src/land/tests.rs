@@ -28,6 +28,7 @@ G() { git --git-dir="$D/origin.git" "$@"; }
 echo "$*" >> "$D/gh.log"
 arg_after() { k=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$k" ] && { echo "$2"; return; }; shift; done; }
 num() { for a in "$@"; do case "$a" in number=*) echo "${a#number=}";; esac; done; }
+val() { k=$1; shift; for a in "$@"; do case "$a" in "$k"=*) echo "${a#"$k"=}";; esac; done; }
 pr_json() {
   n=$1; P="$D/pr/$n"
   head=$(cat "$P/head"); base=$(cat "$P/base"); state=$(cat "$P/state")
@@ -96,6 +97,22 @@ case "$1 $2" in
     [ -f "$P/merge_says_no" ] && { echo "connection reset" >&2; exit 1; }
     : ;;
   "api graphql")
+    case "$*" in *pullRequests\(states:*)
+      first=$(val first "$@"); want_head=$(val head "$@"); want_base=$(val base "$@"); got=0; more=false
+      printf '{"data":{"repository":{"pullRequests":{"nodes":['; sep=''
+      for n in $(ls "$D/pr" | sort -rn); do
+        p="$D/pr/$n"
+        [ "$(cat "$p/state")" = MERGED ] || continue
+        [ -z "$want_head" ] || [ "$(cat "$p/head")" = "$want_head" ] || continue
+        [ -z "$want_base" ] || [ "$(cat "$p/base")" = "$want_base" ] || continue
+        [ "$got" -lt "$first" ] || { more=true; break; }
+        printf '%s' "$sep"; pr_json "$n" | sed -e 's/"commits":\[\([^]]*\)\]/"commits":{"nodes":[\1]}/' \
+          -e 's/{"oid"/{"commit":{"oid"/g' -e 's/\("committedDate":"[^"]*"\)}/\1}}/g'; sep=','
+        got=$((got + 1))
+      done
+      printf '],"pageInfo":{"hasNextPage":%s,"endCursor":"next"}}}}}\n' "$more"
+      exit 0 ;;
+    esac
     f="$D/pr/$(num "$@")/threads.json"
     case " $* " in *" after=c1 "*) f="$D/pr/$(num "$@")/threads2.json" ;; esac
     if [ -f "$f" ]; then cat "$f"; else echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}'; fi ;;
@@ -1588,4 +1605,59 @@ fn an_own_commit_before_the_merged_pr_s_copies_stops_and_nothing_is_dropped() {
     }
     assert_eq!(lab.head_of("o"), before, "nothing pushed");
     assert!(!lab.gh_log().contains("pr merge 3"));
+}
+
+/// `land --plan` on a real repository: `gh pr list --json commits` asked
+/// every commit for its authors and GitHub refused the query ("requesting
+/// up to 1,000,000 possible nodes … exceeds the maximum limit of 500,000").
+/// The own query asks no authors and stays far below the limit.
+#[test]
+fn the_merged_pr_query_stays_under_githubs_node_limit() {
+    let args = merged_query_args("o", "r", "--base", "main", MERGED_PAGE, None);
+    let query = args.iter().find_map(|a| a.strip_prefix("query=")).unwrap();
+    assert!(!query.contains("authors"), "{query}");
+    assert!(args.contains(&"base=main".to_string()), "{args:?}");
+    assert!(!args.iter().any(|a| a.starts_with("head=")), "{args:?}");
+    // Possible nodes: every `first: N` multiplies what is inside it.
+    let mut nodes = 0usize;
+    let mut scale = 1usize;
+    let mut depth_scale = vec![1usize];
+    let mut pending: Option<usize> = None;
+    let mut rest = query;
+    while let Some(i) = rest.find(['(', '{', '}']) {
+        let c = rest.as_bytes()[i];
+        if c == b'(' {
+            let close = rest[i..].find(')').unwrap() + i;
+            let inner = &rest[i..close];
+            pending = inner.find(" first: ").map(|k| {
+                let n = &inner[k + 8..];
+                let end = n
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '$')
+                    .unwrap_or(n.len());
+                match &n[..end] {
+                    "$first" => MERGED_PAGE,
+                    x => x.parse().unwrap(),
+                }
+            });
+            rest = &rest[close + 1..];
+            continue;
+        }
+        if c == b'{' {
+            if let Some(n) = pending.take() {
+                scale *= n;
+                nodes += scale;
+            }
+            depth_scale.push(scale);
+        } else {
+            depth_scale.pop();
+            scale = *depth_scale.last().unwrap();
+        }
+        rest = &rest[i + 1..];
+    }
+    assert!(nodes > 0 && nodes <= 500_000, "{nodes} possible nodes");
+    // the next page names its cursor; `--head` asks by head
+    let next = merged_query_args("o", "r", "--head", "feat", 7, Some("c2"));
+    assert!(next.contains(&"head=feat".to_string()));
+    assert!(next.contains(&"first=7".to_string()));
+    assert!(next.contains(&"after=c2".to_string()));
 }
