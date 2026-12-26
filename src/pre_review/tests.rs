@@ -772,3 +772,104 @@ fn a_raw_string_with_diff_headers_in_it_does_not_move_the_findings() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Rexon's conky_procs test before the fix: it fell in a full test-core
+/// under load with «Text file busy» and passed alone.
+const CONKY_BUSY: &str = r##"#[cfg(test)]
+mod tests {
+    #[test]
+    fn failed_start_tells_the_reason_from_log() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rexon-conky-start-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("w")).unwrap();
+        let fake = dir.join("conky");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho \"lua script './x.lua' not found\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let conf = dir.join("w/conky.conf").to_string_lossy().into_owned();
+        std::fs::write(&conf, "conky.text = [[x]]").unwrap();
+        let log = dir.join("log/w.log").to_string_lossy().into_owned();
+        let (ok, msg) = start_with(&io, &ctx(), &fake.to_string_lossy(), "w", &conf, &log);
+        assert!(!ok);
+        assert!(msg.contains("lua script './x.lua' not found"), "{msg}");
+    }
+}
+"##;
+
+#[test]
+fn exec_busy_catches_the_old_conky_test() {
+    let f: Vec<Finding> = {
+        let all: BTreeSet<usize> = (1..=CONKY_BUSY.lines().count()).collect();
+        review_file("rexon-core/src/conky_procs.rs", CONKY_BUSY, &all)
+    };
+    let busy: Vec<&Finding> = f.iter().filter(|f| f.kind == "exec-busy").collect();
+    assert_eq!(busy.len(), 1, "{f:?}");
+    assert_eq!(busy[0].line, 14, "{f:?}");
+    assert!(busy[0].why.contains("`fake`"), "{}", busy[0].why);
+    assert!(busy[0].why.contains("(line 18)"), "{}", busy[0].why);
+    assert!(
+        busy[0].why.contains("ExecutableFileBusy"),
+        "{}",
+        busy[0].why
+    );
+    // a direct Command::new in tests/, a File::create and a mode set apart
+    let direct = "#[test]\nfn t() {\n    let p = dir.join(\"tool\");\n    let mut f = File::create(&p).unwrap();\n    f.write_all(b\"#!/bin/sh\\nexit 0\\n\").unwrap();\n    let mut m = f.metadata().unwrap().permissions();\n    m.set_mode(0o700);\n    std::fs::set_permissions(&p, m).unwrap();\n    let st = Command::new(&p).status().unwrap();\n    assert!(st.success());\n}\n";
+    assert!(kinds_in("tests/x.rs", direct).contains(&"exec-busy"));
+    // an argument of a call split over lines
+    let split = "#[test]\nfn t() {\n    std::fs::write(&fake, \"#!/bin/sh\\n\").unwrap();\n    std::fs::set_permissions(&fake, Permissions::from_mode(0o755)).unwrap();\n    let r = run_tool(\n        &ctx,\n        &fake,\n    );\n}\n";
+    assert!(kinds_in("tests/x.rs", split).contains(&"exec-busy"));
+    // a helper that writes a script for its callers to run
+    let helper = "fn script(d: &Path, name: &str, body: &str) -> String {\n    let p = d.join(name);\n    std::fs::write(&p, format!(\"#!/bin/sh\\n{body}\\n\")).unwrap();\n    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();\n    p.to_string_lossy().into_owned()\n}\n";
+    assert!(kinds_in("tests/weblate_watch.rs", helper).contains(&"exec-busy"));
+    // a fake tool in a directory put into PATH (Rexon's tests/conky_autostart.rs)
+    let path = "#[test]\nfn t() {\n    std::fs::write(\n        bin.join(\"conky\"),\n        format!(\"#!/bin/sh\\npwd > '{}'\\n\", log.display()),\n    )\n    .unwrap();\n    std::fs::set_permissions(bin.join(\"conky\"), std::fs::Permissions::from_mode(0o755)).unwrap();\n    let st = std::process::Command::new(&argv[0])\n        .env(\"PATH\", format!(\"{}:/usr/bin:/bin\", bin.display()))\n        .status();\n}\n";
+    assert!(kinds_in("tests/x.rs", path).contains(&"exec-busy"));
+    // a closure that makes the fakes inside a test
+    let closure = "#[test]\nfn t() {\n    let run = |v: &str| -> String {\n        let fake = tmp.join(\"conky\");\n        std::fs::write(&fake, format!(\"#!/bin/sh\\necho {v}\\n\")).unwrap();\n        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();\n        go(v)\n    };\n}\n";
+    assert!(kinds_in("tests/x.rs", closure).contains(&"exec-busy"));
+}
+
+#[test]
+fn exec_busy_is_quiet_where_busy_is_waited_out() {
+    // the fixed conky test: a retry on ExecutableFileBusy before the start
+    let fixed = CONKY_BUSY.replace(
+        "        let conf = dir.join(\"w/conky.conf\")",
+        "        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match std::process::Command::new(&fake).status() {
+                Ok(_) => break,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!(\"the fake conky does not run: {e}\"),
+            }
+        }
+        let conf = dir.join(\"w/conky.conf\")",
+    );
+    assert_ne!(fixed, CONKY_BUSY);
+    assert!(!kinds_in("rexon-core/src/conky_procs.rs", &fixed).contains(&"exec-busy"));
+    // Rexon's tests/sudo_shim.rs: spawn through spawn_retry_busy
+    let shim = "fn spawn_retry_busy(cmd: &mut Command) -> std::process::Child {\n    loop {\n        match cmd.spawn() {\n            Ok(c) => return c,\n            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {}\n            Err(e) => panic!(\"{e}\"),\n        }\n    }\n}\n#[test]\nfn t() {\n    std::fs::write(&tool, \"#!/bin/sh\\n\").unwrap();\n    std::fs::set_permissions(&tool, Permissions::from_mode(0o755)).unwrap();\n    let mut cmd = Command::new(&tool);\n    let mut child = spawn_retry_busy(&mut cmd);\n}\n";
+    assert!(!kinds_in("tests/sudo_shim.rs", shim).contains(&"exec-busy"));
+    // a mode with no execute bit, a file only read back, code outside tests
+    let plain = "#[test]\nfn t() {\n    std::fs::write(&p, \"x\").unwrap();\n    std::fs::set_permissions(&p, Permissions::from_mode(0o644)).unwrap();\n    let r = check(&p);\n}\n";
+    assert!(!kinds_in("tests/x.rs", plain).contains(&"exec-busy"));
+    let read_back = "#[test]\nfn t() {\n    std::fs::write(&p, \"x\").unwrap();\n    std::fs::set_permissions(&p, Permissions::from_mode(0o755)).unwrap();\n    assert!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o111 != 0);\n    let _ = std::fs::remove_file(&p);\n}\n";
+    assert!(!kinds_in("tests/x.rs", read_back).contains(&"exec-busy"));
+    let prod = "fn install(p: &Path) {\n    std::fs::write(p, \"#!/bin/sh\\n\").unwrap();\n    std::fs::set_permissions(p, Permissions::from_mode(0o755)).unwrap();\n    Command::new(p).status().unwrap();\n}\n";
+    assert!(!kinds(prod).contains(&"exec-busy"));
+    // Rexon's tests that keep a mode and run nothing: a script packed with
+    // its exec bit, a locked directory, an old image handed to the updater
+    let packed = "#[test]\nfn tar_keeps_exec_bits() {\n    std::fs::write(src.join(\"run.sh\"), \"#!/bin/sh\\n\").expect(\"written\");\n    std::fs::set_permissions(src.join(\"run.sh\"), std::fs::Permissions::from_mode(0o755))\n        .unwrap();\n    let tree = pack_tree(&src).unwrap();\n}\n";
+    assert!(!kinds_in("src/unpack.rs", packed).contains(&"exec-busy"));
+    let locked = "#[test]\nfn t() {\n    std::fs::create_dir_all(&theme).unwrap();\n    std::fs::write(theme.join(\"a\"), \"x\").unwrap();\n    std::fs::set_permissions(&theme, std::fs::Permissions::from_mode(0o555)).unwrap();\n    let (ok, msg) = uninstall(&theme);\n}\n";
+    assert!(!kinds_in("tests/x.rs", locked).contains(&"exec-busy"));
+    let image = "#[test]\nfn t() {\n    std::fs::write(&image, b\"OLD\").unwrap();\n    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();\n    let r = apply_appimage(\n        &image,\n        key,\n    );\n}\n";
+    assert!(!kinds_in("tests/x.rs", image).contains(&"exec-busy"));
+}

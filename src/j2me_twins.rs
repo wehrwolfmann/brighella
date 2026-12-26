@@ -1276,9 +1276,7 @@ mod tests {
         std::fs::write(root.join("libs/FW.class"), b"fw").unwrap();
         let script = |p: &str, body: &str| {
             let f = root.join(p);
-            std::fs::write(&f, format!("#!/bin/sh\n{body}")).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_script(&f, &format!("#!/bin/sh\n{body}"));
         };
         script(
             "mpc",
@@ -1490,16 +1488,13 @@ mod tests {
     fn a_unit_used_from_an_include_is_compiled_first() {
         let f = fake("include", false);
         let pp = f.root.join("pp");
-        std::fs::write(
+        crate::test_support::write_script(
             &pp,
             "#!/bin/sh\nsrc=$1; out=$2; d=$(dirname \"$src\")\n: > \"$out\"\n\
              while IFS= read -r l; do\n  case \"$l\" in\n\
              \x20   '{$I '*'}') f=${l#'{$I '}; f=${f%'}'}; cat \"$d/$f\" >> \"$out\" ;;\n\
              \x20   *) printf '%s\\n' \"$l\" >> \"$out\" ;;\n  esac\ndone < \"$src\"\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&pp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         f.src("uone.mpsrc", "unit uone;\ninterface\n");
         f.src("uses.inc", "uses uone;\n");
         f.src(
