@@ -984,6 +984,13 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
         }
     }
 
+    // A mistake of the config comes before a fault this machine cannot make.
+    let program = subst(&f.cmd[0], &vars);
+    if !runnable(&program, &dir) {
+        return o.error(format!(
+            "{program}: no such program (not a file, not on PATH)"
+        ));
+    }
     let mut untouched: Vec<PathBuf> = f.untouched.iter().map(|p| resolve(p, &dir)).collect();
     let mut argv_prefix: Vec<String> = Vec::new();
     let mut kill = KillAt::default();
@@ -1122,12 +1129,6 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
     let before: Vec<BTreeMap<String, Stamp>> = targets.iter().map(|t| snapshot(t)).collect();
     let untouched_before: Vec<TreeState> = untouched.iter().map(|p| tree_state(p)).collect();
 
-    let program = subst(&f.cmd[0], &vars);
-    if !runnable(&program, &dir) {
-        return o.error(format!(
-            "{program}: no such program (not a file, not on PATH)"
-        ));
-    }
     let mut argv = argv_prefix;
     argv.extend(f.cmd.iter().map(|a| subst(a, &vars)));
     let saved = match &ro_dir {
