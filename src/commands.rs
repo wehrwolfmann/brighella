@@ -56,6 +56,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "po-status", reach: Brighella, run: crate::po_status::main, usage: "po-status --dir PO_DIR [--pot FILE] [--json] [--show N|all] [--no-msgfmt] (see docs/po-status.md)" },
     Command { name: "pre-review", reach: Brighella, run: crate::pre_review::main, usage: "pre-review [--repo DIR] [--base REV] [--head REV] [--json] | --replay PR… (see docs/pre-review.md)" },
     Command { name: "release-check", reach: Brighella, run: crate::release_check::main, usage: "release-check --config FILE [--version X.Y.Z] [--after] [--only STEP]… [--dry-run] [--json] (see docs/release-check.md)" },
+    Command { name: "scenario-lint", reach: AllRobots, run: crate::live_numbers::main, usage: "scenario-lint [--json] [--strict] [FILE_OR_DIR…] (see docs/robot.md)" },
     Command { name: "tools-refresh", reach: Brighella, run: crate::tools_refresh::main, usage: "tools-refresh [--config FILE] [--dry-run] (see docs/tools-refresh.md)" },
     Command { name: "upstream-dupes", reach: Brighella, run: crate::upstream_dupes::main, usage: "upstream-dupes (--where SPEC)… [--json] \"QUERY\"" },
     Command { name: "upstream-main", reach: Brighella, run: crate::upstream_main::main, usage: "upstream-main --config FILE [--only NAME] [--build] [--json]" },
@@ -160,6 +161,7 @@ mod tests {
                 "edge-check",
                 "machine-health",
                 "playthrough",
+                "scenario-lint",
                 "upstream-status",
                 "weblate-watch"
             ]

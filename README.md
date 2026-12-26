@@ -116,6 +116,10 @@ Tests that depend on the name of their folder: [docs/path-robust.md](docs/path-r
 bringing the installed Arlecchino tools up to its main:
 [docs/tools-refresh.md](docs/tools-refresh.md); checking the CI workflow files
 before a push: [docs/ci-lint.md](docs/ci-lint.md).
+Numbers in scenarios that hold only on the machine they were written on
+(`brighella scenario-lint`), the expected number computed from its source
+(`count_from`) and warnings that do not fail a run (`log_limit`): the section
+"Numbers from live data" of [docs/robot.md](docs/robot.md).
 
 ## License
 
