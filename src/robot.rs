@@ -11106,6 +11106,13 @@ fn vm_only_skipped(a: &Args, vm_only: bool) -> bool {
     vm_only && !a.vm_guest && (a.live || a.no_vm)
 }
 
+/// The label a `[[stand.hold_lock]]`'s `after` names: the step's label as
+/// written, `{count}` and all — `parse` checks `after` against it — not the
+/// label with the counted number in it ([`sc::Step::with_count`]).
+fn lock_clock_label(written: &sc::Step) -> &str {
+    &written.label
+}
+
 fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut scen: Scenario = sc::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -11643,9 +11650,10 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
                     },
                     _ => run.step(s),
                 };
-                // A lock counted from this step's end starts its countdown.
+                // A lock counted from this step's end starts its countdown
+                // (named by the label as written, not the counted one).
                 if let Some(st) = stand.as_mut() {
-                    for l in st.start_lock_clocks(Some(&s.label)) {
+                    for l in st.start_lock_clocks(Some(lock_clock_label(&scen.steps[i]))) {
                         journal.line(&l);
                     }
                 }
@@ -12543,5 +12551,21 @@ mod hide_tests {
         assert!(!copy.join("plasmashell").exists());
         assert!(copy.join("kwin").exists() && copy.join("ls").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_lock_after_a_counted_step_starts_by_the_label_as_written() {
+        let scen = super::sc::parse(
+            "name = \"t\"\n[stand]\nexpect_blocked = true\n[[stand.hold_lock]]\npath = \"/var/lib/dpkg/lock-frontend\"\nseconds = 5\nafter = \"clips: {count}\"\n\
+             [[step]]\ndo = \"wait\"\nlabel = \"clips: {count}\"\ncontains = \"{count} clips\"\ncount_from = { command = [\"sh\", \"-c\", \"echo 3\"] }\n",
+        )
+        .unwrap();
+        let after = scen.stand.hold_locks[0].after.as_deref();
+        let written = &scen.steps[0];
+        // What the step runs as: its counted label would never match.
+        let counted = written.with_count(3);
+        assert_eq!(counted.label, "clips: 3");
+        assert_ne!(Some(counted.label.as_str()), after);
+        assert_eq!(Some(super::lock_clock_label(written)), after);
     }
 }
