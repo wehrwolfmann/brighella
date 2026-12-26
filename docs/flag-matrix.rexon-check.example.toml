@@ -1,0 +1,56 @@
+# flag-matrix for Rexon's scripts/check. Run from Rexon's tree:
+#   brighella flag-matrix --config path/to/this.toml --repo .
+#
+# scripts/check --plan (or CHECK_PLAN_ONLY=1) prints what it would do — the
+# mode, the build, the runner, the time limit, every scenario with its virtual
+# machine, one fact per line, no times — and exits 0 without building or
+# starting anything; wrong arguments exit 2 as in a real run.
+
+script = "scripts/check"
+dry_run_flag = "--plan"
+
+# Every flag of scripts/check (2^7 = 128 combinations with each set of names).
+flags = ["--all", "--with-vm", "--ci", "--no-build", "--list", "--deps", ["--out", "x"]]
+
+# Without names, with one, with two (the second in brighella/, with a
+# virtual machine: fedora-gnome-disk).
+positionals = [[], ["conky-start-stop"], ["conky-start-stop", "brighella/autostart-login-gdm"]]
+
+timeout = 30
+
+# --with-vm alone already means every scenario (mode=all): --all next to it
+# adds nothing.
+[[noop]]
+flag = "--all"
+when = ["--with-vm"]
+
+# The lesson of 26.12.2026: --with-vm must still boot the machines of the
+# scenarios named one by one.
+[[case]]
+args = ["--with-vm", "conky-start-stop", "brighella/autostart-login-gdm"]
+exit = 0
+contains = ["with_vm=1", "vm: booted (fedora-gnome-disk)"]
+not_contains = ["--no-vm"]
+
+# Names and --all do not go together: a clear refusal, not a quiet choice.
+[[case]]
+args = ["--all", "conky-start-stop"]
+exit = 2
+contains = ["scenario names go without --all"]
+
+# Neither do --all and --ci (one of them would be dropped).
+[[case]]
+args = ["--all", "--ci"]
+exit = 2
+contains = ["--all and --ci go apart"]
+
+# --list and --deps run nothing: any flag of a run next to them is refused.
+[[case]]
+args = ["--list", "--with-vm"]
+exit = 2
+contains = ["--list goes alone"]
+
+[[case]]
+args = ["--deps", "conky-start-stop"]
+exit = 2
+contains = ["--deps goes alone"]

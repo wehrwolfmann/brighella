@@ -1,0 +1,150 @@
+{
+  "number": 79,
+  "title": "push-gate: CI's checks before a push; run-eta: scenario times and when a run ends",
+  "state": "OPEN",
+  "isDraft": false,
+  "headRefName": "steps/push-gate-eta",
+  "baseRefName": "main",
+  "headRefOid": "cb56e74d77316598e9c58d5aff2bf71fc6b1ec8a",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "isCrossRepository": false,
+  "author": {
+    "login": "wehrwolfmann"
+  },
+  "files": [
+    {
+      "path": "CHANGELOG.md"
+    },
+    {
+      "path": "CONTRIBUTING.md"
+    },
+    {
+      "path": "README.md"
+    },
+    {
+      "path": "docs/push-gate.md"
+    },
+    {
+      "path": "docs/run-eta.md"
+    },
+    {
+      "path": "src/commands.rs"
+    },
+    {
+      "path": "src/lib.rs"
+    },
+    {
+      "path": "src/push_gate.rs"
+    },
+    {
+      "path": "src/run_eta.rs"
+    },
+    {
+      "path": "tests/fixtures/run-eta/live/out/alpha/journal.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/live/out/alpha/report.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/live/out/delta/journal.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/live/run.log"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-a/out/alpha/journal.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-a/out/alpha/report.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-a/out/delta/journal.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-a/out/delta/report.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-a/out/gamma/journal.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-a/out/gamma/report.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-a/out/grp/beta/journal.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-a/out/grp/beta/report.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-a/run.log"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-b/alpha/journal.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-b/alpha/report.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-b/cut/journal.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-b/delta/journal.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-b/delta/report.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-b/grp/beta/journal.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/run-b/grp/beta/report.txt"
+    },
+    {
+      "path": "tests/fixtures/run-eta/scenarios/.hidden.toml"
+    },
+    {
+      "path": "tests/fixtures/run-eta/scenarios/alpha.toml"
+    },
+    {
+      "path": "tests/fixtures/run-eta/scenarios/delta.toml"
+    },
+    {
+      "path": "tests/fixtures/run-eta/scenarios/gamma.toml"
+    },
+    {
+      "path": "tests/fixtures/run-eta/scenarios/grp/beta.toml"
+    },
+    {
+      "path": "tests/fixtures/run-eta/scenarios/zeta.toml"
+    },
+    {
+      "path": "tests/push_gate.rs"
+    },
+    {
+      "path": "tests/run_eta.rs"
+    }
+  ],
+  "commits": [
+    {
+      "oid": "cb56e74d77316598e9c58d5aff2bf71fc6b1ec8a",
+      "messageHeadline": "push-gate: CI's checks before a push; run-eta: scenario times and whe…",
+      "authoredDate": "2026-12-26T05:45:13Z",
+      "committedDate": "2026-12-26T05:45:13Z"
+    }
+  ],
+  "statusCheckRollup": [
+    {
+      "__typename": "CheckRun",
+      "name": "Formatting",
+      "status": "COMPLETED",
+      "conclusion": "SUCCESS"
+    },
+    {
+      "__typename": "CheckRun",
+      "name": "Build and test",
+      "status": "COMPLETED",
+      "conclusion": "SUCCESS"
+    }
+  ]
+}

@@ -117,7 +117,12 @@ the state of the translations of a gettext catalog and the suspicious ones
 Tests that depend on the name of their folder: [docs/path-robust.md](docs/path-robust.md);
 bringing the installed Arlecchino tools up to its main:
 [docs/tools-refresh.md](docs/tools-refresh.md); checking the CI workflow files
-before a push: [docs/ci-lint.md](docs/ci-lint.md).
+before a push: [docs/ci-lint.md](docs/ci-lint.md). Merging a stack of our
+pull requests and asking Codex again after its usage limit:
+[docs/land.md](docs/land.md); tests that depend on the locale or on running in
+parallel: [docs/locale-matrix.md](docs/locale-matrix.md); flags of our scripts
+that are silently ignored in some combination:
+[docs/flag-matrix.md](docs/flag-matrix.md).
 
 ## License
 
