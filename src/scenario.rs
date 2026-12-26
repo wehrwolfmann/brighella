@@ -13443,6 +13443,35 @@ mod stand_system_tests {
     }
 
     #[test]
+    fn a_desktop_switch_and_back_reboots_twice() {
+        // docs/robot.md: Bazzite KDE → GNOME → KDE.
+        let vm = "vm = \"bazzite\"\nvm_only = true\n";
+        let steps = "\n[[step]]\ndo = \"guest_run\"\ncommand = \"rpm-ostree rebase x:gnome\"\ntimeout = 1800\n\
+                     \n[[step]]\ndo = \"reboot\"\ntimeout = 600\n\
+                     \n[[step]]\ndo = \"guest_run\"\ncommand = \"echo $XDG_CURRENT_DESKTOP\"\ncontains = [\"GNOME\"]\n\
+                     \n[[step]]\ndo = \"guest_run\"\ncommand = \"rpm-ostree rebase x:kde\"\ntimeout = 1800\n\
+                     \n[[step]]\ndo = \"reboot\"\n\
+                     \n[[step]]\ndo = \"guest_run\"\ncommand = \"echo $XDG_CURRENT_DESKTOP\"\ncontains = [\"KDE\"]\n";
+        let s = with_steps(vm, steps).unwrap();
+        let reboots: Vec<(usize, Duration)> = s
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, st)| st.action == Action::Reboot)
+            .map(|(i, st)| (i + 1, st.timeout))
+            .collect();
+        assert_eq!(
+            reboots,
+            vec![(2, Duration::from_secs(600)), (5, Duration::from_secs(300))]
+        );
+        // A session scenario raises its own session: no reboot there.
+        let session = "vm = \"bazzite\"\nsession = \"sway-systemd\"\n";
+        assert!(with_steps(session, "\n[[step]]\ndo = \"reboot\"\n")
+            .unwrap_err()
+            .contains("session"));
+    }
+
+    #[test]
     fn not_black_is_an_absent_black() {
         let d = "name = \"d\"\n[stand]\ndesktop = \"mate\"\nwindow = true\n";
         let area = "area = { x = 1, y = 2, w = 3, h = 4 }\n";

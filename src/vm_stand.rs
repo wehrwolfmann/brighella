@@ -2770,6 +2770,15 @@ pub fn reboot_step(
         })
 }
 
+/// The window of an installed package (now or in the boot before a reboot):
+/// the delivery's `run`, else where packages of the app put its window.
+pub fn installed_window(run: Option<String>) -> String {
+    run.unwrap_or_else(|| {
+        let a = crate::app::app();
+        format!("/usr/lib/{}/{}", a.id(), a.window_exe())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drive(
     r: &VmRun,
@@ -2832,10 +2841,7 @@ fn drive(
     ));
     let window = if is_package && resume.is_some() {
         log.line("the package was installed before the reboot");
-        r.deliver.and_then(|d| d.run.clone()).unwrap_or_else(|| {
-            let a = crate::app::app();
-            format!("/usr/lib/{}/{}", a.id(), a.window_exe())
-        })
+        installed_window(r.deliver.and_then(|d| d.run.clone()))
     } else if is_package {
         let tpl = spec
             .install_package
@@ -2863,10 +2869,7 @@ fn drive(
         }
         // `--window` with a package: where packages of the application put
         // the window binary, unless `run` says otherwise.
-        r.deliver.and_then(|d| d.run.clone()).unwrap_or_else(|| {
-            let a = crate::app::app();
-            format!("/usr/lib/{}/{}", a.id(), a.window_exe())
-        })
+        installed_window(r.deliver.and_then(|d| d.run.clone()))
     } else {
         format!("$HOME/{GUEST_DIR}/{app_name}")
     };
@@ -3003,11 +3006,81 @@ install_package = "sudo apt-get install -y {file}"
             "{layered}"
         );
         assert!(!layered.contains("file=/v/x/disk.qcow2"), "{layered}");
+        // -snapshot would throw the guest's writes away at the reset.
+        assert!(!layered.contains("-snapshot"), "{layered}");
+        // A guest reboot is a RESET of the same qemu: never -no-reboot.
+        assert!(!layered.contains("-no-reboot") && !plain.contains("-no-reboot"));
         let img = layer_args(dir, run, "disk.qcow2").join(" ");
         assert_eq!(
             img,
             "create -q -f qcow2 -b /v/x/disk.qcow2 -F qcow2 /v/x/brighella/run-disk.qcow2"
         );
+    }
+
+    #[test]
+    fn uefi_variables_of_a_rebooting_run_live_through_the_boot() {
+        // The reboot is a reset of the same qemu: the firmware keeps writing
+        // to the run's copy of the store (boot entries an image-based
+        // install added stay for the next boot), the machine's own store
+        // and its disk are still not written.
+        let s = parse_spec(&format!("{LMDE}uefi = true\n")).unwrap();
+        let (dir, run) = (Path::new("/v/x"), Path::new("/v/x/brighella"));
+        let line = qemu_args_with(&s, dir, run, "x", true).join(" ");
+        assert!(
+            line.contains("if=pflash,format=raw,file=/v/x/brighella/ovmf-vars.fd"),
+            "{line}"
+        );
+        assert!(!line.contains("file=/v/x/ovmf-vars.fd"), "{line}");
+        assert!(
+            line.contains("file=/v/x/brighella/run-disk.qcow2"),
+            "{line}"
+        );
+        assert!(!line.contains("-snapshot"), "{line}");
+    }
+
+    #[test]
+    fn a_package_is_not_installed_again_after_the_reboot() {
+        assert_eq!(installed_window(Some("/opt/x/run".into())), "/opt/x/run");
+        let a = crate::app::app();
+        assert_eq!(
+            installed_window(None),
+            format!("/usr/lib/{}/{}", a.id(), a.window_exe())
+        );
+    }
+
+    #[test]
+    fn each_boot_keeps_its_own_files() {
+        let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test-boot-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(out.join("collected")).unwrap();
+        std::fs::write(out.join("report.txt"), "boot 1\n").unwrap();
+        std::fs::write(out.join("journal.txt"), "j1\n").unwrap();
+        std::fs::write(out.join("collected/journal-user.txt"), "u1\n").unwrap();
+        // A step's screenshot stays where it is (its number is its own).
+        std::fs::write(out.join("step-02.png"), "png").unwrap();
+        keep_boot_files(&out, 1);
+        assert!(!out.join("report.txt").exists());
+        assert!(!out.join("collected").exists());
+        assert_eq!(
+            std::fs::read_to_string(out.join("boot1-report.txt")).unwrap(),
+            "boot 1\n"
+        );
+        assert!(out.join("boot1-journal.txt").is_file());
+        assert!(out.join("boot1-collected/journal-user.txt").is_file());
+        assert!(out.join("step-02.png").is_file());
+        // The second boot's files go next to the first's; what a boot did
+        // not write (no guest-robot.txt) is not invented.
+        std::fs::write(out.join("report.txt"), "boot 2\n").unwrap();
+        keep_boot_files(&out, 2);
+        assert_eq!(
+            std::fs::read_to_string(out.join("boot2-report.txt")).unwrap(),
+            "boot 2\n"
+        );
+        assert!(out.join("boot1-report.txt").is_file());
+        assert!(!out.join("boot2-guest-robot.txt").exists());
+        let _ = std::fs::remove_dir_all(&out);
     }
 
     #[test]

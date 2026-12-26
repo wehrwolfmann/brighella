@@ -11076,6 +11076,12 @@ fn vm_only_skipped(a: &Args, vm_only: bool) -> bool {
     vm_only && !a.vm_guest && (a.live || a.no_vm)
 }
 
+/// Step `n` ran in the boot before a reboot (`--vm-resume R`: steps 1..=R,
+/// the reboot step included) and is not run again on the booted system.
+fn ran_before_reboot(resume: Option<usize>, n: usize) -> bool {
+    resume.is_some_and(|r| n <= r)
+}
+
 fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut scen: Scenario = sc::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -11551,7 +11557,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     for (i, s) in scen.steps.iter().enumerate() {
         let n = i + 1;
         let skip = match s.only {
-            _ if a.vm_resume.is_some_and(|r| n <= r) => {
+            _ if ran_before_reboot(a.vm_resume, n) => {
                 Some("ran before the reboot, see that boot's report")
             }
             Only::Stand if a.live && !a.vm_guest => Some("stand only"),
@@ -12293,6 +12299,17 @@ mod tests {
             "--vm-resume=x"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn after_a_reboot_only_the_steps_past_it_run() {
+        // The first boot runs everything.
+        assert!(!ran_before_reboot(None, 1));
+        assert!(!ran_before_reboot(None, 9));
+        // Rebooted at step 3: 1–3 ran before (the reboot itself too), 4 on.
+        assert!(ran_before_reboot(Some(3), 1));
+        assert!(ran_before_reboot(Some(3), 3));
+        assert!(!ran_before_reboot(Some(3), 4));
     }
 
     #[test]

@@ -1725,7 +1725,65 @@ timeout = 300            # down and up again (default 300 s; ostree finalizes on
 * `report.txt` holds every boot under its own heading; the files of the
   boots before — `boot1-report.txt`, `boot1-collected/`… — stay in `--out`;
 * a polkit window is still never answered — the machine's description lets
-  its test user through polkit (`setup` or the disk itself).
+  its test user through polkit (`setup` or the disk itself);
+* the reboot is a reset of the same qemu, so a `uefi = true` machine keeps
+  its run's copy of the variable store (`<vm>/brighella/ovmf-vars.fd`):
+  boot entries and variables written before the reboot are there after it;
+  the machine's own `ovmf-vars.fd` is still only read;
+* if the guest does not come back — no `RESET` and no answer to the hard
+  reset, no desktop or agent within `boot_seconds`, or the same boot id —
+  the run fails with that reason (`after the reboot at step N: …`) and the
+  reports of the boots before it.
+
+An image-based desktop switch and back (Bazzite KDE → GNOME → KDE): each
+half is a staged deployment checked on the system that booted it.
+
+```toml
+[stand]
+vm = "bazzite"
+vm_only = true
+
+[[step]]
+do = "guest_run"
+label = "stage GNOME"
+command = "rpm-ostree rebase --bypass-driver ostree-image-signed:docker://ghcr.io/ublue-os/bazzite-gnome:stable"
+timeout = 1800
+
+[[step]]
+do = "reboot"
+label = "boot into GNOME"
+timeout = 600
+
+[[step]]
+do = "guest_run"
+label = "GNOME runs on the booted deployment"
+command = "echo $XDG_CURRENT_DESKTOP; rpm-ostree status --booted | head -3"
+contains = ["GNOME", "bazzite-gnome"]
+
+[[step]]
+do = "guest_run"
+label = "stage KDE again"
+command = "rpm-ostree rebase --bypass-driver ostree-image-signed:docker://ghcr.io/ublue-os/bazzite:stable"
+timeout = 1800
+
+[[step]]
+do = "reboot"
+label = "back to KDE"
+timeout = 600
+
+[[step]]
+do = "guest_run"
+label = "KDE again"
+command = "echo $XDG_CURRENT_DESKTOP"
+contains = ["KDE"]
+```
+
+In a project's own scenario the switch is usually made through its window
+(press, choose, `wait` for «Reboot now») instead of `guest_run`; the steps
+after each `reboot` see the window started anew on the booted system. The
+machine's terminal keys may differ between the two desktops (GNOME has no
+Ctrl+Alt+T of its own): the agent comes back through its autostart entry,
+the keys are only the fallback.
 
 Checked on `~/VMs/steamos` (SteamOS 3.9, UEFI): the window, the reboot, the
 window again on the booted system — about 3.5 min in all (the reboot
