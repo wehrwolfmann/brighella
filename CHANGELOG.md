@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Fixed — a failure no longer reads as "all fine":
+  - `tools-refresh`: a `git status` that fails in the source is no verdict
+    (exit 1), not a clean tree; a midp-rt build whose time, or whose
+    sources' times, cannot be read is built, and the report says why.
+  - `release-check`: `tree` tells a git that fails from a detached HEAD.
+  - `reply-facts`: a git that fails while reading commits or branches is an
+    error (exit 1), not "no commits"; a promise checked against it is
+    `unknown` (new draft warning `promise-unknown`), not `open`.
+  - `j2me-check` (`pascal-twins`): a source that cannot be read is a
+    `units FAILED` line, not an empty file whose unit the programs that use
+    it are compiled without.
 - Fixed — what was left after the reviews of #58–#63:
   - `inbox`: check runs that are queued or in progress are "CI still
     running", not a clean PR; a PR whose `mergeable` is still null is read

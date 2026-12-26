@@ -205,10 +205,14 @@ pub struct Reply {
 pub struct Promise {
     pub text: String,
     /// `done` (a pushed commit), `done-local` (only unpushed commits),
-    /// `open` (no commit found), `unknown` (no checkout to look in).
+    /// `open` (no commit found), `unknown` (no checkout to look in, or git
+    /// failed: then `error`).
     pub status: String,
     /// `hash subject` of the commits that keep it.
     pub commits: Vec<String>,
+    /// Why the commits could not be read (status `unknown`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Debug, Default, Clone)]
@@ -260,7 +264,7 @@ pub struct DraftCheck {
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct Warning {
-    /// `number`, `stale`, `promise-open`, `promise-done`, `path`, `branch`, `flag`.
+    /// `number`, `stale`, `promise-open`, `promise-done`, `promise-unknown`, `path`, `branch`, `flag`.
     pub kind: String,
     pub line: usize,
     pub text: String,
@@ -1029,16 +1033,16 @@ impl Git {
     }
 
     /// Commits on every branch since `since`: (hash, date, subject, body).
-    pub fn log_since(&self, since: &str) -> Vec<(String, String, String, String)> {
-        let out = self
-            .run(&[
-                "log",
-                "--all",
-                &format!("--since={since}"),
-                "--format=%h%x1f%cI%x1f%s%x1f%b%x1e",
-            ])
-            .unwrap_or_default();
-        out.split('\x1e')
+    /// Err — git failed: that is not "no commits".
+    pub fn log_since(&self, since: &str) -> Result<Vec<(String, String, String, String)>, String> {
+        let out = self.run(&[
+            "log",
+            "--all",
+            &format!("--since={since}"),
+            "--format=%h%x1f%cI%x1f%s%x1f%b%x1e",
+        ])?;
+        Ok(out
+            .split('\x1e')
             .filter_map(|rec| {
                 let f: Vec<&str> = rec.trim_start_matches('\n').split('\x1f').collect();
                 (f.len() >= 4 && !f[0].is_empty()).then(|| {
@@ -1050,7 +1054,7 @@ impl Git {
                     )
                 })
             })
-            .collect()
+            .collect())
     }
 
     /// Whether a commit is on any remote branch.
@@ -1061,17 +1065,17 @@ impl Git {
     }
 
     /// Local branches with commits since `since`, with how they stand
-    /// against their upstream.
-    pub fn branches_since(&self, since: &str) -> Vec<String> {
+    /// against their upstream. Err — git failed: that is not "no branches".
+    pub fn branches_since(&self, since: &str) -> Result<Vec<String>, String> {
         let out = self
             .run(&[
                 "for-each-ref",
                 "refs/heads",
                 "--sort=-committerdate",
                 "--format=%(refname:short)\x1f%(committerdate:iso-strict)\x1f%(upstream:short)\x1f%(upstream:track)\x1f%(subject)",
-            ])
-            .unwrap_or_default();
-        out.lines()
+            ])?;
+        Ok(out
+            .lines()
             .filter_map(|l| {
                 let f: Vec<&str> = l.split('\x1f').collect();
                 if f.len() < 5 || iso_utc(f[1]).as_str() < ts(since) {
@@ -1086,7 +1090,7 @@ impl Git {
                 };
                 Some(format!("{} ({up}): {}", f[0], short(f[4], 80)))
             })
-            .collect()
+            .collect())
     }
 
     /// `main is N ahead of origin/main` when the checked-out branch has
@@ -1202,17 +1206,24 @@ pub fn days_before(stamp: &str, n: i64) -> String {
 
 /// Promises matched against commits since `since`.
 pub fn judge_promise(text: &str, git: Option<&Git>, since: &str) -> Promise {
+    let unknown = |error: Option<String>| Promise {
+        text: text.to_string(),
+        status: "unknown".into(),
+        commits: vec![],
+        error,
+    };
     let Some(g) = git else {
-        return Promise {
-            text: text.to_string(),
-            status: "unknown".into(),
-            commits: vec![],
-        };
+        return unknown(None);
+    };
+    // A git that fails tells nothing: the promise is unknown, not open.
+    let log = match g.log_since(since) {
+        Ok(log) => log,
+        Err(e) => return unknown(Some(e)),
     };
     let (strong, weak) = keywords(text);
     let mut commits = Vec::new();
     let mut any_pushed = false;
-    for (h, _, s, b) in g.log_since(since) {
+    for (h, _, s, b) in log {
         if keeps(&format!("{s}\n{b}"), &strong, &weak) {
             let p = g.pushed(&h);
             any_pushed |= p;
@@ -1233,6 +1244,7 @@ pub fn judge_promise(text: &str, git: Option<&Git>, since: &str) -> Promise {
         text: text.to_string(),
         status: status.into(),
         commits,
+        error: None,
     }
 }
 
@@ -1379,10 +1391,16 @@ pub fn collect(g: &Gh, inp: &Inputs) -> Result<Report, String> {
     }
     // What we said.
     for s in thread.iter().filter(|s| ours(s)) {
-        let promises = promises_in(&s.body)
+        let promises: Vec<Promise> = promises_in(&s.body)
             .into_iter()
             .map(|p| judge_promise(&p, inp.git, &days_before(&s.at, PROMISE_LEAD_DAYS)))
             .collect();
+        for p in &promises {
+            if let Some(e) = &p.error {
+                r.errors
+                    .push(format!("promise \"{}\": {e}", short(&p.text, 60)));
+            }
+        }
         r.our_replies.push(Reply {
             author: s.author.clone(),
             at: s.at.clone(),
@@ -1423,7 +1441,11 @@ pub fn collect(g: &Gh, inp: &Inputs) -> Result<Report, String> {
             .filter(|m| m.kind != "exit-code")
             .map(|m| m.term.to_lowercase())
             .collect();
-        for (h, d, s, b) in gi.log_since(&since) {
+        let log = gi.log_since(&since).unwrap_or_else(|e| {
+            r.errors.push(format!("commits: {e}"));
+            Vec::new()
+        });
+        for (h, d, s, b) in log {
             let msg = format!("{s}\n{b}").to_lowercase();
             r.commits.push(CommitRef {
                 // Filled in below, for the shown commits only: one git
@@ -1443,7 +1465,10 @@ pub fn collect(g: &Gh, inp: &Inputs) -> Result<Report, String> {
         for c in &mut r.commits {
             c.pushed = gi.pushed(&c.hash);
         }
-        r.branches = gi.branches_since(&since);
+        match gi.branches_since(&since) {
+            Ok(b) => r.branches = b,
+            Err(e) => r.errors.push(format!("branches: {e}")),
+        }
         r.unpushed = gi.unpushed();
     }
     match fetch_pulls(g, inp.target, &since) {
@@ -1648,7 +1673,16 @@ pub fn check_draft(
                 &short(&p, 160),
                 format!("already kept: {} — say it is done", j.commits.join("; ")),
             ),
-            _ => {}
+            _ => {
+                if let Some(e) = &j.error {
+                    warn(
+                        "promise-unknown",
+                        ln,
+                        &short(&p, 160),
+                        format!("the commits could not be read ({e}): kept or not is unknown"),
+                    );
+                }
+            }
         }
     }
     // Paths, branches, flags in code spans.
@@ -2177,6 +2211,28 @@ mod tests {
         assert!(has("--semdiff", "flag"), "{m:?}");
         assert!(has("src/core.rs", "file"), "{m:?}");
         assert!(has("Sporeflower", "name"), "{m:?}");
+    }
+
+    #[test]
+    fn a_failing_git_is_not_no_commits() {
+        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("reply-facts-broken-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // a `.git` that points nowhere: every git command fails
+        std::fs::write(d.join(".git"), "gitdir: ../no-such-dir\n").unwrap();
+        let g = Git { dir: d.clone() };
+        assert!(g.log_since("2026-12-01T00:00:00Z").is_err());
+        assert!(g.branches_since("2026-12-01T00:00:00Z").is_err());
+        let p = judge_promise(
+            "I will fix the semdiff headers",
+            Some(&g),
+            "2026-12-01T00:00:00Z",
+        );
+        assert_eq!(p.status, "unknown", "{p:?}");
+        assert!(p.error.is_some(), "{p:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
