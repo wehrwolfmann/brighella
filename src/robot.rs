@@ -5337,6 +5337,9 @@ enum Outcome {
     Pass(String),
     Fail(String),
     Skipped(String),
+    /// Passed with a warning (`log_limit` with `level = "warn"`): shown
+    /// yellow, counted in the summary, the run still passes.
+    Warn(String),
     /// A password prompt appeared: the run stops, nothing is typed.
     Password(String),
 }
@@ -7950,6 +7953,54 @@ impl Run<'_> {
                     found.len(),
                     short(&found[0].line, 200)
                 ))
+            }
+            Action::LogLimit {
+                log,
+                pattern,
+                max,
+                warn,
+                since,
+            } => {
+                let from = since
+                    .as_ref()
+                    .and_then(|m| self.marks.get(m))
+                    .and_then(|m| m.logs.get(log).copied())
+                    .unwrap_or(0);
+                let re = match crate::live_numbers::limit_pattern(pattern) {
+                    Ok(r) => r,
+                    Err(e) => return Outcome::Fail(e),
+                };
+                let bytes = std::fs::read(stand_log(&self.out, log)).unwrap_or_default();
+                let tail = bytes.get(from as usize..).unwrap_or_default();
+                let over =
+                    crate::live_numbers::over_limit(&String::from_utf8_lossy(tail), &re, *max);
+                let scope = match since {
+                    Some(m) => format!("{log}.log after \"{m}\""),
+                    None => format!("{log}.log"),
+                };
+                let Some(first) = over.first() else {
+                    return Outcome::Pass(format!("{scope}: no number above {max}"));
+                };
+                let file = format!("{}-over-limit.txt", sc::file_slug(self.step_no, &s.label));
+                let list: String = over
+                    .iter()
+                    .map(|o| format!("{} > {max}: {}\n", o.value, o.line))
+                    .collect();
+                let listed = match std::fs::write(self.out.join(&file), list) {
+                    Ok(()) => format!("see {file}"),
+                    Err(e) => format!("{file} not written: {e}"),
+                };
+                let what = format!(
+                    "{} line(s) of {scope} above {max}, {listed}: {} — {}",
+                    over.len(),
+                    first.value,
+                    short(&first.line, 200)
+                );
+                if *warn {
+                    Outcome::Warn(what)
+                } else {
+                    Outcome::Fail(what)
+                }
             }
             Action::HomePaths { window } => self.home_paths(s, *window),
             Action::NoText { .. } => {
@@ -11525,10 +11576,42 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             Only::Live if !a.live || a.vm_guest => Some("live only"),
             _ => None,
         };
+        // `count_from`: the expected number from its source (the robot's
+        // own HOME: the live data a stand shares), put in place of {count}.
+        let mut counted_how: Option<Result<String, String>> = None;
+        let counted = match (s.count_from.is_empty(), skip) {
+            (false, None) => match crate::live_numbers::count_all(
+                &s.count_from,
+                &std::env::var("HOME").unwrap_or_default(),
+            ) {
+                Ok((k, how)) => {
+                    counted_how = Some(Ok(how));
+                    Some(s.with_count(k))
+                }
+                Err(e) => {
+                    counted_how = Some(Err(e));
+                    None
+                }
+            },
+            _ => None,
+        };
+        let s = counted.as_ref().unwrap_or(s);
         let outcome = match skip {
             Some(why) => Outcome::Skipped(why.to_string()),
+            None if matches!(counted_how, Some(Err(_))) => {
+                journal.line(&format!("step {n}: {}", s.label));
+                Outcome::Fail(
+                    counted_how
+                        .clone()
+                        .and_then(Result::err)
+                        .unwrap_or_default(),
+                )
+            }
             None => {
                 journal.line(&format!("step {n}: {}", s.label));
+                if let Some(Ok(how)) = &counted_how {
+                    journal.line(&format!("       {how}"));
+                }
                 run.step_no = n;
                 run.prev_step_started = run.step_started.replace(Instant::now());
                 run.keep_desktop_below();
@@ -11566,13 +11649,19 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
                         journal.line(&l);
                     }
                 }
-                o
+                // The report says where the expected number came from.
+                match (o, &counted_how) {
+                    (Outcome::Pass(m), Some(Ok(how))) => Outcome::Pass(format!("{m} ({how})")),
+                    (Outcome::Fail(m), Some(Ok(how))) => Outcome::Fail(format!("{m} ({how})")),
+                    (o, _) => o,
+                }
             }
         };
         let shot = (s.shot && !matches!(outcome, Outcome::Skipped(_)))
             .then(|| run.shot(&sc::file_slug(n, &s.label)));
         let line = match &outcome {
             Outcome::Pass(m) => format!("  OK   {m}"),
+            Outcome::Warn(m) => format!("  WARN {m}"),
             Outcome::Fail(m) => format!(
                 "  FAIL {m}{}",
                 if s.optional { " (optional step)" } else { "" }
@@ -11669,6 +11758,25 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         .iter()
         .filter(|r| matches!(r.2, Outcome::Pass(_)))
         .count();
+    // Warnings of the steps (`log_limit`): the run passes, the summary and
+    // `step-warnings.txt` (read by `--all`) say them.
+    let warned: Vec<String> = results
+        .iter()
+        .filter_map(|(n, label, o, _)| match o {
+            Outcome::Warn(m) => Some(format!("step {n} ({label}): {m}")),
+            _ => None,
+        })
+        .collect();
+    let warn_file = a.out.join(sc::STEP_WARNINGS_FILE);
+    if warned.is_empty() {
+        let _ = std::fs::remove_file(&warn_file);
+    } else if let Err(e) = std::fs::write(&warn_file, warned.join("\n") + "\n") {
+        // `--all` reads the warnings from this file: say it is missing.
+        journal.line(&format!(
+            "  {} not written ({e}): --all will not show the warnings",
+            warn_file.display()
+        ));
+    }
     let failed_opt = results
         .iter()
         .filter(|r| matches!(r.2, Outcome::Fail(_)) && r.3)
@@ -11724,6 +11832,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     for (n, label, o, _) in &results {
         let (tag, msg) = match o {
             Outcome::Pass(m) => ("OK  ", m.as_str()),
+            Outcome::Warn(m) => ("WARN", m.as_str()),
             Outcome::Fail(m) => ("FAIL", m.as_str()),
             Outcome::Skipped(m) => ("skip", m.as_str()),
             Outcome::Password(m) => ("STOP", m.as_str()),
@@ -11752,7 +11861,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         }
     }
     let _ = writeln!(r, "\n== Summary ==");
-    let _ = writeln!(r, "  steps run: {} of {}, passed: {passed}, skipped: {skipped}, optional failed: {failed_opt}", results.len(), scen.steps.len());
+    let _ = writeln!(r, "  steps run: {} of {}, passed: {passed}, warnings: {}, skipped: {skipped}, optional failed: {failed_opt}", results.len(), scen.steps.len(), warned.len());
     let code = match &stop {
         Some((true, s)) => {
             let _ = writeln!(r, "  STOPPED: {s}");
@@ -11762,11 +11871,25 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             let _ = writeln!(r, "  FAILED: {s}");
             3
         }
+        None if !warned.is_empty() => {
+            let _ = writeln!(
+                r,
+                "  every step passed, {} with a WARNING (yellow, not a failure):",
+                warned.len()
+            );
+            0
+        }
         None => {
             let _ = writeln!(r, "  every step passed");
             0
         }
     };
+    if stop.is_some() && !warned.is_empty() {
+        let _ = writeln!(r, "  and {} WARNING(s):", warned.len());
+    }
+    for w in &warned {
+        let _ = writeln!(r, "    WARNING {w}");
+    }
     if let Some(l) = late {
         let _ = writeln!(r, "  after the last step: {l}");
     }
@@ -11871,6 +11994,7 @@ fn run_all(a: &Args, dir: &Path, args: &[String]) -> i32 {
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(app().tool_name()));
     let mut results = Vec::new();
+    let mut warned = Vec::new();
     for (i, file) in names.iter().enumerate() {
         let name = file.trim_end_matches(".toml").to_string();
         let out = a.out.join(&name);
@@ -11893,14 +12017,22 @@ fn run_all(a: &Args, dir: &Path, args: &[String]) -> i32 {
                 1
             }
         };
-        println!("      {} {name}", sc::outcome_word(code));
+        let warns = std::fs::read_to_string(out.join(sc::STEP_WARNINGS_FILE))
+            .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
+        warned.push(warns);
+        if code == 0 && warns > 0 {
+            println!("      PASS ({warns} warning(s)) {name}");
+        } else {
+            println!("      {} {name}", sc::outcome_word(code));
+        }
         results.push((
             name,
             code,
             out.join("report.txt").to_string_lossy().into_owned(),
         ));
     }
-    let (summary, code) = sc::all_summary(&results);
+    let (summary, code) = sc::all_summary_warned(&results, &warned);
     print!("{summary}");
     let path = a.out.join("summary.txt");
     if let Err(e) = std::fs::write(&path, &summary) {

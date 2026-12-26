@@ -911,6 +911,117 @@ except = ["Card.qml:42"]             # excused here
 * stand only. A scenario that walks every tab with `warnings = "fail"` is the
   check of the whole window.
 
+## Numbers from live data: `scenario-lint`, `count_from`, `log_limit`
+
+A scenario written on one machine easily expects a number that is true only
+there. `steam-owned-movies` waited for "Startup movies available: 9" — seven
+clips Rexon brings plus the two the owner's account bought in the Points
+Shop. A third clip bought, and the scenario goes red with nothing broken; on
+another machine it never meant anything.
+
+### The lint: `scenario-lint`
+
+```bash
+brighella scenario-lint                       # tools/robot-scenarios of this tree
+brighella scenario-lint path/to/scenarios x.toml --json
+brighella scenario-lint --strict              # exit 3 when it finds any
+```
+
+It reads the expected texts of every `[[step]]` — `contains`, `name`,
+`words` — and lists the numbers that look like counts: after a colon
+("available: 9"), after a counting word ("Found 12", "Всего 9"), in brackets
+("Downloads (3)"), before a plural ("9 items", "9 роликов"), in "3 of 7" /
+"3 из 7", or a text that is only a number. It leaves alone what is no count:
+a number inside a word (`mp3`, `Qt6`, `x86_64`), versions and decimals
+(`0.1.5`, `2.5`), times and dates (`12:30`, `2026-12-26`), sizes
+(`1920×1080`, `5120 × 2880`, `2x`), years (`1999`, `2026`), measures (`30 s`,
+`2 GB`, `50%`), codes with a leading zero (`patch 0023`), and `#42`. Not
+read: `label` (a title of the report, it decides nothing) and `gone` steps
+(what must NOT be on screen cannot turn the run red with nothing broken).
+
+A number it lists is either a constant or live data — say which in the step:
+
+```toml
+[[step]]
+do = "wait"
+contains = "Rexon fixed the paths (4 places)"
+number_source = "fixed"              # a constant of the program or of the stand's own files
+```
+
+or compute it (next section). Findings are warnings: exit 0, unless
+`--strict` (3). A file that does not read as TOML — 2.
+
+### The expected number from its source: `count_from`
+
+```toml
+[[step]]
+do = "wait"
+contains = "Startup movies available: {count}"
+count_from = { file = "~/.local/share/Steam/userdata/*/config/localconfig.vdf", lines = "GetStartupMovies", pattern = '\\"movie_webm\\"', plus = 7 }
+timeout = 150
+```
+
+Before the step the robot counts and puts the number in place of `{count}`
+in `name`, `contains`, `words` and the label (`wait`, `assert`, `log`):
+
+* `file` — `~/…` is the robot's own HOME (the live data a stand shares
+  with `[stand] share`), or an absolute path; a `*` in any part matches any
+  run of characters, the counts of all the files it matches are added up; no
+  file at all — the step fails ("no file matches");
+* `pattern` — a regular expression; its matches are counted, line by line
+  (required with `file`);
+* `lines` — only the lines matching this regular expression are counted in;
+* `files` instead of `file` — the number of files a path with `*` matches
+  (their names filtered by `pattern`, if given); none at all is 0;
+* `command = ["prog", "arg", …]` instead of `file` — a program run without a
+  shell (30 s at most, it must exit 0); its output is counted with `pattern`,
+  or without one its first whole number is the count;
+* `plus` — the constant part (what the program brings itself), may be
+  negative;
+* a list `count_from = [{ … }, { … }]` adds its sources up.
+
+Rexon's startup movies, every source of the tab counted where it lies — the
+clips Steam ships, the ones the account bought, the custom ones:
+
+```toml
+count_from = [
+    { files = "~/.local/share/Steam/steamui/movies/*.webm", pattern = '^(deck_startup|oled_startup|bigpicture_startup|steam_os_startup|startup_machine|steamframe_startup_450x450|steam_os_family_startup)\.webm$' },
+    { file = "~/.local/share/Steam/userdata/*/config/localconfig.vdf", lines = "GetStartupMovies", pattern = '\\"movie_webm\\"' },
+    { files = "~/.local/share/Steam/config/uioverrides/movies/*" },
+]
+```
+
+The journal and the report say how the number was found:
+`{count} = 9 = 7 + 2 match(es) of … in …/localconfig.vdf`.
+`{count}` without `count_from`, `count_from` without `{count}` in the texts
+it looks for, or with `number_source = "fixed"` — a bad scenario.
+
+### A warning, not a failure: `log_limit`
+
+```toml
+[[step]]
+do = "remember"
+mark = "start"
+…
+[[step]]
+do = "log_limit"
+label = "no startup movie downloaded for longer than 30 s"
+log = "window"                       # default; any log of the stand
+pattern = 'downloaded (?:to .* )?in (\d+(?:\.\d+)?) s'   # the first group is the number
+max = 30
+level = "warn"                       # default; "fail" makes it a failure
+mark = "start"                       # only what was written since that remember
+```
+
+Every line of the log (since `mark`) where the number the first group of
+`pattern` captures (a decimal comma reads as a point) is above `max`. With
+`level = "warn"` the step is `WARN`: yellow in the journal (`  WARN …`), the
+step list and the summary (`every step passed, 1 with a WARNING`, one
+`WARNING step N (…): …` line each), listed in `NN-<step>-over-limit.txt`
+and in `step-warnings.txt` of the run folder — and the exit code stays 0.
+`--all` shows such a scenario as `PASS (1 warning(s))` and counts them on a
+line of their own; its exit code does not change. Stand only.
+
 ## A second start: `relaunch`
 
 What one start of the window leaves behind — caches, settings, a database —
@@ -1796,6 +1907,8 @@ in name order, each by a child robot on a stand of its
 own (`--out DIR/<name>/`, the other flags passed on); one crashing does not stop the
 rest. At the end a summary (`PASS`/`FAIL`/`STOP (password prompt)`/`BAD SCENARIO`/
 `STAND FAILED` per scenario, with the path of its `report.txt`), also written to
+A scenario that passed with warnings of its steps (`log_limit`) is
+`PASS (N warning(s))`, counted on a line of its own; the exit code stays 0.
 `DIR/summary.txt`. Exit code: 0 — every scenario passed; otherwise the most telling
 failure: 2 (a bad scenario, or none found), 1 (a stand did not start), 4 (a password
 prompt), 3 (a step failed); a scenario skipped for lack of its stand (5) does not

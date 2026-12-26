@@ -399,10 +399,37 @@ pub fn outcome_word(code: i32) -> &'static str {
 /// scenario skipped (nothing ran at all) — [`SKIPPED_CODE`]: a run that
 /// checked nothing is not a pass.
 pub fn all_summary(results: &[(String, i32, String)]) -> (String, i32) {
+    all_summary_warned(results, &[])
+}
+
+/// The file of a scenario's `--out` folder that lists the warnings of its
+/// steps (`log_limit` with `level = "warn"`), one per line; absent — none.
+pub const STEP_WARNINGS_FILE: &str = "step-warnings.txt";
+
+/// [`all_summary`] with the number of step warnings of each scenario
+/// (`warned[i]` for `results[i]`, missing — 0): a scenario that passed
+/// with warnings is `PASS (N warning(s))`, counted on a line of its own;
+/// the exit code does not change (a warning is not a failure).
+pub fn all_summary_warned(results: &[(String, i32, String)], warned: &[usize]) -> (String, i32) {
     use std::fmt::Write as _;
     let mut out = String::from("== All scenarios ==\n");
-    for (name, code, report) in results {
-        let _ = writeln!(out, "  {:<22} {name}  ({report})", outcome_word(*code));
+    let mut with_warnings = 0;
+    for (i, (name, code, report)) in results.iter().enumerate() {
+        // pre-review: allow unknown-as-zero — no entry is documented as no warnings (all_summary passes none)
+        let w = warned.get(i).copied().unwrap_or(0);
+        let word = if *code == 0 && w > 0 {
+            with_warnings += 1;
+            format!("PASS ({w} warning(s))")
+        } else {
+            outcome_word(*code).to_string()
+        };
+        let _ = writeln!(out, "  {word:<22} {name}  ({report})");
+    }
+    if with_warnings > 0 {
+        let _ = writeln!(
+            out,
+            "  WARNINGS (yellow, not failures): {with_warnings} scenario(s) passed with warnings, see their {STEP_WARNINGS_FILE}"
+        );
     }
     let passed = results.iter().filter(|(_, c, _)| *c == 0).count();
     let skipped = results
@@ -1780,6 +1807,23 @@ struct RawStep {
     /// `fetch`: judge the page's own text for English nobody translated.
     #[serde(default)]
     untranslated: bool,
+    /// `wait`, `assert`, `log`: the expected number computed before the step
+    /// and put in place of `{count}` in its texts ([`crate::live_numbers`]).
+    #[serde(default)]
+    count_from: Option<crate::live_numbers::RawCountSpec>,
+    /// `"fixed"`: the numbers in the step's texts are constants of the
+    /// program, not live data (`scenario-lint` leaves them alone).
+    #[serde(default)]
+    number_source: Option<String>,
+    /// `log_limit`: the regular expression whose first group is the number.
+    #[serde(default)]
+    pattern: Option<String>,
+    /// `log_limit`: the number may be at most this.
+    #[serde(default)]
+    max: Option<f64>,
+    /// `log_limit`: `"warn"` (default: a warning, the run passes) or `"fail"`.
+    #[serde(default)]
+    level: Option<String>,
 }
 
 /// `area = { x = 600, y = 300, w = 400, h = 200 }`: screen pixels.
@@ -2337,6 +2381,17 @@ pub enum Action {
         gone: bool,
         since: Option<String>,
     },
+    /// A number in the lines of a stand log (the first group of `pattern`)
+    /// is above `max` — counting only what was written after `since` (a
+    /// `remember`): a warning when `warn` (the run still passes), else a
+    /// failure. See [`crate::live_numbers::over_limit`].
+    LogLimit {
+        log: String,
+        pattern: String,
+        max: f64,
+        warn: bool,
+        since: Option<String>,
+    },
     /// At least `share` of the pixels of `area` are `rgb`, each channel
     /// within `threshold` (within the step's timeout): the wallpaper on the
     /// desktop is the one picked, not black, not the previous one.
@@ -2788,6 +2843,33 @@ pub struct Step {
     /// The step reads the screen with OCR (`press`, `wait`, `assert`,
     /// `untranslated`): for pages that publish nothing to AT-SPI.
     pub ocr: bool,
+    /// The expected number of `{count}` in the step's texts, computed
+    /// before it runs ([`Step::with_count`]).
+    pub count_from: Vec<crate::live_numbers::CountFrom>,
+}
+
+impl Step {
+    /// The step with `{count}` replaced by `n` in its label and in the texts
+    /// it looks for (`name`, `contains`, `words` of a `wait`/`assert`, the
+    /// `contains` of a `log`).
+    pub fn with_count(&self, n: i64) -> Step {
+        use crate::live_numbers::fill;
+        let all = |v: &[String]| v.iter().map(|s| fill(s, n)).collect::<Vec<_>>();
+        let target = |t: &Target| Target {
+            name: all(&t.name),
+            contains: all(&t.contains),
+            words: all(&t.words),
+            ..t.clone()
+        };
+        let mut s = self.clone();
+        s.label = fill(&s.label, n);
+        match &mut s.action {
+            Action::Wait { target: t, .. } | Action::Assert { target: t, .. } => *t = target(t),
+            Action::Log { contains, .. } => *contains = all(contains),
+            _ => {}
+        }
+        s
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3705,6 +3787,35 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 }
                 Action::Log { log, contains, gone: r.gone, since: r.mark.clone() }
             }
+            "log_limit" => {
+                let log = r.log.clone().unwrap_or_else(|| "window".to_string());
+                if !STAND_LOGS.contains(&log.as_str()) {
+                    return Err(format!("step {n} (log_limit): log = \"{log}\" ({})", STAND_LOGS.join(", ")));
+                }
+                if desktop.is_none() && matches!(log.as_str(), "daemon" | "client" | "host" | "desktop") {
+                    return Err(format!("step {n} (log_limit): the {log} log is a desktop stand's"));
+                }
+                if !target.is_empty() || r.window.is_some() || r.gone {
+                    return Err(format!("step {n} (log_limit): reads a log; give log, pattern, max, level and mark"));
+                }
+                let pattern = r.pattern.clone().ok_or_else(|| format!("step {n} (log_limit): needs pattern (a group around the number)"))?;
+                crate::live_numbers::limit_pattern(&pattern).map_err(|e| format!("step {n} (log_limit): {e}"))?;
+                let max = r.max.ok_or_else(|| format!("step {n} (log_limit): needs max"))?;
+                if !max.is_finite() {
+                    return Err(format!("step {n} (log_limit): max = {max} is not a number"));
+                }
+                let warn = match r.level.as_deref() {
+                    None | Some("warn") => true,
+                    Some("fail") => false,
+                    Some(o) => return Err(format!("step {n} (log_limit): level = \"{o}\" (warn or fail)")),
+                };
+                if let Some(m) = &r.mark {
+                    if !marks.iter().any(|(k, _)| k == m) {
+                        return Err(format!("step {n} (log_limit): no remember step with mark \"{m}\" before it"));
+                    }
+                }
+                Action::LogLimit { log, pattern, max, warn, since: r.mark.clone() }
+            }
             "color" | "not_black" => {
                 let k = r.kind.as_str();
                 if desktop.is_none() {
@@ -4010,7 +4121,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, own_pictures, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run, stand_run, fetch)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, own_pictures, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, log_limit, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run, stand_run, fetch)"
                 ))
             }
         };
@@ -4096,11 +4207,12 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             Action::Remember { .. }
                 | Action::Changed { .. }
                 | Action::Log { .. }
+                | Action::LogLimit { .. }
                 | Action::NoWarnings { .. }
         ) && r.mark.is_some()
         {
             return Err(format!(
-                "step {n} ({}): mark is only for remember, changed, unchanged, log and no_warnings",
+                "step {n} ({}): mark is only for remember, changed, unchanged, log, log_limit and no_warnings",
                 r.kind
             ));
         }
@@ -4157,9 +4269,9 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
-        if !matches!(action, Action::Log { .. }) && r.log.is_some() {
+        if !matches!(action, Action::Log { .. } | Action::LogLimit { .. }) && r.log.is_some() {
             return Err(format!(
-                "step {n} ({}): log is only for the log step",
+                "step {n} ({}): log is only for log and log_limit",
                 r.kind
             ));
         }
@@ -4389,6 +4501,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 | Action::Remember { .. }
                 | Action::Changed { .. }
                 | Action::Log { .. }
+                | Action::LogLimit { .. }
                 | Action::Color { .. }
                 | Action::StandProcess { .. }
                 | Action::XWindow { .. }
@@ -4438,6 +4551,66 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 ))
             }
         };
+        let count_from = match &r.count_from {
+            Some(c) => c.check(n)?,
+            None => Vec::new(),
+        };
+        if !matches!(action, Action::LogLimit { .. })
+            && (r.pattern.is_some() || r.max.is_some() || r.level.is_some())
+        {
+            return Err(format!(
+                "step {n} ({}): pattern, max and level are only for log_limit",
+                r.kind
+            ));
+        }
+        match r.number_source.as_deref() {
+            None => {}
+            Some("fixed") if count_from.is_empty() => {}
+            Some("fixed") => {
+                return Err(format!(
+                    "step {n} ({}): number_source = \"fixed\" and count_from together: a number is either a constant or computed",
+                    r.kind
+                ))
+            }
+            Some(o) => {
+                return Err(format!(
+                    "step {n} ({}): number_source = \"{o}\" (fixed; a computed number is count_from)",
+                    r.kind
+                ))
+            }
+        }
+        let looked_for: Vec<&String> = match &action {
+            Action::Wait { target: t, .. } | Action::Assert { target: t, .. } => {
+                t.name.iter().chain(&t.contains).chain(&t.words).collect()
+            }
+            Action::Log { contains, .. } => contains.iter().collect(),
+            _ => Vec::new(),
+        };
+        let placeholder = |s: &String| s.contains(crate::live_numbers::COUNT_PLACEHOLDER);
+        if !count_from.is_empty() {
+            if !matches!(
+                action,
+                Action::Wait { .. } | Action::Assert { .. } | Action::Log { .. }
+            ) {
+                return Err(format!(
+                    "step {n} ({}): count_from is only for wait, assert and log",
+                    r.kind
+                ));
+            }
+            if !looked_for.iter().any(|s| placeholder(s)) {
+                return Err(format!(
+                    "step {n} ({}): count_from: put {{count}} where the number goes (name, contains or words)",
+                    r.kind
+                ));
+            }
+        } else if looked_for.iter().any(|s| placeholder(s))
+            || r.label.as_ref().is_some_and(placeholder)
+        {
+            return Err(format!(
+                "step {n} ({}): {{count}} needs count_from = {{ … }}",
+                r.kind
+            ));
+        }
         let label = r.label.clone().unwrap_or_else(|| default_label(&action));
         let timeout = match r.timeout {
             Some(t) => secs(t, &format!("step {n}: timeout"))?,
@@ -4450,6 +4623,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     | Action::Sleep(_)
                     | Action::Remember { .. }
                     | Action::Log { .. }
+                    | Action::LogLimit { .. }
                     | Action::Called { .. }
                     | Action::NoWarnings { .. }
             );
@@ -4466,6 +4640,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             optional: r.optional,
             only,
             ocr: r.ocr,
+            count_from,
         });
     }
     for l in &raw.stand.hold_locks {
@@ -4781,6 +4956,7 @@ fn default_label(a: &Action) -> String {
             if *gone { "has no" } else { "has" },
             contains.join("\" | \"")
         ),
+        Action::LogLimit { log, max, .. } => format!("the numbers of the {log} log at most {max}"),
         Action::Color {
             area,
             rgb,
@@ -13531,5 +13707,177 @@ mod system_stand_file_tests {
         assert_eq!(system_stand_file("/home/x/.ssh/id_rsa"), None);
         assert_eq!(system_stand_file("/usr/lib/"), None);
         assert_eq!(system_stand_file("tools/robot-scenarios/data/a.png"), None);
+    }
+}
+
+#[cfg(test)]
+mod live_number_tests {
+    use super::*;
+
+    fn with_steps(stand_body: &str, steps: &str) -> Result<Scenario, String> {
+        parse(&format!("name = \"t\"\n[stand]\n{stand_body}{steps}"))
+    }
+
+    #[test]
+    fn count_from_fills_the_expected_number() {
+        let wait = "\n[[step]]\ndo = \"wait\"\nlabel = \"movies: {count}\"\ncontains = \"Startup movies available: {count}\"\ncount_from = { file = \"~/.local/share/Steam/userdata/*/config/localconfig.vdf\", lines = \"GetStartupMovies\", pattern = 'movie_webm', plus = 7 }\n";
+        let s = with_steps("", wait).unwrap();
+        let c = &s.steps[0].count_from[0];
+        assert_eq!(c.plus, 7);
+        assert_eq!(c.lines.as_deref(), Some("GetStartupMovies"));
+        let filled = s.steps[0].with_count(9);
+        assert_eq!(filled.label, "movies: 9");
+        match &filled.action {
+            Action::Wait { target, .. } => {
+                assert_eq!(
+                    target.contains,
+                    vec!["Startup movies available: 9".to_string()]
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            filled.count_from.len() == 1,
+            "the source stays for the report"
+        );
+        let assert_step = "\n[[step]]\ndo = \"assert\"\nname = [\"{count} clips\"]\ncount_from = { command = [\"sh\", \"-c\", \"echo 3\"] }\n";
+        let s = with_steps("", assert_step).unwrap();
+        match &s.steps[0].with_count(3).action {
+            Action::Assert { target, .. } => assert_eq!(target.name, vec!["3 clips".to_string()]),
+            other => panic!("{other:?}"),
+        }
+        let log = "\n[[step]]\ndo = \"log\"\nlog = \"window\"\ncontains = \"found {count}\"\ncount_from = { command = [\"true\"] }\n";
+        match &with_steps("", log).unwrap().steps[0].with_count(4).action {
+            Action::Log { contains, .. } => assert_eq!(contains, &["found 4".to_string()]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn count_from_and_number_source_are_checked() {
+        let err = |steps: &str| with_steps("", steps).unwrap_err();
+        assert!(err("\n[[step]]\ndo = \"wait\"\ncontains = \"x: 9\"\ncount_from = { command = [\"true\"] }\n")
+            .contains("put {count}"));
+        assert!(
+            err("\n[[step]]\ndo = \"wait\"\ncontains = \"x: {count}\"\n")
+                .contains("needs count_from")
+        );
+        assert!(
+            err("\n[[step]]\ndo = \"wait\"\nlabel = \"{count}\"\ncontains = \"x\"\n")
+                .contains("needs count_from")
+        );
+        assert!(err("\n[[step]]\ndo = \"press\"\nname = \"{count}\"\ncount_from = { command = [\"true\"] }\n")
+            .contains("only for wait, assert and log"));
+        assert!(err("\n[[step]]\ndo = \"wait\"\ncontains = \"{count}\"\ncount_from = { file = \"x\", pattern = \"y\" }\n")
+            .contains("under ~/"));
+        assert!(err("\n[[step]]\ndo = \"wait\"\ncontains = \"{count}\"\ncount_from = { file = \"~/x\", pattern = \"y\", extra = 1 }\n")
+            .contains("unknown field"));
+        assert!(
+            err("\n[[step]]\ndo = \"wait\"\ncontains = \"x: 9\"\nnumber_source = \"live\"\n")
+                .contains("number_source = \"live\"")
+        );
+        assert!(err("\n[[step]]\ndo = \"wait\"\ncontains = \"{count}\"\nnumber_source = \"fixed\"\ncount_from = { command = [\"true\"] }\n")
+            .contains("together"));
+        let list = with_steps("", "\n[[step]]\ndo = \"wait\"\ncontains = \"x: {count}\"\ncount_from = [{ files = \"~/m/*.webm\" }, { file = \"~/a.vdf\", pattern = \"y\", plus = 1 }]\n").unwrap();
+        assert_eq!(list.steps[0].count_from.len(), 2);
+        assert!(
+            err("\n[[step]]\ndo = \"wait\"\ncontains = \"{count}\"\ncount_from = []\n")
+                .contains("empty list")
+        );
+        assert!(err("\n[[step]]\ndo = \"wait\"\ncontains = \"{count}\"\ncount_from = [{ files = \"~/m\", lines = \"x\" }]\n").contains("lines is for file"));
+        assert!(
+            err("\n[[step]]\ndo = \"wait\"\ncontains = \"{count}\"\ncount_from = 3\n")
+                .contains("a table")
+        );
+        let fixed = with_steps(
+            "",
+            "\n[[step]]\ndo = \"wait\"\ncontains = \"Port: 8080\"\nnumber_source = \"fixed\"\n",
+        )
+        .unwrap();
+        assert!(fixed.steps[0].count_from.is_empty());
+        assert!(
+            err("\n[[step]]\ndo = \"wait\"\ncontains = \"x\"\nmax = 3.0\n")
+                .contains("only for log_limit")
+        );
+    }
+
+    #[test]
+    fn log_limit_is_a_warning_by_default() {
+        let steps = "\n[[step]]\ndo = \"remember\"\nmark = \"start\"\n\n[[step]]\ndo = \"log_limit\"\npattern = 'downloaded (?:to .* )?in (\\d+(?:\\.\\d+)?) s'\nmax = 30\nmark = \"start\"\n";
+        let s = with_steps("", steps).unwrap();
+        assert_eq!(
+            s.steps[1].action,
+            Action::LogLimit {
+                log: "window".into(),
+                pattern: r"downloaded (?:to .* )?in (\d+(?:\.\d+)?) s".into(),
+                max: 30.0,
+                warn: true,
+                since: Some("start".into()),
+            }
+        );
+        assert_eq!(s.steps[1].label, "the numbers of the window log at most 30");
+        assert!(!s.steps[1].shot);
+        let named =
+            "\n[[step]]\ndo = \"log_limit\"\nlog = \"window\"\npattern = 'in (\\d+) s'\nmax = 30\n";
+        assert!(with_steps("", named).is_ok(), "{:?}", with_steps("", named));
+        let fail =
+            "\n[[step]]\ndo = \"log_limit\"\npattern = 'in (\\d+) s'\nmax = 30\nlevel = \"fail\"\n";
+        assert!(matches!(
+            with_steps("", fail).unwrap().steps[0].action,
+            Action::LogLimit { warn: false, .. }
+        ));
+        let err = |steps: &str| with_steps("", steps).unwrap_err();
+        assert!(err("\n[[step]]\ndo = \"log_limit\"\nmax = 30\n").contains("needs pattern"));
+        assert!(
+            err("\n[[step]]\ndo = \"log_limit\"\npattern = 'in \\d+ s'\nmax = 30\n")
+                .contains("group")
+        );
+        assert!(
+            err("\n[[step]]\ndo = \"log_limit\"\npattern = 'in (\\d+) s'\n").contains("needs max")
+        );
+        assert!(err(
+            "\n[[step]]\ndo = \"log_limit\"\npattern = 'in (\\d+) s'\nmax = 30\nlevel = \"red\"\n"
+        )
+        .contains("warn or fail"));
+        assert!(err(
+            "\n[[step]]\ndo = \"log_limit\"\npattern = 'in (\\d+) s'\nmax = 30\nmark = \"zz\"\n"
+        )
+        .contains("no remember"));
+        assert!(err(
+            "\n[[step]]\ndo = \"log_limit\"\nlog = \"nope\"\npattern = 'in (\\d+) s'\nmax = 30\n"
+        )
+        .contains("log = \"nope\""));
+        assert!(err(
+            "\n[[step]]\ndo = \"log_limit\"\nlog = \"daemon\"\npattern = 'in (\\d+) s'\nmax = 30\n"
+        )
+        .contains("desktop stand"));
+        assert!(err(
+            "\n[[step]]\ndo = \"log_limit\"\nname = \"x\"\npattern = 'in (\\d+) s'\nmax = 30\n"
+        )
+        .contains("reads a log"));
+        assert!(err(
+            "\n[[step]]\ndo = \"log_limit\"\npattern = 'in (\\d+) s'\nmax = 30\nonly = \"live\"\n"
+        )
+        .contains("stand only"));
+    }
+
+    #[test]
+    fn all_scenarios_summary_with_warnings() {
+        let r = |name: &str, code: i32| (name.to_string(), code, format!("{name}/report.txt"));
+        let (text, code) = all_summary_warned(&[r("a", 0), r("b", 0), r("c", 3)], &[2, 0, 1]);
+        assert_eq!(code, 3, "a warning changes nothing; the failure does");
+        assert!(text.contains("PASS (2 warning(s))"), "{text}");
+        assert!(
+            text.contains("FAIL"),
+            "a failure with warnings is a failure: {text}"
+        );
+        assert!(
+            text.contains("1 scenario(s) passed with warnings"),
+            "{text}"
+        );
+        let (text, code) = all_summary_warned(&[r("a", 0)], &[1]);
+        assert_eq!(code, 0);
+        assert!(text.contains("passed: 1 of 1"), "{text}");
+        assert!(!all_summary(&[r("a", 0)]).0.contains("WARNINGS"));
     }
 }

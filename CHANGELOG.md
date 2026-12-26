@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- Numbers from live data in scenarios. `scenario-lint` (every robot) lists
+  the numbers in the expected texts of steps (`contains`, `name`, `words`)
+  that look like counts — after a colon ("available: 9"), after a counting
+  word ("Found 12", "Всего 9"), in brackets, before a plural ("9 items",
+  "9 роликов"), "3 of 7" — and leaves alone years, versions, decimals,
+  times, dates, sizes (`1920×1080`, `5120 × 2880`), measures (`30 s`,
+  `50%`), codes with a leading zero and numbers inside words; `gone` steps
+  and labels are not read. A step says where its number comes from:
+  `number_source = "fixed"` (a constant), or `count_from = { file, lines,
+  pattern, plus }` / `{ files, pattern }` / `{ command, pattern, plus }` or a
+  list of them added up: the matches of a regular expression in a file
+  (`~/` — the robot's HOME, `*` in any part, the files' counts added up),
+  the number of files a path matches, or the first number a command
+  prints, plus a constant part, computed before the step and put in place of `{count}` in
+  its texts and label (`wait`, `assert`, `log`); the report says how it was
+  found. Exit 0 (findings are warnings), 3 with `--strict`, 2 for a file
+  that is not TOML.
+- `do = "log_limit"`: a number in the lines of a stand log (the first group
+  of `pattern`, since a `mark`) above `max` is a WARNING — `WARN` in the
+  journal and the steps, listed in the summary and in `step-warnings.txt`,
+  the exit code stays 0 — or, with `level = "fail"`, a failure. `--all`
+  shows such a scenario as `PASS (N warning(s))` and counts them apart
+  (`all_summary_warned`). First use: a startup movie downloaded for longer
+  than 30 s. See "Numbers from live data" in `docs/robot.md`.
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its
   name (found by `path-robust`: 29 tests were red there). The fake tools of
   the tests take paths through `util::shell_quote` or as arguments of their
