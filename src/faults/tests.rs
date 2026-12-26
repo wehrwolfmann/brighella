@@ -784,3 +784,82 @@ fn read_only_over_a_folder_that_cannot_be_listed_is_refused() {
     assert_eq!((mode(&d.join("t")), mode(&d.join("t/top"))), (t0, top0));
     assert_eq!(fs::read_to_string(l.join("f")).unwrap(), "old");
 }
+
+#[test]
+fn read_only_keeps_the_folder_above_so_target_dir_cannot_be_moved() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let d = scratch("ro-move");
+    fs::create_dir_all(d.join("out")).unwrap();
+    fs::write(d.join("out/x"), "mine").unwrap();
+    let above = fs::metadata(&d).unwrap().permissions().mode();
+    let f = fault(
+        "move",
+        "read-only",
+        "mv out out.moved && mkdir out && echo new > out/x && echo saved",
+        &d,
+        "target_dir = \"out\"\ntargets = [\"out\"]",
+    );
+    let o = run_one(&f, &d);
+    assert_eq!(o.verdict, Verdict::Honest, "{o:#?}");
+    assert_eq!(fs::read_to_string(d.join("out/x")).unwrap(), "mine");
+    assert!(!d.join("out.moved").exists());
+    assert_eq!(fs::metadata(&d).unwrap().permissions().mode(), above);
+    assert_eq!(
+        fs::metadata(d.join("out")).unwrap().permissions().mode() & 0o200,
+        0o200
+    );
+}
+
+#[test]
+fn a_target_dir_replaced_anyway_is_an_error() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let d = scratch("ro-replace");
+    fs::create_dir_all(d.join("out")).unwrap();
+    // A command that gives the folder above write back and swaps target_dir.
+    let f = fault(
+        "replace",
+        "read-only",
+        "chmod u+w . && mv out out.moved && mkdir out; echo 'error: x' >&2; exit 1",
+        &d,
+        "target_dir = \"out\"",
+    );
+    let o = run_one(&f, &d);
+    let _ = remove_tree(&d.join("out.moved"));
+    assert_eq!(o.verdict, Verdict::Error, "{o:#?}");
+    assert!(o.reason.unwrap().contains("moved or replaced"));
+}
+
+#[test]
+fn a_symlink_inside_a_read_only_target_is_refused() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let d = scratch("ro-inner-link");
+    fs::create_dir_all(d.join("out")).unwrap();
+    fs::create_dir_all(d.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("../elsewhere", d.join("out/link")).unwrap();
+    let f = fault(
+        "inner link",
+        "read-only",
+        "echo new > out/link/f && echo saved",
+        &d,
+        "target_dir = \"out\"\ntargets = [\"out\"]",
+    );
+    let o = run_one(&f, &d);
+    assert_eq!(o.verdict, Verdict::Error, "{o:#?}");
+    assert!(o.reason.unwrap().contains("is a symlink"));
+    assert!(!d.join("elsewhere/f").exists(), "the command ran");
+}
+
+#[test]
+fn a_git_state_that_cannot_be_read_is_an_error() {
+    let d = scratch("bad-git");
+    fs::write(d.join(".git"), "gitdir: /no/such/place\n").unwrap();
+    fs::write(d.join("a"), "a").unwrap();
+    let e = tree_state(&d).unwrap_err();
+    assert!(e.contains("git -C"), "{e}");
+}

@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -486,27 +486,35 @@ fn stamp_any(p: &Path, m: &fs::Metadata) -> Result<Option<Stamp>, String> {
 }
 
 /// `HEAD` and `git status` of a checkout, or `None` if `dir` is none.
-fn git_state(dir: &Path) -> Option<String> {
+/// A git that is missing or fails is an error: an empty answer before and
+/// after would make any change of the checkout look like none.
+fn git_state(dir: &Path) -> Result<Option<String>, String> {
     if !dir.join(".git").exists() {
-        return None;
+        return Ok(None);
     }
-    let run = |args: &[&str]| {
-        Command::new("git")
+    let run = |args: &[&str]| -> Result<String, String> {
+        let o = Command::new("git")
             .arg("-C")
             .arg(dir)
             .args(args)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default()
+            .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+        if !o.status.success() {
+            return Err(format!(
+                "git -C {} {}: {}",
+                dir.display(),
+                args.join(" "),
+                last_line(&String::from_utf8_lossy(&o.stderr))
+            ));
+        }
+        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     };
-    Some(format!(
+    Ok(Some(format!(
         "HEAD {}status\n{}",
-        run(&["rev-parse", "HEAD"]),
-        run(&["status", "--porcelain=v1", "-uall"])
-    ))
+        run(&["rev-parse", "HEAD"])?,
+        run(&["status", "--porcelain=v1", "-uall"])?
+    )))
 }
 
 /// What `untouched` paths looked like.
@@ -519,7 +527,7 @@ struct TreeState {
 fn tree_state(p: &Path) -> Result<TreeState, String> {
     Ok(TreeState {
         files: snapshot(p)?,
-        git: git_state(p),
+        git: git_state(p)?,
     })
 }
 
@@ -896,7 +904,12 @@ fn take_write(dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
     while let Some(p) = stack.pop() {
         let m = fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         if m.file_type().is_symlink() {
-            continue;
+            // A link inside may point anywhere writable: writes through it
+            // would pass the fault and stay out of the snapshot.
+            return Err(format!(
+                "read-only cannot be made: {} is a symlink (writes through it would not be stopped or seen)",
+                p.display()
+            ));
         }
         if m.is_dir() {
             // Nothing is changed yet: a folder whose entries cannot be listed
@@ -919,6 +932,26 @@ fn take_write(dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
         }
         saved.push((p, m.permissions().mode()));
     }
+    // The folder above too: with it writable the command could rename
+    // target_dir away or put another folder in its place, and the modes would
+    // be given back to the wrong paths.
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let pm = fs::metadata(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        // SAFETY: plain getters and a check of access.
+        let ours = pm.uid() == unsafe { libc::geteuid() };
+        if ours {
+            saved.insert(0, (parent.to_path_buf(), pm.permissions().mode()));
+        } else {
+            let c = std::ffi::CString::new(parent.as_os_str().as_encoded_bytes())
+                .map_err(|e| e.to_string())?;
+            if unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0 {
+                return Err(format!(
+                    "read-only cannot be made: the folder above, {}, is writable and not ours: the command could move target_dir away",
+                    parent.display()
+                ));
+            }
+        }
+    }
     for (i, (p, mode)) in saved.iter().enumerate() {
         let res = if fail_chmod_at(i) {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
@@ -936,6 +969,11 @@ fn take_write(dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
         }
     }
     Ok(saved)
+}
+
+/// The device and inode of a path (not followed), or `None`.
+fn inode(p: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()))
 }
 
 /// The paths whose mode could not be given back, with the error.
@@ -1164,6 +1202,12 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
 
     let mut argv = argv_prefix;
     argv.extend(f.cmd.iter().map(|a| subst(a, &vars)));
+    // The log is opened before the folders become read-only (its folder may
+    // be the one above target_dir).
+    if let Err(e) = fs::write(&log, "") {
+        return o.error(format!("{}: {e}", log.display()));
+    }
+    let ro_ino = ro_dir.as_ref().and_then(|t| inode(t));
     let saved = match &ro_dir {
         Some(t) => match take_write(t) {
             Ok(s) => s,
@@ -1173,7 +1217,15 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
     };
     let limit = Duration::from_secs_f64(f.timeout.unwrap_or(60.0));
     let ran = run_cmd(&argv, &dir, &env, &log, limit, &kill);
+    let replaced = ro_dir.as_ref().is_some_and(|t| inode(t) != ro_ino);
     let not_back = restore_modes(&saved);
+    if replaced {
+        return o.error(format!(
+            "target_dir {} was moved or replaced during the run: its old contents are where the command put them{}",
+            ro_dir.as_ref().map(|t| t.display().to_string()).unwrap_or_default(),
+            if not_back.is_empty() { String::new() } else { format!("; modes not given back: {}", not_back.join("; ")) }
+        ));
+    }
     if !not_back.is_empty() {
         return o.error(format!(
             "the modes of read-only were not given back: {}",
