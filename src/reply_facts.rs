@@ -1115,10 +1115,16 @@ impl Git {
                 .map(|o| !o.trim().is_empty())
                 .unwrap_or(false)
         };
-        // Any remote: a branch pushed to a fork is published too.
+        // Any remote: a branch pushed to a fork is published too. The
+        // remotes are asked by name, as a remote name may hold a `/`.
         let on_remote = self
-            .run(&["for-each-ref", "--format=%(refname)", "refs/remotes/"])
-            .map(|o| o.lines().any(|r| r.splitn(4, '/').nth(3) == Some(name)))
+            .run(&["remote"])
+            .map(|o| {
+                o.lines()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .any(|r| has(&format!("refs/remotes/{r}/{name}")))
+            })
             .unwrap_or(false);
         if on_remote {
             Some("remote")
@@ -2423,18 +2429,31 @@ mod tests {
     fn a_branch_on_any_remote_is_published() {
         let f = Fake::new("remotes");
         let git = f.repo();
-        let upd = |r: &str| {
+        let g = |args: &[&str]| {
             assert!(Command::new("git")
                 .arg("-C")
                 .arg(&git.dir)
-                .args(["update-ref", r, "HEAD"])
+                .args(args)
                 .status()
                 .unwrap()
                 .success());
         };
-        upd("refs/remotes/fork/fix/on-fork");
-        upd("refs/heads/only-here");
+        g(&["remote", "add", "fork", "https://example.invalid/fork.git"]);
+        g(&[
+            "remote",
+            "add",
+            "team/fork",
+            "https://example.invalid/team.git",
+        ]);
+        g(&["update-ref", "refs/remotes/fork/fix/on-fork", "HEAD"]);
+        g(&["update-ref", "refs/remotes/team/fork/fix/on-team", "HEAD"]);
+        g(&["update-ref", "refs/heads/only-here", "HEAD"]);
         assert_eq!(git.branch("fix/on-fork"), Some("remote"));
+        assert_eq!(
+            git.branch("fix/on-team"),
+            Some("remote"),
+            "a remote name with a slash"
+        );
         assert_eq!(git.branch("only-here"), Some("local"));
         assert_eq!(git.branch("on-fork"), None, "a suffix is not the name");
         assert_eq!(git.branch("nowhere"), None);
