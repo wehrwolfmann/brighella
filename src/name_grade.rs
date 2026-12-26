@@ -3441,16 +3441,44 @@ pub struct RefRow {
     pub grade: &'static str,
 }
 
+/// `desc_match`, and a `L<one>|<other>;` of a guess (a simple name several
+/// mapped classes share) matches a jar descriptor naming any one of them.
+fn ref_desc_match(p: &str, t: &str) -> bool {
+    if !p.contains('|') {
+        return desc_match(p, t);
+    }
+    let tp = desc_tokens(p, true);
+    let tt = desc_tokens(t, false);
+    tp.len() == tt.len()
+        && tp.iter().zip(&tt).all(|(p, t)| {
+            if !p.contains('|') {
+                return desc_match(p, t);
+            }
+            let pd = p.trim_start_matches('[');
+            let td = t.trim_start_matches('[');
+            p.len() - pd.len() == t.len() - td.len()
+                && td
+                    .strip_prefix('L')
+                    .and_then(|x| x.strip_suffix(';'))
+                    .is_some_and(|c| {
+                        pd.trim_start_matches('L')
+                            .trim_end_matches(';')
+                            .split('|')
+                            .any(|k| k == c)
+                    })
+        })
+}
+
 /// Pairs every reference line with the names.map's guess and grades it.
 /// A member renamed by Arlecchino's renamer is taken back to its jar name
 /// through `rmap`; a member pairs only with one of a matching descriptor.
 pub fn ref_rows(refs: &[RefEntry], rmap: &RenameMap, map_text: &str) -> Vec<RefRow> {
     let m = parse_map(map_text);
     // A class's full name (`p.Item`; the jar name's package when the line
-    // has none) → its jar name; a simple name only while one class has it,
-    // so two `Item`s of two packages never stand for each other.
+    // has none) → its jar name; a simple name → every jar class that has
+    // it, so two `Item`s of two packages never stand for each other.
     let mut full2was: HashMap<String, String> = HashMap::new();
-    let mut simple2was: HashMap<String, Option<String>> = HashMap::new();
+    let mut simple2was: HashMap<String, Vec<String>> = HashMap::new();
     for c in &m {
         let was_dots = c.was.replace('/', ".");
         let was = was_dots.replace('.', "/");
@@ -3459,15 +3487,16 @@ pub fn ref_rows(refs: &[RefEntry], rmap: &RenameMap, map_text: &str) -> Vec<RefR
             _ => c.name.clone(),
         };
         full2was.insert(full, was.clone());
-        simple2was
+        let v = simple2was
             .entry(simple_name(&c.name).to_string())
-            .and_modify(|w| {
-                if w.as_deref() != Some(was.as_str()) {
-                    *w = None;
-                }
-            })
-            .or_insert(Some(was));
+            .or_default();
+        if !v.contains(&was) {
+            v.push(was);
+        }
     }
+    // A bare simple name several mapped classes share becomes
+    // `L<one>|<other>;`: one of them (see `ref_desc_match`), never
+    // java.lang's class of that name.
     let tdesc = |t: &str| -> String {
         let (t, dims) = bare_type(t);
         let d = match lookup(PRIM, &t) {
@@ -3477,15 +3506,13 @@ pub fn ref_rows(refs: &[RefEntry], rmap: &RenameMap, map_text: &str) -> Vec<RefR
                 let user = if t.contains('.') {
                     full2was.get(&t).cloned()
                 } else {
-                    simple2was.get(s).cloned().flatten()
+                    simple2was
+                        .get(s)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| v.join("|"))
                 };
-                // A simple name two mapped classes share is theirs, not
-                // java.lang's: it stays unresolved.
-                let ambiguous = !t.contains('.') && matches!(simple2was.get(s), Some(None));
                 if let Some(w) = user {
                     format!("L{w};")
-                } else if ambiguous {
-                    format!("?{s}")
                 } else if let Some(j) = lookup(JL, s) {
                     format!("L{j};")
                 } else {
@@ -3497,7 +3524,7 @@ pub fn ref_rows(refs: &[RefEntry], rmap: &RenameMap, map_text: &str) -> Vec<RefR
     };
     let unrename = |owner: &str, name: &str, dp: &str, is_m: bool| -> String {
         for ((o, n, d), old) in rmap {
-            if o == owner && n == name && d.contains('(') == is_m && desc_match(dp, d) {
+            if o == owner && n == name && d.contains('(') == is_m && ref_desc_match(dp, d) {
                 return old.clone();
             }
         }
@@ -3541,7 +3568,7 @@ pub fn ref_rows(refs: &[RefEntry], rmap: &RenameMap, map_text: &str) -> Vec<RefR
                 .get(&(e.kind, e.owner.clone(), e.member.clone()))
                 .and_then(|v| {
                     v.iter()
-                        .find(|(d, _, _)| e.kind == "class" || desc_match(d, &e.desc))
+                        .find(|(d, _, _)| e.kind == "class" || ref_desc_match(d, &e.desc))
                 });
             let (pred, src) = match hit {
                 Some((_, p, s)) => (
@@ -4932,29 +4959,59 @@ mod twin_tool_tests {
                 ("firstItem", Some("firstItem")),
             ]
         );
-        // a bare `Item` is ambiguous: it stands for neither
+        // a bare `Item` is one of the two: it pairs with the p one the line names
         let rows = ref_rows(
             &refs,
             &[],
             &guess.replace("p.Item firstItem", "Item firstItem"),
         );
-        assert_eq!(rows[2].pred, None);
+        assert_eq!(rows[2].pred.as_deref(), Some("firstItem"));
     }
 
     #[test]
-    fn an_ambiguous_simple_name_is_not_taken_for_java_lang() {
-        // two mapped classes called String: a bare `String` is neither of
-        // them and not java.lang.String either
-        let refs = parse_ref_map("r.d:Ljava/lang/String;=title\n").0;
+    fn an_ambiguous_simple_name_pairs_with_one_of_its_classes() {
+        // two mapped classes called String (p.a and q.a): a bare `String`
+        // is one of them, never java.lang.String
+        let refs = parse_ref_map(
+            "r.d:Lp/a;=title\n\
+             r.c:(Lq/a;)V=useSecond\n\
+             r.f:[Lq/a;=allSecond\n\
+             r.e:Ljava/lang/String;=label\n\
+             r.g:Lz/z;=other\n",
+        )
+        .0;
         let guess = "class String /* was p.a */ {\n}\n\
             class String /* was q.a */ {\n}\n\
             class r /* was r */ {\n\
             \x20   String title /* was d */; // auto: type 0.40 type String\n\
+            \x20   String[] allSecond /* was f */; // auto: type 0.40 type String[]\n\
+            \x20   String label /* was e */; // auto: type 0.40 type String\n\
+            \x20   String other /* was g */; // auto: type 0.40 type String\n\
+            \x20   void useSecond(String s) /* was c */; // auto: api 0.80 x\n\
             }\n";
         let rows = ref_rows(&refs, &[], guess);
+        let got: Vec<(&str, Option<&str>)> = rows
+            .iter()
+            .map(|r| (r.entry.name.as_str(), r.pred.as_deref()))
+            .collect();
         assert_eq!(
-            rows[0].pred, None,
-            "an ambiguous String paired as java.lang"
+            got,
+            [
+                ("title", Some("title")),
+                ("useSecond", Some("useSecond")),
+                ("allSecond", Some("allSecond")),
+                // control: not java.lang's String, not a third class
+                ("label", None),
+                ("other", None),
+            ]
         );
+        // control: with one mapped String the bare name is that class only
+        let one = guess.replace("class String /* was q.a */ {\n}\n", "");
+        let rows = ref_rows(&refs, &[], &one);
+        assert_eq!(rows[0].pred.as_deref(), Some("title"));
+        assert_eq!(rows[1].pred, None);
+        assert!(ref_desc_match("(Lp/a|q/a;I)V", "(Lq/a;I)V"));
+        assert!(!ref_desc_match("(Lp/a|q/a;I)V", "(Ljava/lang/String;I)V"));
+        assert!(!ref_desc_match("[Lp/a|q/a;", "Lp/a;"));
     }
 }
