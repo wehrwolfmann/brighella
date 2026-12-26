@@ -475,9 +475,11 @@ fn offline(code: Option<i32>) -> bool {
     matches!(code, Some(5..=7))
 }
 
+/// A redirect as the last status means curl did not get to follow it (the
+/// next host did not answer): worth another attempt too.
 /// Whether an HTTP status is worth another attempt.
 fn retryable(status: u16) -> bool {
-    status >= 500 || status == 408 || status == 429
+    status >= 500 || status == 408 || status == 429 || (300..400).contains(&status)
 }
 
 /// The file being fetched: where it comes from, where it goes, its size.

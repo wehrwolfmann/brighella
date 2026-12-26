@@ -260,11 +260,11 @@ fn server_errors_are_tried_again() {
     let srv = serve(
         vec![("f.bin", data.clone())],
         meta,
-        vec![Act::Status(500), Act::Status(502)],
+        vec![Act::Status(500), Act::Status(502), Act::Status(302)],
     );
     let d = tmp("5xx");
     assert_eq!(main(&args(&srv.base, &d, &["f.bin"])), 0);
-    assert_eq!(srv.ranges.lock().unwrap().len(), 3);
+    assert_eq!(srv.ranges.lock().unwrap().len(), 4);
     assert_eq!(std::fs::read(d.join("f.bin")).unwrap(), data);
 }
 
