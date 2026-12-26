@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- Fixed — what was left after the reviews of #58–#63:
+  - `inbox`: check runs that are queued or in progress are "CI still
+    running", not a clean PR; a PR whose `mergeable` is still null is read
+    again (up to three times) and otherwise stays "merge state unknown".
+  - `ci-lint`: a step with an empty `run` or `uses` (`- uses:` reads as
+    null) and a job with an empty `uses` are findings.
+  - `tools-refresh`: when an install breaks off and putting an earlier copy
+    back fails too, the report names the copy that is still the new build.
+  - `po-status`: octal escapes (`\303\251`) are bytes of UTF-8, not one
+    character each; letters of U+1E00–U+1EFF (Vietnamese) and Latin
+    Extended C–E count as Latin.
+  - `release-check`: `tree-after` catches a step that edits a file which
+    was already dirty (the file's bytes are compared, not only its
+    `git status` row).
+  - `land --plan` / `--apply`: merged PRs of a stack are read with an own
+    GraphQL query; `gh pr list --json commits` asked for every commit's
+    authors and GitHub refused it ("1,000,000 possible nodes … exceeds the
+    maximum limit of 500,000").
+  - `land`: conflicts in `README.md` / `README.*.md` where both sides added
+    paragraphs or list items are united (paragraphs one blank line apart,
+    list items one list); when the block boundaries are not sure it stops.
+  - `land`: tests for the six mutants `mutate` found surviving
+    (`no_codex_ok` default, asking Codex in someone else's PR, a commit
+    carried with its own id, the stack's words, two conditions of Codex's
+    limit notice).
+  - `pre-review`: `first-page` follows an endpoint bound to a variable to
+    its `api(…)` call later in the function; `shell-quote` checks an added
+    line inside a multi-line shell template; replaying notes matches
+    findings inside a function that is the whole file.
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its
   name (found by `path-robust`: 29 tests were red there). The fake tools of
   the tests take paths through `util::shell_quote` or as arguments of their

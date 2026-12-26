@@ -43,11 +43,12 @@ An item can be in several groups.
    with red CI (a failed, timed out or cancelled check run, a failed
    status, or the combined status of the commit failed — its `state`
    counts every status even when the failed one is not on a page read),
-   CI still running (combined status `pending`), CI waiting for our
+   CI still running (check runs queued or in progress, or combined status
+   `pending`), CI waiting for our
    approval to run (`action_required`, the first
    pull request from a fork), a conflict with the base, or a merge state
-   GitHub has not computed yet (`unknown`: shown to check, never taken for
-   clean).
+   GitHub has not computed yet (`mergeable` null is read again up to three
+   times; still `unknown`: shown to check, never taken for clean).
 5. **The rest open** — one line: answered by us last, ours, of bots.
 
 Bots (user type `Bot`, `[bot]`, `-bot`, `-robot`, the `bots` of the config)
