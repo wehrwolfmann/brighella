@@ -2,7 +2,8 @@
 //!
 //! Arlecchino's `port-rust --names auto` proposes readable names for an
 //! obfuscated game (`<crate>/names.map`). These commands grade them against
-//! a truth: the names a person gave a twin game (`twin`, `ewj`, `map`), or
+//! a truth: the names a person gave a twin game (`twin`, `ewj`, `map`, or
+//! `ref` for a person's rename map `class:OBF=Name`, `OWNER.member:DESC=Name`), or
 //! the real names of an open-source program built and obfuscated by the
 //! corpus stand (`truth` makes the truth from ProGuard's mapping and the
 //! debug build, `metrics` grades). The rest are the corpus stand's small
@@ -3310,7 +3311,396 @@ pub fn self_test() -> (u64, u64, String) {
         grade(Some("getCount"), "count", true) == "exact",
     );
     check("var3 → none", grade(Some("var3"), "count", false) == "none");
+    // `ref`: the same names, the truth written as an outside rename map
+    let (refs, _) = parse_ref_map(ST_REF);
+    let n2 = |m: &str| ref_grade(&refs, &[], m, ST_REF_ARG, 0).text;
+    check(
+        "ref base: 3 right",
+        n2(ST_MAP).contains(&ref_total_line(3, 3, 0, 0)),
+    );
+    check(
+        "ref: wrong truth → miss",
+        ref_grade(
+            &parse_ref_map(&ST_REF.replace("=count", "=velocity")).0,
+            &[],
+            ST_MAP,
+            ST_REF_ARG,
+            0,
+        )
+        .text
+        .contains(&ref_total_line(3, 2, 1, 0)),
+    );
+    check(
+        "ref: obfuscated name → none",
+        n2(&ST_MAP.replace("int count /* was c */", "int c /* was c */"))
+            .contains(&ref_total_line(3, 2, 0, 1)),
+    );
+    check(
+        "ref: other descriptor → no pair",
+        n2(&ST_MAP.replace("int count /* was c */", "long count /* was c */"))
+            .contains(&ref_total_line(3, 2, 0, 1)),
+    );
     (ok, blind, log)
+}
+
+const ST_REF_ARG: &str = "self-test.ref";
+const ST_REF: &str = "# self-test\nclass:a=GameScreen\na.b:Ljavax/microedition/lcdui/Image;=backgroundImg\na.c:I=count\n";
+
+// ───────────────────────── ref: a names.map against a person's rename map
+
+/// One line of an outside reference: the name a person gave an obfuscated
+/// class, field or method.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefEntry {
+    /// `class`, `field` or `method`.
+    pub kind: &'static str,
+    /// The obfuscated class, `/`-separated.
+    pub owner: String,
+    /// The obfuscated member (empty for a class).
+    pub member: String,
+    /// The member's JVM descriptor (empty for a class).
+    pub desc: String,
+    /// The person's name.
+    pub name: String,
+}
+
+const REF_KINDS: [&str; 3] = ["class", "field", "method"];
+
+fn is_java_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// An outside rename map, one name a line: `class:OBF=Name` and
+/// `OWNER.member:DESCRIPTOR=Name` (a descriptor with `(` is a method's),
+/// `#` starts a comment line. Constructors, static initialisers and lines
+/// whose name is the obfuscated one are left out. Returns the entries and
+/// the lines it could not read.
+pub fn parse_ref_map(text: &str) -> (Vec<RefEntry>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut bad = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let e = l.rsplit_once('=').and_then(|(key, name)| {
+            let name = name.trim();
+            let key = key.trim();
+            if let Some(cls) = key.strip_prefix("class:") {
+                let owner = cls.trim().replace('.', "/");
+                let name = simple_name(name);
+                return (is_java_name(name) && !owner.is_empty()).then(|| RefEntry {
+                    kind: "class",
+                    owner,
+                    member: String::new(),
+                    desc: String::new(),
+                    name: name.to_string(),
+                });
+            }
+            let (om, desc) = key.split_once(':')?;
+            let (owner, member) = om.rsplit_once('.')?;
+            let desc = desc.trim();
+            if owner.is_empty() || member.is_empty() || desc.is_empty() || !is_java_name(name) {
+                return None;
+            }
+            Some(RefEntry {
+                kind: if desc.starts_with('(') {
+                    "method"
+                } else {
+                    "field"
+                },
+                owner: owner.replace('.', "/"),
+                member: member.to_string(),
+                desc: desc.to_string(),
+                name: name.to_string(),
+            })
+        });
+        match e {
+            Some(e) if e.member == "<init>" || e.member == "<clinit>" => {}
+            Some(e) if e.kind != "class" && e.name == e.member => {}
+            Some(e) if e.kind == "class" && e.name == simple_name(&e.owner.replace('/', ".")) => {}
+            Some(e) => out.push(e),
+            None => bad.push(line.to_string()),
+        }
+    }
+    (out, bad)
+}
+
+/// One graded reference line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefRow {
+    pub entry: RefEntry,
+    /// The guesser's name (`None`: the names.map has no such class or member).
+    pub pred: Option<String>,
+    /// The guess's source (`api`, `text`, `shape`…), `-` without one.
+    pub src: String,
+    /// `exact`, `close`, `miss` or `none`.
+    pub grade: &'static str,
+}
+
+/// Pairs every reference line with the names.map's guess and grades it.
+/// A member renamed by Arlecchino's renamer is taken back to its jar name
+/// through `rmap`; a member pairs only with one of a matching descriptor.
+pub fn ref_rows(refs: &[RefEntry], rmap: &RenameMap, map_text: &str) -> Vec<RefRow> {
+    let m = parse_map(map_text);
+    let mut new2was: HashMap<String, String> = HashMap::new();
+    for c in &m {
+        new2was.insert(simple_name(&c.name).to_string(), c.was.replace('.', "/"));
+    }
+    let tdesc = |t: &str| -> String {
+        let (t, dims) = bare_type(t);
+        let d = match lookup(PRIM, &t) {
+            Some(p) => p.to_string(),
+            None => {
+                let s = simple_name(&t);
+                if let Some(w) = new2was.get(s) {
+                    format!("L{w};")
+                } else if let Some(j) = lookup(JL, s) {
+                    format!("L{j};")
+                } else {
+                    format!("?{s}")
+                }
+            }
+        };
+        format!("{}{d}", "[".repeat(dims))
+    };
+    let unrename = |owner: &str, name: &str, dp: &str, is_m: bool| -> String {
+        for ((o, n, d), old) in rmap {
+            if o == owner && n == name && d.contains('(') == is_m && desc_match(dp, d) {
+                return old.clone();
+            }
+        }
+        name.to_string()
+    };
+    // (kind, owner, jar name) → [(descriptor, guess, source)]
+    type Guesses = HashMap<(&'static str, String, String), Vec<(String, String, String)>>;
+    let mut got: Guesses = HashMap::new();
+    for c in &m {
+        let obf = c.was.replace('.', "/");
+        got.entry(("class", obf.clone(), String::new()))
+            .or_default()
+            .push((
+                String::new(),
+                simple_name(&c.name).to_string(),
+                c.src.clone(),
+            ));
+        for f in &c.fields {
+            let d = tdesc(&f.ty);
+            let old = unrename(&obf, &f.was, &d, false);
+            got.entry(("field", obf.clone(), old)).or_default().push((
+                d,
+                f.name.clone(),
+                f.src.clone(),
+            ));
+        }
+        for mm in c.methods.iter().filter(|x| !x.ctor) {
+            let ps: String = mm.params.iter().map(|(t, _)| tdesc(t)).collect();
+            let d = format!("({ps}){}", tdesc(&mm.ret));
+            let old = unrename(&obf, &mm.was, &d, true);
+            got.entry(("method", obf.clone(), old)).or_default().push((
+                d,
+                mm.name.clone(),
+                mm.src.clone(),
+            ));
+        }
+    }
+    refs.iter()
+        .map(|e| {
+            let hit = got
+                .get(&(e.kind, e.owner.clone(), e.member.clone()))
+                .and_then(|v| {
+                    v.iter()
+                        .find(|(d, _, _)| e.kind == "class" || desc_match(d, &e.desc))
+                });
+            let (pred, src) = match hit {
+                Some((_, p, s)) => (
+                    Some(p.clone()),
+                    if s.is_empty() { "-".into() } else { s.clone() },
+                ),
+                None => (None, "-".to_string()),
+            };
+            let unchanged = match (&pred, e.kind) {
+                (Some(p), "class") => p == simple_name(&e.owner.replace('/', ".")),
+                (Some(p), _) => *p == e.member,
+                _ => false,
+            };
+            let g = if unchanged {
+                "none"
+            } else {
+                grade(pred.as_deref(), &e.name, e.kind == "method")
+            };
+            RefRow {
+                entry: e.clone(),
+                pred,
+                src,
+                grade: g,
+            }
+        })
+        .collect()
+}
+
+fn pct(a: i64, b: i64) -> f64 {
+    if b == 0 {
+        0.0
+    } else {
+        100.0 * a as f64 / b as f64
+    }
+}
+
+/// The `ИТОГО` line of a `ref` grade (the self-test looks for it).
+fn ref_total_line(total: i64, right: i64, miss: i64, none: i64) -> String {
+    format!("ИТОГО {total}: верно (точно+близко) {right}, промах {miss}, нет {none}")
+}
+
+/// `ref`: every line of an outside rename map against a names.map. The
+/// text: per kind the counts, the precision (right of the names it gave)
+/// and the recall (right of the whole reference), the sources; with
+/// `show` > 0 also that many lines of every grade (`usize::MAX`: all).
+pub fn ref_grade(
+    refs: &[RefEntry],
+    rmap: &RenameMap,
+    map_text: &str,
+    ref_arg: &str,
+    show: usize,
+) -> Metrics {
+    let rows = ref_rows(refs, rmap, map_text);
+    let mut out = String::new();
+    let _ = writeln!(out, "== ref {ref_arg}");
+    let _ = writeln!(
+        out,
+        "{:<7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>9} {:>9} {:>9}",
+        "вид", "всего", "точно", "близко", "промах", "нет", "без пары", "точность", "полнота"
+    );
+    let mut summary = ObjB::default();
+    let mut all = OC::default();
+    let line = |out: &mut String, k: &str, c: &OC| {
+        let (e, cl, mi, no) = (c.get("exact"), c.get("close"), c.get("miss"), c.get("none"));
+        let tot = e + cl + mi + no;
+        let _ = writeln!(
+            out,
+            "{:<7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>9} {:>8.1}% {:>8.1}%",
+            k,
+            tot,
+            e,
+            cl,
+            mi,
+            no,
+            c.get("unpaired"),
+            pct(e + cl, e + cl + mi),
+            pct(e + cl, tot)
+        );
+    };
+    let jkind = |c: &OC| {
+        let (e, cl, mi, no) = (c.get("exact"), c.get("close"), c.get("miss"), c.get("none"));
+        let tot = e + cl + mi + no;
+        let r1 = |x: f64| J::Float((x * 10.0).round() / 10.0);
+        J::Obj(vec![
+            ("total".into(), J::Int(tot)),
+            ("exact".into(), J::Int(e)),
+            ("close".into(), J::Int(cl)),
+            ("miss".into(), J::Int(mi)),
+            ("none".into(), J::Int(no)),
+            ("unpaired".into(), J::Int(c.get("unpaired"))),
+            ("precision".into(), r1(pct(e + cl, e + cl + mi))),
+            ("precision_exact".into(), r1(pct(e, e + cl + mi))),
+            ("recall".into(), r1(pct(e + cl, tot))),
+        ])
+    };
+    for k in REF_KINDS {
+        let mut c = OC::default();
+        for r in rows.iter().filter(|r| r.entry.kind == k) {
+            c.inc(r.grade);
+            all.inc(r.grade);
+            if r.pred.is_none() {
+                c.inc("unpaired");
+                all.inc("unpaired");
+            }
+        }
+        line(&mut out, k, &c);
+        summary.set(k.to_string(), jkind(&c));
+    }
+    line(&mut out, "всё", &all);
+    summary.set("all".into(), jkind(&all));
+    let (e, cl, mi, no) = (
+        all.get("exact"),
+        all.get("close"),
+        all.get("miss"),
+        all.get("none"),
+    );
+    out.push_str(&ref_total_line(e + cl + mi + no, e + cl, mi, no));
+    out.push('\n');
+    out.push_str("точность = верно / (верно + промах), полнота = верно / всего; без пары — нет в names.map\n");
+    out.push_str("по источнику: вид источник: точно/близко/промах/нет\n");
+    for k in REF_KINDS {
+        let mut by: BTreeMap<&str, [i64; 4]> = BTreeMap::new();
+        for r in rows
+            .iter()
+            .filter(|r| r.entry.kind == k && r.pred.is_some())
+        {
+            let i = ["exact", "close", "miss", "none"]
+                .iter()
+                .position(|g| *g == r.grade)
+                .unwrap_or(3);
+            by.entry(r.src.as_str()).or_default()[i] += 1;
+        }
+        let items: Vec<String> = by
+            .iter()
+            .map(|(s, v)| format!("{s} {}/{}/{}/{}", v[0], v[1], v[2], v[3]))
+            .collect();
+        let _ = writeln!(out, "  {k}: {}", items.join("; "));
+    }
+    if show > 0 {
+        for g in ["miss", "none", "close", "exact"] {
+            let sel: Vec<&RefRow> = rows.iter().filter(|r| r.grade == g).collect();
+            if sel.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "-- {g}: {}", sel.len());
+            for r in sel.iter().take(show) {
+                let e = &r.entry;
+                let wh = match e.kind {
+                    "class" => e.owner.clone(),
+                    _ => format!("{}.{}{}", e.owner, e.member, e.desc),
+                };
+                let _ = writeln!(
+                    out,
+                    "   {:<6} {:<40} {:<24} настоящее: {:<24} [{}]",
+                    e.kind,
+                    wh,
+                    r.pred.as_deref().unwrap_or("—"),
+                    e.name,
+                    r.src
+                );
+            }
+        }
+    }
+    let jrows = rows
+        .iter()
+        .map(|r| {
+            let e = &r.entry;
+            J::Obj(vec![
+                ("kind".into(), J::Str(e.kind.into())),
+                ("owner".into(), J::Str(e.owner.clone())),
+                ("member".into(), J::Str(e.member.clone())),
+                ("desc".into(), J::Str(e.desc.clone())),
+                ("truth".into(), J::Str(e.name.clone())),
+                (
+                    "guess".into(),
+                    r.pred.clone().map(J::Str).unwrap_or(J::Null),
+                ),
+                ("source".into(), J::Str(r.src.clone())),
+                ("grade".into(), J::Str(r.grade.into())),
+            ])
+        })
+        .collect();
+    let json = J::Obj(vec![
+        ("summary".into(), summary.done()),
+        ("rows".into(), J::Arr(jrows)),
+    ]);
+    Metrics { text: out, json }
 }
 
 // ───────────────────────── the command
@@ -3322,6 +3712,9 @@ fn usage() -> &'static str {
   twin TWIN.tsv NAMES.map [--show]
   ewj METRIC-COMPARE.txt NAMES.map [--show]
   map TRUTH.map PRED.map [--show]
+  ref REF.map NAMES.map [DEC_DIR] [--misses N | --show] [--json OUT]
+                          (a person's rename map: class:OBF=Name, OWNER.member:DESC=Name;
+                           DEC_DIR takes renamed members back through rename-map.txt)
   twin-truth TWIN.tsv OUT.json [low|medium|high]
   twin-map TWIN.tsv BASE.map OUT.map [low|medium|high] [--tag T]
   pack-texts PACKFILE
@@ -3417,6 +3810,34 @@ fn run(args: &[String]) -> Result<i32, String> {
                 n,
                 a.opt.get("src").unwrap_or(&empty),
             );
+            print!("{}", m.text);
+            if let Some(j) = a.opt.get("json") {
+                write_file(j, &py_json(&m.json))?;
+            }
+        }
+        "ref" => {
+            need(&a, 2)?;
+            let (refs, bad) = parse_ref_map(&read_text(Path::new(p(0)))?);
+            for l in bad.iter().take(5) {
+                eprintln!("grade ref: not a rename line: {l}");
+            }
+            if bad.len() > 5 {
+                eprintln!("grade ref: {} unreadable lines in all", bad.len());
+            }
+            let rmap = a
+                .pos
+                .get(2)
+                .map(|d| read_rename_map(Path::new(d)))
+                .unwrap_or_default();
+            let n = if show {
+                usize::MAX
+            } else {
+                a.opt
+                    .get("misses")
+                    .map(|s| s.parse().unwrap_or(0))
+                    .unwrap_or(0)
+            };
+            let m = ref_grade(&refs, &rmap, &read_text(Path::new(p(1)))?, p(0), n);
             print!("{}", m.text);
             if let Some(j) = a.opt.get("json") {
                 write_file(j, &py_json(&m.json))?;
@@ -4343,5 +4764,118 @@ mod twin_tool_tests {
             b.extend_from_slice(s.as_bytes());
         }
         assert_eq!(pack_texts(&b).unwrap(), "5\t\"It's\"\n6\t'a\\tb\\xa0'\n");
+    }
+
+    // A made-up game: class q is a stage, r its tile.
+    const REF_MAP: &str = "# a person's names\n\
+        class:q=Stage\n\
+        class:r=Tile\n\
+        q.a:I=score\n\
+        q.a:[Lr;=tiles\n\
+        q.b:Z=paused\n\
+        q.c:Ljava/lang/String;=title\n\
+        q.a:(II)Lr;=tileAt\n\
+        q.b:(Ljavax/microedition/lcdui/Graphics;)V=drawHud\n\
+        q.d:J=lastFrameAt\n\
+        q.<init>:()V=Stage\n\
+        q.e:I=e\n\
+        not a line\n";
+    const REF_GUESS: &str = "class Board /* was q */ { // auto: api 0.90 extends Canvas\n\
+        \x20   int scoreValue /* was a_00000001 */; // auto: text 0.70 \"Score\"\n\
+        \x20   r[] tiles /* was a_00000002 */; // auto: type 0.40 type r[]\n\
+        \x20   boolean flag /* was b */; // auto: shape 0.30 set and tested\n\
+        \x20   String c /* was c */;\n\
+        \x20   r getTile(int x, int y) /* was a */; // auto: shape 0.50 array lookup\n\
+        \x20   void paintHud(Graphics g) /* was b */; // auto: api 0.80 draws\n\
+        }\n\
+        class r /* was r */ {\n\
+        }\n";
+    const REF_RENAMES: &[(&str, &str, &str, &str)] = &[
+        ("q", "a", "I", "a_00000001"),
+        ("q", "a", "[Lr;", "a_00000002"),
+    ];
+
+    fn ref_rmap() -> Vec<((String, String, String), String)> {
+        REF_RENAMES
+            .iter()
+            .map(|(o, old, d, new)| {
+                (
+                    (o.to_string(), new.to_string(), d.to_string()),
+                    old.to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_ref_map_is_read_by_kind() {
+        let (e, bad) = parse_ref_map(REF_MAP);
+        assert_eq!(bad, ["not a line"]);
+        // the constructor and the kept name `e` are left out
+        assert_eq!(e.len(), 9);
+        assert_eq!(e.iter().filter(|x| x.kind == "class").count(), 2);
+        assert_eq!(e.iter().filter(|x| x.kind == "field").count(), 5);
+        assert_eq!(e.iter().filter(|x| x.kind == "method").count(), 2);
+        let t = e.iter().find(|x| x.name == "tileAt").unwrap();
+        assert_eq!(
+            (t.owner.as_str(), t.member.as_str(), t.desc.as_str()),
+            ("q", "a", "(II)Lr;")
+        );
+        let (e, _) = parse_ref_map("class:com.x.q=com.x.Stage\n");
+        assert_eq!(
+            (e[0].owner.as_str(), e[0].name.as_str()),
+            ("com/x/q", "Stage")
+        );
+    }
+
+    #[test]
+    fn ref_rows_pair_through_the_renamer_and_the_descriptor() {
+        let (refs, _) = parse_ref_map(REF_MAP);
+        let rows = ref_rows(&refs, &ref_rmap(), REF_GUESS);
+        let g = |truth: &str| {
+            let r = rows.iter().find(|r| r.entry.name == truth).unwrap();
+            (r.pred.as_deref(), r.grade)
+        };
+        assert_eq!(g("Stage"), (Some("Board"), "miss"));
+        assert_eq!(g("Tile"), (Some("r"), "none")); // the jar's own name kept
+        assert_eq!(g("score"), (Some("scoreValue"), "close")); // a shared word
+        assert_eq!(g("tiles"), (Some("tiles"), "exact")); // back through the renamer
+        assert_eq!(g("paused"), (Some("flag"), "miss"));
+        assert_eq!(g("title"), (Some("c"), "none")); // not renamed
+        assert_eq!(g("tileAt"), (Some("getTile"), "close"));
+        assert_eq!(g("drawHud"), (Some("paintHud"), "close"));
+        assert_eq!(g("lastFrameAt"), (None, "none")); // not in the names.map
+                                                      // without the renamer's map the two `a` fields find no pair
+        let rows = ref_rows(&refs, &[], REF_GUESS);
+        let r = rows.iter().find(|r| r.entry.name == "tiles").unwrap();
+        assert_eq!(r.pred, None);
+    }
+
+    #[test]
+    fn ref_grade_counts_precision_and_recall() {
+        let (refs, _) = parse_ref_map(REF_MAP);
+        let m = ref_grade(&refs, &ref_rmap(), REF_GUESS, "x.ref", 0);
+        // 9 lines: exact 1, close 3, miss 2, none 3 (1 without a pair)
+        assert!(m.text.contains(&ref_total_line(9, 4, 2, 3)), "{}", m.text);
+        let all = m.json.get("summary").unwrap().get("all").unwrap();
+        assert_eq!(all.get("unpaired"), Some(&J::Int(1)));
+        assert_eq!(all.get("precision"), Some(&J::Float(66.7)));
+        assert_eq!(all.get("recall"), Some(&J::Float(44.4)));
+        let f = m.json.get("summary").unwrap().get("field").unwrap();
+        assert_eq!(f.get("total"), Some(&J::Int(5)));
+        assert_eq!(f.get("exact"), Some(&J::Int(1)));
+        assert!(
+            m.text
+                .contains("  field: manual 0/0/0/1; shape 0/0/1/0; text 0/1/0/0; type 1/0/0/0"),
+            "{}",
+            m.text
+        );
+        // the listing names every miss with the person's name
+        let m = ref_grade(&refs, &ref_rmap(), REF_GUESS, "x.ref", usize::MAX);
+        assert!(m.text.contains("-- miss: 2"));
+        assert!(m.text.contains("настоящее: paused"));
+        let (ok, blind, log) = self_test();
+        assert_eq!(blind, 0, "{log}");
+        assert!(ok >= 12);
     }
 }

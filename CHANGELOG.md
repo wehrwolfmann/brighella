@@ -42,6 +42,17 @@
   - `jar-info`: a jar found but not readable (cut short, not a zip) is exit
     1, like a query that found none; it was 0 — a false "fine" for scripts
     (found by `faults`, #65).
+- `grade ref REF.map NAMES.map [DEC_DIR]`: grades the guessed names of an
+  obfuscated game against a person's own rename map, one name a line —
+  `class:OBF=Name` and `OWNER.member:DESCRIPTOR=Name` (a descriptor with
+  `(` is a method's), as decompiler renaming tools write them. Members the
+  decompile's member renamer renamed are taken back to their jar names
+  through `DEC_DIR`'s `rename-map.txt`, and a member pairs only with a guess
+  of the same descriptor. Per kind: exact, close, miss, none, without a
+  pair, the precision (right of the names given) and the recall (right of
+  the whole reference), the sources; `--misses N` or `--show` lists them,
+  `--json OUT` writes every row. `self-test` spoils the same known case
+  through it.
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its
   name (found by `path-robust`: 29 tests were red there). The fake tools of
   the tests take paths through `util::shell_quote` or as arguments of their
