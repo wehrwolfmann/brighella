@@ -26,6 +26,21 @@
   shows such a scenario as `PASS (N warning(s))` and counts them apart
   (`all_summary_warned`). First use: a startup movie downloaded for longer
   than 30 s. See "Numbers from live data" in `docs/robot.md`.
+- In sight, not only in the tree: `visible = true` on `press`, `choose`,
+  `type`, `wait` and `assert` takes the element only when it is VISIBLE
+  and SHOWING, has a rectangle of real size, and the rectangle meets the
+  window and the visible part of its scrolled area — and never scrolls to
+  it. A failure says why the tree's match is not seen ("not VISIBLE",
+  "above the top edge of the window", "zero size", "scrolled away over the
+  top of its area"). `require_visible = true` makes every tree lookup of a
+  scenario such a step; `scroll = true` lets one scroll again. The lint
+  warns about a tree lookup right after a press that folds, unfolds or
+  switches the page (a toggle, a tab, "Show all", «Свернуть»…) without it:
+  in `journal.txt` of every run and through `scenario-lint`, which prints
+  them next to the numbers from live data and also reports the scenarios
+  that do not parse (exit 1; with `--strict` a warning exits 3). Found by Rexon's installed strip: «Show all» was in
+  the tree, its strip hidden, and the steps scrolled to it and passed. See
+  `docs/robot.md`.
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its
   name (found by `path-robust`: 29 tests were red there). The fake tools of
   the tests take paths through `util::shell_quote` or as arguments of their

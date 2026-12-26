@@ -456,6 +456,66 @@ A scenario is written for a change, and it stays: one scenario per toggling acti
 ("Start → Stop", "Enable → Disable", "Apply → Active"), so a regression in any of
 them shows up in the next run of all of them.
 
+## In sight, not only in the tree: `visible = true`, `require_visible`, `scenario-lint`
+
+A tree lookup (`press`, `choose`, `type`, `wait`, `assert`) takes what the
+accessibility tree offers, and when it lies out of view it **scrolls to it**. That
+is right for a long list and wrong for "does a person see it now?": a button whose
+strip went `visible: false`, or that a fold left above the top of the page, is still
+in the tree — the step scrolls to it and passes.
+
+```toml
+[[step]]
+do = "press"
+name = "Show one row"
+role = "push button"
+
+[[step]]
+do = "wait"
+label = "folded: «Show all» in sight"
+name = "Show all"
+role = "push button"
+visible = true            # found only in sight, never scrolled to
+```
+
+With `visible = true` an element counts as found only when
+
+* it is VISIBLE and SHOWING (an item VISIBLE inside a SHOWING element counts as
+  SHOWING: Qt Quick marks the items of a grid delegate "offscreen");
+* its rectangle has a real size (not 0×0, not missing);
+* the rectangle meets the window and the visible part of the scrolled area that
+  holds it (meeting is enough: a row cut by the bottom edge is seen);
+
+and nothing is scrolled. When none qualifies before the timeout the step fails with
+`in the tree, but not on screen for N s (visible = true): [push button] "Show all"
+(main window): not VISIBLE (hidden by the toolkit …)` (or `above the top edge of the window …`, `zero size
+…`, `scrolled away over the top of its area …`), and the run keeps the screenshot
+and `tree-NN-failure.txt` as for every failure. `gone` lookups and `ocr = true`
+steps take no `visible` (away from sight is away; a screen read is in sight).
+
+`require_visible = true` at the top of a scenario makes every tree lookup a
+`visible = true` one; a step that means to scroll (a list read to its end) says
+`scroll = true`. `scroll = true` without `require_visible`, or together with
+`visible = true`, is an error.
+
+**Lint.** A tree lookup right after a press that changes the layout — a toggle
+button, a page tab or a check box, or a name that folds, unfolds, shows, hides or
+switches ("Show all", "Collapse", «Свернуть», …) — gets a warning unless it is in
+sight, reads the screen, or says `scroll = true`; pauses, notes and `gone` lookups
+between them are passed over, any other step ends the watch. The warnings go into
+`journal.txt` (`lint: …`) at the start of every run, and
+
+```bash
+$R scenario-lint                         # tools/robot-scenarios above the current folder
+$R scenario-lint FILE.toml DIR …         # files, or the *.toml of the folders (one level down too)
+$R scenario-lint --strict …              # a warning fails too (exit 3)
+```
+
+prints the parse errors (exit 1) and the warnings (exit 0) without running anything.
+It is one command with the lint of numbers from live data (see "Numbers from live
+data" below): one run prints both, `--json` lists these under `errors` and
+`in_sight`.
+
 ## Roles and names: `accessible`
 
 `do = "accessible"` fails when a control on screen (the window `window`
@@ -949,7 +1009,9 @@ number_source = "fixed"              # a constant of the program or of the stand
 ```
 
 or compute it (next section). Findings are warnings: exit 0, unless
-`--strict` (3). A file that does not read as TOML — 2.
+`--strict` (3). A scenario that does not parse — 1; a file that does not
+read as TOML — 2. The same run prints the lookups that should be in sight
+(see "In sight, not only in the tree" above).
 
 ### The expected number from its source: `count_from`
 

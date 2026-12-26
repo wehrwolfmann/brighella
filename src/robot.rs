@@ -788,6 +788,13 @@ impl Atspi {
         self.extents_of(node.obj.as_ref()?)
     }
 
+    /// The rectangle as the toolkit gives it, an empty one too (a hidden
+    /// item's 0x0): `visible = true` tells "no rectangle" from "zero size".
+    fn extents_raw(&self, obj: &ObjRef) -> Option<(i32, i32, i32, i32)> {
+        self.call::<_, (i32, i32, i32, i32)>(obj, IFACE_COMPONENT, "GetExtents", &(0u32,))
+            .ok()
+    }
+
     fn extents_of(&self, obj: &ObjRef) -> Option<(i32, i32, i32, i32)> {
         self.call::<_, (i32, i32, i32, i32)>(obj, IFACE_COMPONENT, "GetExtents", &(0u32,))
             .ok()
@@ -4402,6 +4409,72 @@ impl Session {
         })
     }
 
+    /// Elements matching `t` that a person sees now (see
+    /// [`crate::in_sight::out_of_sight`]), with the title of their window,
+    /// dialogs first; and, when none is, why the first match of the tree is
+    /// not in sight. Nothing is scrolled.
+    fn find_in_sight(&self, t: &Target) -> (Vec<(Node, String)>, Option<String>) {
+        let mut any = t.clone();
+        any.window = WindowSel::Any;
+        let (mut seen, mut why) = (Vec::new(), None);
+        for w in self.windows() {
+            let wanted = match t.window {
+                WindowSel::Any => !w.child,
+                WindowSel::Main => w.main,
+                WindowSel::Dialog => !w.main && !w.child,
+                WindowSel::Child => w.child,
+            };
+            if !wanted {
+                continue;
+            }
+            let nodes = self.at.walk(&w.obj, true);
+            let mut views: Vec<NodeView> = nodes.iter().map(Node::view).collect();
+            if let Some(v) = views.first_mut() {
+                v.showing = true;
+            }
+            // A match the toolkit hides is taken here too: it is judged, and
+            // its judgement is the message when nothing is in sight.
+            for (i, n) in nodes.iter().enumerate() {
+                if !views[i].showing && t.matches(&n.role, &n.name, &n.description, "") {
+                    views[i].showing = true;
+                }
+            }
+            let window = self.at.extents_of(&w.obj);
+            let title = if w.main {
+                String::new()
+            } else {
+                w.title.clone()
+            };
+            let mut here = Vec::new();
+            for i in sc::pick(&views, &any) {
+                let n = &nodes[i];
+                let rect = n.obj.as_ref().and_then(|o| self.at.extents_raw(o));
+                let real = rect.is_some_and(|r| r.2 > 0 && r.3 > 0);
+                let facts = crate::in_sight::SightFacts {
+                    showing: n.has(STATE_SHOWING),
+                    showing_inherited: n.shown,
+                    visible: n.has(STATE_VISIBLE),
+                    rect,
+                    window,
+                    port: if real {
+                        self.placed(n, &w).and_then(|p| p.port)
+                    } else {
+                        None
+                    },
+                };
+                match crate::in_sight::out_of_sight(&facts) {
+                    None => here.push((n.clone(), title.clone())),
+                    Some(reason) if why.is_none() => {
+                        why = Some(format!("{} {}: {reason}", n.short(), ctx(&title)));
+                    }
+                    Some(_) => {}
+                }
+            }
+            seen.extend(here);
+        }
+        (seen, why)
+    }
+
     fn find_offscreen(&self, t: &Target) -> Option<(Node, Win, Placement)> {
         let mut any = t.clone();
         any.window = WindowSel::Any;
@@ -5424,6 +5497,9 @@ struct Run<'a> {
     /// The stand screen's free area `(x, y, width, height)` (`on_screen`);
     /// `None` live: the robot does not know a desktop's panels.
     work_area: Option<(i32, i32, i32, i32)>,
+    /// The step being run finds its element only in sight and never scrolls
+    /// to it (`Sight::InSight`, see `crate::in_sight`).
+    in_sight: bool,
 }
 
 impl Drop for Run<'_> {
@@ -6263,12 +6339,46 @@ impl Run<'_> {
         self.scroll_to(target, &n, &w, &p)
     }
 
+    /// `wait_for` of a step in sight: the target as a person sees it now,
+    /// never scrolled to. Failing, the message says why the tree's match
+    /// is not in sight (the last look).
+    fn wait_in_sight(
+        &mut self,
+        target: &Target,
+        timeout: Duration,
+    ) -> Result<Option<(Node, String)>, Outcome> {
+        let t = Instant::now();
+        loop {
+            if let Some(p) = self.password_prompt() {
+                return Err(Outcome::Password(p));
+            }
+            self.keep_desktop_below();
+            let (seen, why) = self.s.find_in_sight(target);
+            if let Some(f) = seen.into_iter().next() {
+                return Ok(Some(f));
+            }
+            if t.elapsed() >= timeout {
+                let secs = timeout.as_secs_f64();
+                return Err(Outcome::Fail(match why {
+                    Some(why) => format!(
+                        "in the tree, but not on screen for {secs:.0} s (visible = true): {why}"
+                    ),
+                    None => format!("not found in {secs:.0} s: {}", target.describe()),
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+
     fn wait_for(
         &mut self,
         target: &Target,
         gone: bool,
         timeout: Duration,
     ) -> Result<Option<(Node, String)>, Outcome> {
+        if self.in_sight && !gone {
+            return self.wait_in_sight(target, timeout);
+        }
         let t = Instant::now();
         let mut scrolled_at: Option<Instant> = None;
         // The target's place at the previous poll: scrolling starts only for a
@@ -7391,6 +7501,7 @@ impl Run<'_> {
 
     fn step(&mut self, s: &Step) -> Outcome {
         let settle = s.settle.unwrap_or(self.settle);
+        self.in_sight = s.sight == sc::Sight::InSight;
         if s.ocr {
             return self.ocr_step(s, settle);
         }
@@ -11178,6 +11289,9 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     if let Some(b) = &scen.branch {
         journal.line(&format!("written for: {b}"));
     }
+    for w in crate::in_sight::lint(&scen) {
+        journal.line(&format!("lint: {w}"));
+    }
 
     // A session stand (`[stand] session`): no window, a compositor session
     // of its own (crate::session_stand).
@@ -11547,6 +11661,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         marks: BTreeMap::new(),
         step_started: None,
         prev_step_started: None,
+        in_sight: false,
         lock_releases: stand.as_ref().map(|s| s.released.clone()),
         started_epoch: window_epoch,
         procs: stand
