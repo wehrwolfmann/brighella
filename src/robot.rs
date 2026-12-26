@@ -4714,6 +4714,10 @@ struct Args {
     /// `--skip-health`: no machine health check before `--all` or a scenario
     /// on a stand (`crate::machine_health::precheck`).
     skip_health: bool,
+    /// `--vm-resume N` (with `--vm-guest`): the machine rebooted at step N
+    /// (a `reboot` step); the steps up to it ran in the boot before and are
+    /// not run again.
+    vm_resume: Option<usize>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -4744,6 +4748,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         vm: None,
         vm_console: None,
         skip_health: false,
+        vm_resume: None,
     };
     let mut confirmed = false;
     let mut it = args.iter();
@@ -4808,6 +4813,15 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             "--vm-console" => a.vm_console = Some(val()?),
             "--skip-health" => a.skip_health = true,
+            "--vm-resume" => {
+                a.vm_resume = Some(
+                    val()?
+                        .parse()
+                        .ok()
+                        .filter(|n: &usize| *n > 0)
+                        .ok_or("--vm-resume: the number of the reboot step")?,
+                )
+            }
             "--keep-size" => a.keep_size = true,
             "--update-golden" => a.update_golden = true,
             "--display-client" => a.display_client = Some(PathBuf::from(val()?)),
@@ -4819,6 +4833,12 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.all.is_some() && (a.live || confirmed || a.scenario.is_some()) {
         return Err(
             "--all runs every scenario on a stand of its own: not with --live or --scenario".into(),
+        );
+    }
+    if a.vm_resume.is_some() && !a.vm_guest {
+        return Err(
+            "--vm-resume goes with --vm-guest (the host starts the robot again after a reboot)"
+                .into(),
         );
     }
     sc::live_gate(a.live, confirmed, a.scenario.is_some())?;
@@ -7899,6 +7919,7 @@ impl Run<'_> {
             Action::Relaunch { .. } => {
                 Outcome::Fail("internal: relaunch is run by the scenario loop".into())
             }
+            Action::Reboot => Outcome::Fail("internal: reboot is run by the scenario loop".into()),
             Action::Tray { item, menu, names } => self.tray(s, item, menu, names, settle),
             Action::GuestRun {
                 command,
@@ -11055,6 +11076,12 @@ fn vm_only_skipped(a: &Args, vm_only: bool) -> bool {
     vm_only && !a.vm_guest && (a.live || a.no_vm)
 }
 
+/// Step `n` ran in the boot before a reboot (`--vm-resume R`: steps 1..=R,
+/// the reboot step included) and is not run again on the booted system.
+fn ran_before_reboot(resume: Option<usize>, n: usize) -> bool {
+    resume.is_some_and(|r| n <= r)
+}
+
 fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut scen: Scenario = sc::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -11085,6 +11112,13 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             window: a.window_given.then_some(a.window.as_path()),
             wait: a.vm_wait,
             update_golden: a.update_golden,
+            reboots: scen
+                .steps
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| matches!(s.action, Action::Reboot))
+                .map(|(i, s)| (i + 1, s.timeout))
+                .collect(),
             as_root: scen
                 .stand
                 .session
@@ -11518,9 +11552,14 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     };
     let mut results: Vec<(usize, String, Outcome, bool)> = Vec::new();
     let mut stop: Option<(bool, String)> = None;
+    // A `reboot` step reached: the guest robot ends after it.
+    let mut reboot_after: Option<usize> = None;
     for (i, s) in scen.steps.iter().enumerate() {
         let n = i + 1;
         let skip = match s.only {
+            _ if ran_before_reboot(a.vm_resume, n) => {
+                Some("ran before the reboot, see that boot's report")
+            }
             Only::Stand if a.live && !a.vm_guest => Some("stand only"),
             Only::Live if !a.live || a.vm_guest => Some("live only"),
             _ => None,
@@ -11558,6 +11597,18 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
                         },
                         None => Outcome::Fail("relaunch needs the stand".into()),
                     },
+                    // The host reboots the machine once this robot ends.
+                    Action::Reboot if a.vm_guest => {
+                        reboot_after = Some(n);
+                        Outcome::Pass(format!(
+                            "the machine reboots now; the robot goes on at step {} on the booted system",
+                            n + 1
+                        ))
+                    }
+                    Action::Reboot => Outcome::Fail(
+                        "a reboot needs the VM stand's machine (--no-vm runs the scenario on this machine: nothing to reboot)"
+                            .into(),
+                    ),
                     _ => run.step(s),
                 };
                 // A lock counted from this step's end starts its countdown.
@@ -11596,6 +11647,9 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
             _ => None,
         };
         results.push((n, s.label.clone(), outcome, s.optional));
+        if fatal.is_none() && reboot_after.is_some() {
+            break;
+        }
         if let Some(f) = fatal {
             // The tree at the failure: what WAS on screen.
             let mut dump = String::new();
@@ -11761,6 +11815,18 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         Some((false, s)) => {
             let _ = writeln!(r, "  FAILED: {s}");
             3
+        }
+        None if reboot_after.is_some() => {
+            let n = reboot_after.unwrap_or_default();
+            let _ = writeln!(
+                r,
+                "  REBOOT after step {n}: every step so far passed; the host reboots the machine and the robot goes on at step {}",
+                n + 1
+            );
+            if let Err(e) = std::fs::write(a.out.join(sc::REBOOT_MARK_FILE), format!("{n}\n")) {
+                let _ = writeln!(r, "  FAILED: {}: {e}", sc::REBOOT_MARK_FILE);
+            }
+            sc::REBOOT_CODE
         }
         None => {
             let _ = writeln!(r, "  every step passed");
@@ -12200,6 +12266,50 @@ mod tests {
         // The host that boots the machine, and scenarios without vm_only.
         assert!(!vm_only_skipped(&with(false, false, false), true));
         assert!(!vm_only_skipped(&with(true, false, false), false));
+    }
+
+    #[test]
+    fn vm_resume_is_the_hosts_restart_of_a_guest_robot() {
+        let args = |l: &[&str]| parse_args(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let a = args(&[
+            "--vm-guest",
+            sc::LIVE_CONFIRM_FLAG,
+            "--scenario=x.toml",
+            "--vm-resume",
+            "4",
+        ])
+        .ok()
+        .unwrap();
+        assert_eq!(a.vm_resume, Some(4));
+        let e = args(&["--scenario=x.toml", "--vm-resume", "4"])
+            .err()
+            .unwrap();
+        assert!(e.contains("--vm-guest"), "{e}");
+        assert!(args(&[
+            "--vm-guest",
+            sc::LIVE_CONFIRM_FLAG,
+            "--scenario=x.toml",
+            "--vm-resume=0"
+        ])
+        .is_err());
+        assert!(args(&[
+            "--vm-guest",
+            sc::LIVE_CONFIRM_FLAG,
+            "--scenario=x.toml",
+            "--vm-resume=x"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn after_a_reboot_only_the_steps_past_it_run() {
+        // The first boot runs everything.
+        assert!(!ran_before_reboot(None, 1));
+        assert!(!ran_before_reboot(None, 9));
+        // Rebooted at step 3: 1–3 ran before (the reboot itself too), 4 on.
+        assert!(ran_before_reboot(Some(3), 1));
+        assert!(ran_before_reboot(Some(3), 3));
+        assert!(!ran_before_reboot(Some(3), 4));
     }
 
     #[test]

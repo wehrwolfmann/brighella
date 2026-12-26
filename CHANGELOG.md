@@ -285,6 +285,18 @@
   comes from the keyring and never shows up in arguments or output; failed
   calls are tried again, and a translation not read whole is `incomplete`
   and keeps its memory.
+- Scenarios: `do = "reboot"` reboots the VM stand's machine in the middle of a
+  scenario (`[stand] vm` with a `disk`): the run writes into its own layer
+  over the disk instead of `-snapshot`, the guest robot stops after the
+  step, the guest runs `systemctl reboot` (a hard reset after the step's
+  `timeout`), the agent comes back by itself through an autostart entry, a
+  new boot id is required, and the robot goes on at the next step with the
+  window started anew. The report holds every boot; with `--no-vm` the step
+  fails. A UEFI machine keeps its run's variable store across the boot (the
+  same qemu is reset). A guest that does not come back (no desktop or agent
+  in `boot_seconds`, the same boot id) fails the run with that reason and
+  the reports of the boots before. See `docs/robot.md` (Bazzite KDE → GNOME
+  → KDE).
 - `[stand] vm`: `uefi = true` in a machine's description boots it with the
   OVMF firmware from a per-run copy of its variable store (`ovmf-vars.fd`
   of the machine's folder, or the firmware's empty one): installed
