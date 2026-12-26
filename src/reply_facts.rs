@@ -839,7 +839,21 @@ pub fn do_run(rc: &RunConfig, no_run: bool, heavy_run: &str) -> RunReport {
         let res = run_in(&argv, cwd.as_deref(), timeout);
         let fresh = mtime(&path).is_some_and(|m| before != Some(m));
         match res {
-            Ok(()) => ran_note = Some("ran".to_string()),
+            Ok(()) if fresh || before.is_none() && path.exists() => {
+                ran_note = Some("ran".to_string())
+            }
+            Ok(()) => {
+                // A command that "succeeds" but leaves the old summary as it
+                // was (skipped, or wrote to another folder): its numbers are
+                // not this run's.
+                r.status = "failed".into();
+                r.note = format!(
+                    "{}: exited 0 but did not renew {}",
+                    argv.join(" "),
+                    path.display()
+                );
+                return r;
+            }
             Err(e) if fresh => ran_note = Some(format!("ran, {e}")),
             Err(e) => {
                 r.status = "failed".into();
@@ -2274,6 +2288,37 @@ mod tests {
         );
         assert_eq!(missing.status, "not-ready");
         assert!(missing.values.is_empty());
+        // A command that exits 0 but leaves the old summary as it was: its
+        // old numbers are not passed off as this run's.
+        let stale = do_run(
+            &RunConfig {
+                name: "n9".into(),
+                summary: s.display().to_string(),
+                command: vec!["true".into()],
+                heavy: false,
+                timeout_s: None,
+                cwd: None,
+            },
+            false,
+            "heavy-run",
+        );
+        assert_eq!(stale.status, "failed", "{}", stale.note);
+        assert!(stale.note.contains("did not renew"), "{}", stale.note);
+        assert!(stale.values.is_empty());
+        // The same command that does write it is a run.
+        let fresh = do_run(
+            &RunConfig {
+                name: "n9".into(),
+                summary: s.display().to_string(),
+                command: vec!["touch".into(), s.display().to_string()],
+                heavy: false,
+                timeout_s: None,
+                cwd: None,
+            },
+            false,
+            "heavy-run",
+        );
+        assert_eq!(fresh.status, "ran", "{}", fresh.note);
         assert!(read_suite_summary(&eo).is_err());
     }
 
