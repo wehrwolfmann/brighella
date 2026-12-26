@@ -400,6 +400,9 @@ impl Report {
 
 // ---------------------------------------------------------------- snapshots
 
+/// A snapshot: every file by its path.
+type Snap = BTreeMap<String, Stamp>;
+
 /// One file as it was: size and a hash of its bytes (the same process
 /// compares, so the std hasher is enough).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1245,10 +1248,7 @@ fn judge(
     pattern: &Regex,
     dir: &Path,
     targets: &[PathBuf],
-    (before, after): (
-        &[BTreeMap<String, Stamp>],
-        Option<&[BTreeMap<String, Stamp>]>,
-    ),
+    (before, after): (&[Snap], Option<&[Snap]>),
     full: Option<&(PathBuf, PathBuf)>,
     untouched: Vec<(PathBuf, Vec<String>)>,
 ) -> Outcome {
