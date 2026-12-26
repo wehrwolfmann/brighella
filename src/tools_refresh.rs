@@ -174,6 +174,7 @@ fn backup(dest: &Path, b: &Path) -> Result<(), String> {
                 std::fs::write(b, &bytes[..n.min(bytes.len())])?;
                 Err(std::io::Error::other("No space left on device"))
             }),
+            // pre-review: allow non-atomic-replace — `b` is a new name, and a copy cut short is removed below
             None => std::fs::copy(dest, b).map(|_| ()),
         }
     };
