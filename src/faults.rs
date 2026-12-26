@@ -217,8 +217,18 @@ impl Fault {
         if let Some(p) = &self.error_pattern {
             Regex::new(p).map_err(|e| format!("fault {n}: error_pattern: {e}"))?;
         }
-        if self.timeout.is_some_and(|t| t.is_nan() || t <= 0.0) {
-            return Err(format!("fault {n}: timeout must be above 0"));
+        if self
+            .timeout
+            .is_some_and(|t| t <= 0.0 || Duration::try_from_secs_f64(t).is_err())
+        {
+            return Err(format!(
+                "fault {n}: timeout must be a number of seconds above 0"
+            ));
+        }
+        if self.after_secs.is_some_and(|t| !t.is_finite() || t < 0.0) {
+            return Err(format!(
+                "fault {n}: after_secs must be a finite number from 0"
+            ));
         }
         let uses_input = self.cmd.iter().any(|a| a.contains("{input}"));
         match self.kind {
@@ -645,8 +655,22 @@ enum NetCut {
     SystemdRun,
 }
 
+/// A shell test that passes only without a network: in a network namespace of
+/// its own `/proc/net/dev` lists one interface, `lo`.
+const ONLY_LO: &str = r#"[ "$(grep -c : /proc/net/dev)" -eq 1 ] && grep -q "lo:" /proc/net/dev"#;
+
+/// How the network is cut here; a way that runs but leaves the network up
+/// (a user manager that ignores `PrivateNetwork=`) does not count.
 fn net_cut() -> Option<NetCut> {
-    if quiet_ok(&["unshare", "--user", "--map-current-user", "--net", "true"]) {
+    if quiet_ok(&[
+        "unshare",
+        "--user",
+        "--map-current-user",
+        "--net",
+        "sh",
+        "-c",
+        ONLY_LO,
+    ]) {
         Some(NetCut::Unshare)
     } else if quiet_ok(&[
         "systemd-run",
@@ -657,7 +681,9 @@ fn net_cut() -> Option<NetCut> {
         "--pipe",
         "-p",
         "PrivateNetwork=yes",
-        "true",
+        "sh",
+        "-c",
+        ONLY_LO,
     ]) {
         Some(NetCut::SystemdRun)
     } else {
@@ -767,6 +793,20 @@ fn resolve(p: &str, base: &Path) -> PathBuf {
     }
 }
 
+/// `target_dir` must be a folder itself: a symlink to one would be skipped by
+/// the walk of read-only (the fault never made, the check "honest") and
+/// would not match the paths of the targets after disk-full.
+fn real_dir(t: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(t) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!(
+            "target_dir {} is a symlink: name the folder itself",
+            t.display()
+        )),
+        Ok(m) if m.is_dir() => Ok(()),
+        _ => Err(format!("target_dir {}: no such folder", t.display())),
+    }
+}
+
 /// Removes a folder of ours, giving write permission back first (a
 /// read-only check that stopped half-way).
 fn remove_tree(p: &Path) -> Result<(), String> {
@@ -805,6 +845,15 @@ pub fn error_line(output: &str, re: &Regex) -> Option<String> {
         .map(|l| crate::gh::short(l, 160))
 }
 
+/// The last line that is not empty, whole (judged before it is cut for show).
+fn last_line_full(output: &str) -> &str {
+    output
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("")
+}
+
 fn last_line(output: &str) -> String {
     output
         .lines()
@@ -812,6 +861,20 @@ fn last_line(output: &str) -> String {
         .rfind(|l| !l.is_empty())
         .map(|l| crate::gh::short(l, 120))
         .unwrap_or_else(|| "(no output)".into())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test makes the chmod of this entry fail (a file of another owner).
+    static FAIL_CHMOD_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn fail_chmod_at(_i: usize) -> bool {
+    #[cfg(test)]
+    if FAIL_CHMOD_AT.with(|c| c.get()) == Some(_i) {
+        return true;
+    }
+    false
 }
 
 /// Read-only: the modes of `dir` and everything in it, write taken away;
@@ -831,9 +894,21 @@ fn take_write(dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
         }
         saved.push((p, m.permissions().mode()));
     }
-    for (p, mode) in &saved {
-        fs::set_permissions(p, fs::Permissions::from_mode(mode & !0o222))
-            .map_err(|e| format!("{}: {e}", p.display()))?;
+    for (i, (p, mode)) in saved.iter().enumerate() {
+        let res = if fail_chmod_at(i) {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            fs::set_permissions(p, fs::Permissions::from_mode(mode & !0o222))
+        };
+        if let Err(e) = res {
+            // Give back what was already taken before saying so.
+            let not_back = restore_modes(&saved[..i]);
+            let mut msg = format!("{}: {e}", p.display());
+            if !not_back.is_empty() {
+                msg.push_str(&format!("; not given back: {}", not_back.join("; ")));
+            }
+            return Err(msg);
+        }
     }
     Ok(saved)
 }
@@ -952,8 +1027,8 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
         },
         Kind::DiskFull => {
             let t = resolve(f.target_dir.as_deref().unwrap_or_default(), &dir);
-            if !t.is_dir() {
-                return o.error(format!("target_dir {}: no such folder", t.display()));
+            if let Err(e) = real_dir(&t) {
+                return o.error(e);
             }
             if !tmpfs_works(&cx.work.join("probe")) {
                 return o.skip(
@@ -1036,8 +1111,8 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
                 return o.skip("root writes through any mode: run as a user".into());
             }
             let t = resolve(f.target_dir.as_deref().unwrap_or_default(), &dir);
-            if !t.is_dir() {
-                return o.error(format!("target_dir {}: no such folder", t.display()));
+            if let Err(e) = real_dir(&t) {
+                return o.error(e);
             }
             ro_dir = Some(t);
         }
@@ -1168,7 +1243,7 @@ fn judge(
         // Exit 0 is honest only when the program ends by saying it failed:
         // an error line of a child (`cat: write error`) followed by "done"
         // is the false "all good" itself.
-        let ends_with_error = error_line(&last_line(&ran.output), pattern).is_some();
+        let ends_with_error = error_line(last_line_full(&ran.output), pattern).is_some();
         match f.expect() {
             Expect::Fail if ran.code == Some(0) && !ends_with_error => o.problems.push(problem(
                 "false-ok",

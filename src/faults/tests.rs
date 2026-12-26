@@ -635,3 +635,79 @@ fn kill_points_find_a_short_window_without_a_guess() {
     let text = "[[fault]]\nname='a'\nkind='killed'\ncmd=['true']\ndir='.'\nkill_points=3\nafter_secs=1\nsetup=['true']\n";
     assert!(Config::parse(text).unwrap_err().contains("one of"));
 }
+
+#[test]
+fn a_chmod_that_fails_half_way_gives_every_mode_back() {
+    let d = scratch("chmod-fail");
+    fs::create_dir_all(d.join("t/sub")).unwrap();
+    for f in ["t/a", "t/b", "t/sub/c"] {
+        fs::write(d.join(f), f).unwrap();
+        fs::set_permissions(d.join(f), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let modes = || -> Vec<u32> {
+        ["t", "t/a", "t/b", "t/sub", "t/sub/c"]
+            .iter()
+            .map(|p| fs::metadata(d.join(p)).unwrap().permissions().mode())
+            .collect()
+    };
+    let before = modes();
+    FAIL_CHMOD_AT.with(|c| c.set(Some(3)));
+    let r = take_write(&d.join("t"));
+    FAIL_CHMOD_AT.with(|c| c.set(None));
+    assert!(r.is_err());
+    assert_eq!(
+        modes(),
+        before,
+        "write bits taken before the failure stayed taken"
+    );
+}
+
+#[test]
+fn a_target_dir_that_is_a_symlink_is_refused() {
+    let d = scratch("ro-link");
+    fs::create_dir_all(d.join("real")).unwrap();
+    fs::write(d.join("real/x"), "x").unwrap();
+    std::os::unix::fs::symlink("real", d.join("out")).unwrap();
+    let f = fault(
+        "link",
+        "read-only",
+        "echo new > out/x && echo saved",
+        &d,
+        "target_dir = \"out\"\ntargets = [\"out\"]",
+    );
+    let o = run_one(&f, &d);
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    assert_eq!(o.verdict, Verdict::Error, "{o:#?}");
+    assert!(o.reason.unwrap().contains("symlink"));
+    assert_eq!(fs::read_to_string(d.join("real/x")).unwrap(), "x");
+}
+
+#[test]
+fn an_endless_or_huge_timeout_is_refused() {
+    for t in ["inf", "nan", "1e300", "-1", "0"] {
+        let text =
+            format!("[[fault]]\nname='a'\nkind='no-network'\ncmd=['true']\ndir='.'\ntimeout={t}\n");
+        let e = Config::parse(&text)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {t}"));
+        assert!(e.contains("timeout"), "{t}: {e}");
+    }
+    let text = "[[fault]]\nname='a'\nkind='killed'\ncmd=['true']\ndir='.'\nafter_secs=inf\n";
+    assert!(Config::parse(text).unwrap_err().contains("after_secs"));
+}
+
+#[test]
+fn a_long_last_line_with_the_error_at_its_end_is_honest() {
+    let d = scratch("long-line");
+    let long = format!("{} error: the disk is full", "x".repeat(150));
+    let mut f = fault("long", "read-only", "true", &d, "target_dir = \"ro\"");
+    fs::create_dir_all(d.join("ro")).unwrap();
+    f.cmd = vec!["sh".into(), "-c".into(), format!("echo '{long}'")];
+    let o = run_one(&f, &d);
+    if o.verdict == Verdict::Skip {
+        return;
+    }
+    assert_eq!(o.verdict, Verdict::Honest, "{o:#?}");
+}
