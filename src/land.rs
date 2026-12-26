@@ -21,8 +21,11 @@
 //! the list is touched.
 //!
 //! `--rerequest-reviews` asks Codex again (`@codex review`, once per head)
-//! in the PRs whose review failed on its usage limit (see [`limit`]).
+//! in the PRs whose review failed on its usage limit, and in those whose
+//! head is newer than the commit Codex reviewed (see [`limit`]); where
+//! Codex's findings stand comes from the review threads (see [`findings`]).
 
+pub mod findings;
 pub mod limit;
 pub mod resolve;
 pub mod review;
@@ -51,8 +54,9 @@ const THREADS_QUERY: &str =
     "query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
-      nodes { isResolved path
-      comments(first: 50) { nodes { author { login } createdAt body } } } } } } }";
+      nodes { isResolved isOutdated path
+      comments(first: 50) { nodes { author { login } createdAt body
+        commit { oid } originalCommit { oid } } } } } } } }";
 
 /// Tools, places and patience of one run.
 #[derive(Debug, Clone)]
@@ -489,6 +493,20 @@ pub fn unanswered_codex(threads: &Value, cutoff: &str) -> Vec<CodexNote> {
 }
 
 fn codex_notes(o: &Opts, repo: &str, n: u64, cutoff: &str) -> Result<Vec<CodexNote>, String> {
+    Ok(notes_of(&review_threads(o, repo, n)?, cutoff))
+}
+
+/// The unanswered Codex notes among threads read by [`review_threads`].
+fn notes_of(threads: &[Value], cutoff: &str) -> Vec<CodexNote> {
+    let v = serde_json::json!({"data": {"repository": {"pullRequest":
+        {"reviewThreads": {"nodes": threads}}}}});
+    unanswered_codex(&v, cutoff)
+}
+
+/// Every review thread of PR `n` (GraphQL, all pages); an answer without
+/// the threads, or one that goes on without a new cursor, is an error — a
+/// page not read would pass for no threads.
+fn review_threads(o: &Opts, repo: &str, n: u64) -> Result<Vec<Value>, String> {
     let (owner, name) = repo
         .split_once('/')
         .ok_or_else(|| format!("--repo {repo}: not OWNER/REPO"))?;
@@ -517,17 +535,17 @@ fn codex_notes(o: &Opts, repo: &str, n: u64, cutoff: &str) -> Result<Vec<CodexNo
         let threads = v
             .pointer("/data/repository/pullRequest/reviewThreads")
             .ok_or_else(|| format!("#{n}: no review threads in the answer"))?;
-        if let Some(nodes) = threads.get("nodes").and_then(Value::as_array) {
-            all.extend(nodes.iter().cloned());
-        }
+        let nodes = threads
+            .get("nodes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("#{n}: review threads without their list"))?;
+        all.extend(nodes.iter().cloned());
         let more = threads
             .pointer("/pageInfo/hasNextPage")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !more {
-            let v = serde_json::json!({"data": {"repository": {"pullRequest":
-                {"reviewThreads": {"nodes": all}}}}});
-            return Ok(unanswered_codex(&v, cutoff));
+            return Ok(all);
         }
         let cursor = threads
             .pointer("/pageInfo/endCursor")
@@ -1270,6 +1288,9 @@ pub struct PlanRow {
     pub codex: Vec<CodexNote>,
     /// Where Codex's review stands.
     pub review: Review,
+    /// Where Codex's findings stand by the review threads (a finished
+    /// review with findings).
+    pub findings: Option<findings::Findings>,
     /// A finished review of another commit than the head: whether it stands.
     pub review_note: Option<String>,
     /// Built on a PR of ours merged by squash.
@@ -1397,9 +1418,12 @@ pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
             blockers.extend(err);
             (c, s)
         };
-        let codex = codex_notes(o, &repo, p.number, &p.last_commit_at)?;
+        let threads = review_threads(o, &repo, p.number)?;
+        let codex = notes_of(&threads, &p.last_commit_at);
         let comments = issue_comments(o, &repo, p.number)?;
         let review = review::review_of(&comments, &p.last_commit_at);
+        let findings = matches!(review, Review::Done { findings: true, .. })
+            .then(|| findings::Findings::of(&threads, &p.head_oid, &p.last_commit_at));
         seen.add(&review, &comments);
         let review_note = if p.state == "OPEN" && !p.fork {
             let onto = stack.as_ref().map_or(p.base.as_str(), |s| s.onto.as_str());
@@ -1439,6 +1463,7 @@ pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
             codex,
             review,
             review_note,
+            findings,
             stack,
             blockers,
         });
@@ -1483,7 +1508,12 @@ pub fn render_plan(p: &Plan) -> String {
         };
         match (&r.review, &p.limit) {
             (Review::None, Some(l)) => s += &format!("  Codex review: none yet — {l}\n"),
-            _ => s += &format!("  Codex review: {}{wait}\n", r.review.word()),
+            _ => {
+                s += &format!(
+                    "  Codex review: {}{wait}\n",
+                    r.review.word_with(r.findings.as_ref())
+                )
+            }
         }
         if let Some(note) = &r.review_note {
             let ask = if note.contains("stale") {
@@ -2042,7 +2072,8 @@ const USAGE: &str = "usage: brighella land --plan [--repo OWNER/REPO] [PR…]
                      default: fmt --check, clippy -D warnings, tests via heavy-run)
   --poll SECS        between looks at GitHub (default: 20)
   --rerequest-reviews  after Codex's limit is reset: `@codex review` in every
-                     open PR of ours whose last review failed on the limit,
+                     open PR of ours whose last review failed on the limit
+                     or is of an older commit than the head (by history),
                      once per head; stops (exit 3) when Codex answers the
                      first with its limit again
   --dry-run          with --rerequest-reviews: only tell what would be asked

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Added — `land --rerequest-reviews` asks Codex for heads it never saw: a
+  PR whose last finished (or failed) review is of an older commit than the
+  head goes to "ask" with "head 798e68c is newer than the reviewed 6be9976
+  (2 commits since)", or "replaces the reviewed …" after a force-push or a
+  rebase. Told by history (the PR's commit list, else GitHub's compare:
+  `behind` is not asked; a failed compare is an error), not by "another
+  SHA"; once per head, as for the limit. On 26.12 #72 and #73 were skipped
+  as "not on the limit". `docs/land.md`.
+- Changed — `land` says where Codex's findings stand by the review threads
+  (every page; a cut answer is an error), not by Codex's summary flag that
+  stays "unresolved" after a fix: "findings not addressed" (an open thread
+  on the head itself), "findings open, commits since (answer/resolve the
+  threads)", "findings resolved". In `--plan` and `--rerequest-reviews`.
 - Added — `land` knows Codex's usage limit: a review that failed on "You
   have reached your Codex usage limits" reads "Codex on its limit (usage
   limits, since HH:MM), waiting", not "no review"; when the limit began is

@@ -36,6 +36,12 @@ pub enum Review {
 
 impl Review {
     pub fn word(&self) -> String {
+        self.word_with(None)
+    }
+
+    /// [`Review::word`], with where the findings stand by the review threads
+    /// when they were read: Codex's own "unresolved" stays so after a fix.
+    pub fn word_with(&self, threads: Option<&super::findings::Findings>) -> String {
         let c = |s: &str| s.chars().take(7).collect::<String>();
         match self {
             Review::None => "no review on this PR".into(),
@@ -47,15 +53,18 @@ impl Review {
             } => format!("reviewed {}, no findings", c(commit)),
             Review::Done {
                 commit, unresolved, ..
-            } => format!(
-                "reviewed {}, findings{}",
-                c(commit),
-                if *unresolved {
-                    " (unresolved)"
-                } else {
-                    " (resolved)"
-                }
-            ),
+            } => match threads {
+                Some(f) => format!("reviewed {}, {}", c(commit), f.word()),
+                None => format!(
+                    "reviewed {}, findings (Codex's summary says {}; threads not read)",
+                    c(commit),
+                    if *unresolved {
+                        "unresolved"
+                    } else {
+                        "resolved"
+                    }
+                ),
+            },
             Review::Limit { since, .. } => format!(
                 "Codex on its limit (usage limits, since {}), waiting",
                 local_hm(since)
