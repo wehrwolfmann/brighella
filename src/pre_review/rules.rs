@@ -39,6 +39,10 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "process-per-item", what: "a process started for every item of a loop whose list is cut or filtered afterwards", example: "#74 src/reply_facts.rs «Defer push checks until after truncation»" },
     Kind { id: "symlink-walk", what: "a tree walk that skips a symlink with `continue`, or follows links with no word about them", example: "#65 src/faults.rs «Reject symlinked read-only targets», «Reject descendant symlinks in read-only targets»" },
     Kind { id: "one-axis", what: "a rectangle checked against its area on one axis only (top/bottom without left/right, or the other way)", example: "#70 src/in_sight.rs «Check horizontal clipping within the scroll area»; src/robot.rs" },
+    Kind { id: "wrapped-label", what: "a field this file wraps (`Lib_x.f (library: API)`) and unwraps elsewhere, compared with a bare value (`==`, `starts_with`): every wrapper is missed", example: "#72 src/jar_info/risk.rs «Unwrap library labels before checking vendor sends», «Match wrapped location APIs when deriving permissions»" },
+    Kind { id: "systemd-service", what: "`systemd-run` without `--scope` runs a caller's command as the manager's service: the caller's environment is not forwarded, and killing systemd-run on a timeout leaves the unit running", example: "#65 src/faults.rs «Forward the caller's environment to systemd-run», «Stop the systemd unit when timing out»" },
+    Kind { id: "non-finite", what: "a float checked by comparison only (`t <= 0.0`, `is_nan()`) or handed to `from_secs_f64` unchecked: `inf` passes and panics later", example: "#65 src/faults.rs «Reject out-of-range timeout values»" },
+    Kind { id: "cargo-guess", what: "Cargo's settings guessed instead of asked: the target directory from CARGO_TARGET_DIR or ./target, a `cargo metadata` dependency entry counted without asking whether it is optional", example: "#75 src/deps_diet.rs «Read timings from the target directory Cargo actually used», «Count only active default-feature users»" },
 ];
 
 pub fn kind(id: &str) -> Option<&'static Kind> {
@@ -462,6 +466,7 @@ pub fn check_line(src: &Source, l: usize) -> Vec<Finding> {
     }
 
     out.extend(super::more::check(src, l));
+    out.extend(super::more2::check(src, l));
 
     // guessed-parse
     if MARKER_PREFIX.is_match(cl) {

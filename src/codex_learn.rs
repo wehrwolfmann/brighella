@@ -69,6 +69,26 @@ const RULES: &[Rule] = &[
         known_since: None,
     },
     Rule {
+        kind: "wrapped-label",
+        words: r"unwrap (the )?library labels?|wrapped (location )?apis?|library label|wraps? (a |an )?(location|send|vendor)",
+        known_since: None,
+    },
+    Rule {
+        kind: "systemd-service",
+        words: r"systemd-run|systemd unit|transient (unit|service)",
+        known_since: None,
+    },
+    Rule {
+        kind: "non-finite",
+        words: r"out-of-range (timeout|values?)|non-finite|`inf`|= inf\b|\bnan\b",
+        known_since: None,
+    },
+    Rule {
+        kind: "cargo-guess",
+        words: r"target directory cargo|cargo actually used|active default-feature|activate that optional|optional dependency",
+        known_since: None,
+    },
+    Rule {
         kind: "origin-only",
         words: r"all remotes|remote other than .origin|remote prefix|slash-containing remote|remote name|other than `origin`",
         known_since: None,

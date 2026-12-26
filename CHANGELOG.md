@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Added — four more `pre-review` kinds, from the candidates `codex-learn`
+  found among the notes no kind took (#65, #72, #75): `wrapped-label` (a
+  field the file wraps, `Lib_x.f (library: API)`, compared with a bare
+  value), `systemd-service` (`systemd-run` without `--scope`: the caller's
+  environment not forwarded, the unit left running after a kill),
+  `non-finite` (a float checked without `is_finite`, `from_secs_f64`
+  unchecked), `cargo-guess` (the target directory from CARGO_TARGET_DIR or
+  `./target`, optional dependencies counted as active). `codex-learn` sorts
+  their notes. docs/pre-review.md tells which candidates stay with Codex
+  (the first match instead of all, leading zeros, a line cut before it is
+  matched, Cargo's targets) and why.
 - Added — `pre-review` learns eight kinds of mistakes Codex found in our
   pull requests on 25–26.12 (#65–#74): `swallowed-failure` (a failed read
   or process quietly becomes «nothing»), `pipe-wait` (a child's piped

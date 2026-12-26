@@ -1234,3 +1234,195 @@ fn origin_only_splitn_even_when_all_remotes_are_listed() {
     );
     assert!(k.contains(&"origin-only"), "{k:?}");
 }
+
+/// Codex on #72: a `Lib_*` wrapper of a vendor send or of Location carries
+/// the API in `(library: …)`; the bare comparisons missed every wrapper.
+#[test]
+fn wrapped_label_compared_bare() {
+    let unwrap = r#"fn base(s: &Site) -> &str {
+    s.api
+        .rsplit_once("(library: ")
+        .map_or(s.api.as_str(), |(_, b)| b.trim_end_matches(')'))
+}
+"#;
+    pair(
+        "wrapped-label",
+        &format!(
+            "{unwrap}fn vendor(s: &Site) -> bool {{\n    s.api.starts_with(\"Siemens \") || s.api.starts_with(\"Samsung \")\n}}\nfn loc(s: &Site) -> bool {{\n    s.api == \"Location\"\n}}\n"
+        ),
+        &format!(
+            "{unwrap}fn vendor(s: &Site) -> bool {{\n    base(s).starts_with(\"Siemens \") || base(s).starts_with(\"Samsung \")\n}}\n"
+        ),
+    );
+    // both forms matched on the line: the wrapper is thought of
+    assert!(!kinds(&format!(
+        "{unwrap}fn sm(s: &Site) -> bool {{\n    s.api.starts_with(\"SM.send\") || s.api.contains(\"(library: SM.send\")\n}}\n"
+    ))
+    .contains(&"wrapped-label"));
+    // no wrapping in the file: a plain comparison is just that
+    assert!(
+        !kinds("fn loc(s: &Site) -> bool {\n    s.api == \"Location\"\n}\n")
+            .contains(&"wrapped-label")
+    );
+}
+
+/// Codex on #65: the systemd-run fallback of no-network got only the
+/// configured variables, and a timeout killed only the local wrapper.
+#[test]
+fn systemd_service_environment_and_stop() {
+    pair(
+        "systemd-service",
+        r#"fn prefix(env: &[(String, String)]) -> Vec<String> {
+    let mut a: Vec<String> = ["systemd-run", "--user", "--wait", "--pipe"].map(String::from).to_vec();
+    for (k, v) in env {
+        a.push(format!("--setenv={k}={v}"));
+    }
+    a.push("--".into());
+    a
+}
+fn stop(pid: i32) {
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+}"#,
+        r#"fn prefix(env: &[(String, String)]) -> Vec<String> {
+    let mut a: Vec<String> = ["systemd-run", "--user", "--scope", "--quiet"].map(String::from).to_vec();
+    a.push("--".into());
+    a
+}
+fn stop(pid: i32) {
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+}"#,
+    );
+    // the environment forwarded and the unit stopped on a timeout
+    assert!(!kinds(
+        r#"fn prefix(unit: &str) -> Vec<String> {
+    let mut a: Vec<String> = ["systemd-run", "--user", "--wait", "--pipe"].map(String::from).to_vec();
+    a.push(format!("--unit={unit}"));
+    for (k, _) in std::env::vars() {
+        a.push(format!("--setenv={k}"));
+    }
+    a.push("--".into());
+    a
+}
+fn on_timeout(unit: &str) {
+    let _ = Command::new("systemctl").args(["--user", "stop", unit]).status();
+}"#
+    )
+    .contains(&"systemd-service"));
+    // a probe with a fixed command
+    assert!(!kinds(
+        "fn probe() -> bool {\n    quiet_ok(&[\"systemd-run\", \"--user\", \"--wait\", \"-p\", \"PrivateNetwork=yes\", \"true\"])\n}\n"
+    )
+    .contains(&"systemd-service"));
+}
+
+/// Codex on #65: `timeout = inf` passed `t.is_nan() || t <= 0.0` and
+/// panicked in `Duration::from_secs_f64`.
+#[test]
+fn non_finite_floats() {
+    pair(
+        "non-finite",
+        r#"fn check(t: Option<f64>) -> Result<(), String> {
+    if t.is_some_and(|t| t.is_nan() || t <= 0.0) {
+        return Err("timeout must be above 0".into());
+    }
+    Ok(())
+}"#,
+        r#"fn check(t: Option<f64>) -> Result<(), String> {
+    if t.is_some_and(|t| !t.is_finite() || t <= 0.0) {
+        return Err("timeout must be above 0".into());
+    }
+    Ok(())
+}"#,
+    );
+    pair(
+        "non-finite",
+        "fn limit(t: Option<f64>) -> Duration {\n    Duration::from_secs_f64(t.unwrap_or(60.0))\n}\n",
+        "fn limit(t: f64) -> Option<Duration> {\n    Duration::try_from_secs_f64(t).ok()\n}\n",
+    );
+    // a comparison that turns nothing away; a literal duration
+    assert!(!kinds(
+        "fn f(x: f64) -> f64 {\n    if x < 0.5 {\n        return 0.0;\n    }\n    x\n}\n"
+    )
+    .contains(&"non-finite"));
+    assert!(
+        !kinds("fn f() -> Duration {\n    Duration::from_secs_f64(0.25)\n}\n")
+            .contains(&"non-finite")
+    );
+}
+
+/// Codex on #75: the timing report looked for under CARGO_TARGET_DIR or
+/// ./target; optional dependencies nobody turns on counted as users.
+#[test]
+fn cargo_guess_target_dir_and_optional() {
+    pair(
+        "cargo-guess",
+        r#"fn report(root: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root.join("target"))
+}"#,
+        r#"fn report(meta: &Value) -> PathBuf {
+    PathBuf::from(meta["target_directory"].as_str().unwrap_or("target"))
+}"#,
+    );
+    pair(
+        "cargo-guess",
+        r#"fn users(p: &Value, out: &mut Vec<String>) {
+    for d in p["dependencies"].as_array().into_iter().flatten() {
+        if d["uses_default_features"].as_bool() == Some(true) {
+            out.push(d["name"].to_string());
+        }
+    }
+}"#,
+        r#"fn users(p: &Value, out: &mut Vec<String>) {
+    for d in p["dependencies"].as_array().into_iter().flatten() {
+        if d["optional"].as_bool() == Some(true) {
+            continue;
+        }
+        if d["uses_default_features"].as_bool() == Some(true) {
+            out.push(d["name"].to_string());
+        }
+    }
+}"#,
+    );
+    // our own setting of the variable for a child is not a guess
+    assert!(!kinds(
+        "fn run(c: &mut Command, d: &Path) {\n    c.env(\"CARGO_TARGET_DIR\", d);\n}\n"
+    )
+    .contains(&"cargo-guess"));
+}
+
+/// What replay on #65/#72 taught: a percentage bounded on both sides with
+/// NaN named lets nothing infinite through; the kill of a file that runs a
+/// systemd service is where the unit is left running; a bare comparison is
+/// wrong even when the same function matches the wrapped form elsewhere.
+#[test]
+fn new_kinds_after_replay() {
+    let k = kinds("fn check(p: f64) -> Result<(), String> {\n    if p.is_nan() || p <= 0.0 || p >= 100.0 {\n        return Err(\"0..100\".into());\n    }\n    Ok(())\n}\n");
+    assert!(!k.contains(&"non-finite"), "{k:?}");
+    let text = r#"fn prefix(env: &[(String, String)]) -> Vec<String> {
+    let mut a: Vec<String> = ["systemd-run", "--user", "--wait"].map(String::from).to_vec();
+    for (k, v) in env {
+        a.push(format!("--setenv={k}={v}"));
+    }
+    a.push("--".into());
+    a
+}
+fn stop(pid: i32) {
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+}"#;
+    let kill: BTreeSet<usize> = [10].into();
+    let found: Vec<&str> = review_file("src/x.rs", text, &kill)
+        .into_iter()
+        .map(|f| f.kind)
+        .collect();
+    assert!(found.contains(&"systemd-service"), "{found:?}");
+    let k = kinds(
+        r#"fn base(s: &Site) -> &str {
+    s.api.rsplit_once("(library: ").map_or(s.api.as_str(), |(_, b)| b)
+}
+fn need(s: &Site) -> bool {
+    let sm = s.api.contains("(library: SM.send");
+    sm || s.api == "Location"
+}"#,
+    );
+    assert!(k.contains(&"wrapped-label"), "{k:?}");
+}

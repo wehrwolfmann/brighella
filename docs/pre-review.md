@@ -59,6 +59,10 @@ after `—`, `--`, ` - ` or `:`; an allow without a reason silences nothing.
 | `process-per-item` | a process (`Command::new`, or a function of the file that starts one, `git(`, `self.run(`, `gi.pushed(`) inside a loop that fills a list which is truncated, drained, retained or `.iter().take(…)` after the loop | #74 |
 | `symlink-walk` | in a tree walk (`read_dir` with a stack, a queue or recursion): `is_symlink()` followed by a bare `continue`; or `read_dir(` in a walk that never says `symlink`/`file_type()` (`is_dir()` follows links) | #65 ×3 |
 | `one-axis` | in a function that names both axes (x/left/right and y/top/bottom), a condition comparing only one axis: a containment test (`y >= ay && y + h <= ay + ah`) with no comparison of the other axis within three lines, or a block (`if let Some((top, bottom)) = port { … }`) all of whose comparisons are on one axis | #70 ×2 |
+| `wrapped-label` | in a file that unwraps a field somewhere (`s.api.rsplit_once("(library: ")`), a comparison of that field with a bare string (`s.api == "Location"`, `s.api.starts_with("Siemens ")`) — unless the line also matches the wrapped form or its function unwraps first | #72 ×2 |
+| `systemd-service` | a `"systemd-run"` without `--scope` in a function that runs a caller's command (`"--"`): with no environment forwarded (`env::vars`, `--setenv=NAME`, `-E`), or in a file that kills or times out a process and never stops the unit (`systemctl … stop/kill`, `RuntimeMaxSec`) | #65 ×2 |
+| `non-finite` | a check that turns a value away (`Err(` within three lines) comparing a float with a float literal or `is_nan()` and never `is_finite()`/`try_from_secs_f64`; `Duration::from_secs_f64(x)` of a non-literal in a file that never checks a float is finite | #65 |
+| `cargo-guess` | `var("CARGO_TARGET_DIR")` in a file that never asks `cargo metadata`'s `target_directory` nor handles `--target-dir`; `["uses_default_features"]` of a `cargo metadata` dependency read in a function that never says `optional` | #75 ×2 |
 
 ## Holding the rules to Codex's past: `--replay`
 
@@ -122,6 +126,50 @@ file that fetches `origin` itself; a process per item only when the list the
 loop fills is cut; one axis only with core words of both axes in the
 function, closure parameters and sizes left out, and the same area's other
 axis checked anywhere in the function counts.
+
+### The candidates of `codex-learn` (26.12.2026)
+
+`codex-learn` proposed five new kinds from the notes no kind took. Each was
+held to its real notes and diffs (#65, #69, #72, #75):
+
+| candidate | a rule? | replay (#65, #69, #72, #75) | history (#50–#74, 30 + 30 commits) |
+|---|---|---|---|
+| a `Lib_*` wrapper not unwrapped (#72 ×3) | **yes**, `wrapped-label` | both notes it is for (risk.rs 550, 613) caught; on an earlier commit it fired at the same bare comparisons before Codex named them (counted by place under three other notes of risk.rs 530/538) | 1, real: `s.api.starts_with("Connector.")` in `jar_info/risk.rs` on main misses a `Lib_*` wrapper of `Connector.open` |
+| the first match instead of all (#72, #75) | no — see below | — | — |
+| systemd-run's environment and stop (#65 ×2) | **yes**, `systemd-service` | both caught (faults.rs 1086 at the `systemd-run` line, 640 at the kill); 2 more, the same two lines in an earlier commit; by place also under two other notes of the same long function | 0 (Rexon's and our own `systemd-run` are `--scope`) |
+| edge values of a parse (#65, #69) | **in part**, `non-finite`: only `inf`/NaN | faults.rs 222 caught; a percentage bounded on both sides with `is_nan()` stays quiet (it fired before that was taught) | 0 |
+| Cargo semantics (#75 ×3) | **in part**, `cargo-guess`: the target directory, optional entries | deps_diet.rs 1413 and 539 caught; 978 and 1075 not | 1, doubtful: Arlecchino's `affected_tests.rs` keeps its cache under CARGO_TARGET_DIR or `./target` (a cache works anywhere, and its place is documented) |
+
+All in all, replay caught 7 of the 7 notes the four kinds are for, plus the
+same lines in an earlier commit; history gave 2 findings, 1 real.
+
+What of the candidates is **not** a rule, and why:
+
+* **The first match instead of all** (CBS schemes and switch targets in #72,
+  the first lock edge in #75) is not one mistake but three: an unrelated
+  `cbs://` site found anywhere in the jar suppressing a send's permission
+  is evidence taken from too wide a scope, the switch opcodes left out of a
+  `match` are a case missing from a list of bytecodes, and only the lock edge
+  looked up by package name (`.find(|&j| pkgs[j].name == d.package)`, two
+  aliases of one package) is a first match. A rule on `.find(`/`.position(`
+  with `==` would have fired 30 times on the lines added since #50 (104
+  `.find(` in all) for this one real case; whether a key is unique is a
+  matter of the data, not of the look.
+* **Leading zeros** (#69, `007` taken by the whole-number fast path before
+  the exclusion of zero-padded codes in `not_a_count`) and **a line cut
+  before it is matched** (#65, `last_line` shortens to 120 characters and
+  the error pattern is matched on what is left) are an early return that
+  skips a rule kept in another function, and a display helper used as data
+  in a third: both need to know what the helpers mean. Only the infinite
+  part of «edge values of a parse» has a look, and is `non-finite`.
+* **Cargo semantics** beyond the two looks of `cargo-guess`: a dependency
+  used by `build.rs` and also by `tests/`/`benches/` (#75 «Avoid
+  recommending a move…») is a rule of Cargo's targets written as an `if`
+  over our own flags, and the alias-to-edge match is the lock-edge case
+  above.
+* **systemd-run's stop** is caught at the kill and at the `systemd-run`
+  line, but a unit stopped in another file (a shared helper) is not seen:
+  then `allow systemd-service` with the reason.
 
 ## What stays with Codex
 
