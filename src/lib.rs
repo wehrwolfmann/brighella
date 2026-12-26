@@ -30,6 +30,7 @@ pub mod agents;
 pub mod app;
 pub mod autoplay;
 pub mod ci_lint;
+pub mod codex_learn;
 pub mod codex_review;
 pub mod commands;
 pub mod desktop_entry;

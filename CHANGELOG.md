@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Added — `pre-review` learns eight kinds of mistakes Codex found in our
+  pull requests on 25–26.12 (#65–#74): `swallowed-failure` (a failed read
+  or process quietly becomes «nothing»), `pipe-wait` (a child's piped
+  output read only after waiting for it), `silent-cap` (a list cut before
+  it is sorted, or with nothing saying how many were left out),
+  `stale-output` (a run's result file read with nothing telling the run
+  renewed it), `origin-only` (`origin` taken for every remote, a remote
+  name cut at `/`), `process-per-item` (a process per item before the list
+  is cut), `symlink-walk` (a tree walk that skips a symlink or follows links
+  without a word), `one-axis` (a rectangle held to its area on one axis).
+  docs/pre-review.md tells what each catches and how they did on history.
+- Added — `codex-learn`: Codex's review notes in our repositories sorted
+  into the kinds of `pre-review` by word rules — how many per kind, which
+  came back after a merge, which `pre-review` should have caught, and the
+  notes no kind takes (candidates for new kinds). docs/codex-learn.md.
+
 - Fixed — what was left after the reviews of #58–#63:
   - `inbox`: check runs that are queued or in progress are "CI still
     running", not a clean PR; a PR whose `mergeable` is still null is read

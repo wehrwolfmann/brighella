@@ -772,3 +772,465 @@ fn a_raw_string_with_diff_headers_in_it_does_not_move_the_findings() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// ---------------------------------------------- the kinds of #65–#74
+
+/// Codex on #65: an unreadable folder left out of the snapshot, git's
+/// failure read as empty output.
+#[test]
+fn swallowed_failure_let_else_if_let_and_defaults() {
+    pair(
+        "swallowed-failure",
+        r#"fn snapshot(root: &Path, stack: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) {
+    while let Some(rel) = stack.pop() {
+        let Ok(rd) = fs::read_dir(root.join(&rel)) else {
+            continue;
+        };
+        out.extend(rd.flatten().map(|e| e.path()));
+    }
+}"#,
+        r#"fn snapshot(root: &Path, stack: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    while let Some(rel) = stack.pop() {
+        let Ok(rd) = fs::read_dir(root.join(&rel)) else {
+            return Err(format!("{}: cannot be read", rel.display()));
+        };
+        out.extend(rd.flatten().map(|e| e.path()));
+    }
+    Ok(())
+}"#,
+    );
+    pair(
+        "swallowed-failure",
+        r#"fn take(p: &Path, stack: &mut Vec<PathBuf>) {
+    if let Ok(rd) = fs::read_dir(p) {
+        stack.extend(rd.flatten().map(|e| e.path()));
+    }
+    stack.push(p.into());
+}"#,
+        r#"fn take(p: &Path, stack: &mut Vec<PathBuf>) -> Result<(), String> {
+    if let Ok(rd) = fs::read_dir(p) {
+        stack.extend(rd.flatten().map(|e| e.path()));
+    } else {
+        return Err("cannot list".into());
+    }
+    Ok(())
+}"#,
+    );
+    pair(
+        "swallowed-failure",
+        r#"fn git_state(dir: &Path) -> String {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}"#,
+        r#"fn git_state(dir: &Path) -> Result<String, String> {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}"#,
+    );
+    // a wrapper of ours that starts git counts as a process
+    assert!(kinds(
+        r#"fn run(a: &[&str]) -> Result<String, String> {
+    let o = Command::new("git").args(a).output().map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+fn log() -> String {
+    run(&["log"]).unwrap_or_default()
+}"#
+    )
+    .contains(&"swallowed-failure"));
+    // a parse that may fail is no read: skipping a line that is not a number is fine
+    assert!(!kinds(
+        r#"fn nums(t: &str) -> Vec<u32> {
+    let mut v = Vec::new();
+    for l in t.lines() {
+        let Ok(n) = l.parse::<u32>() else { continue };
+        v.push(n);
+    }
+    v
+}"#
+    )
+    .contains(&"swallowed-failure"));
+}
+
+/// Codex on #69: the pipe read only after the child exits.
+#[test]
+fn pipe_wait_reads_after_the_loop() {
+    pair(
+        "pipe-wait",
+        r#"fn command_output(argv: &[String]) -> Result<String, String> {
+    let mut child = Command::new(&argv[0])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let mut out = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}"#,
+        r#"fn command_output(argv: &[String]) -> Result<String, String> {
+    let mut child = Command::new(&argv[0])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut so = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut b = String::new();
+        so.read_to_string(&mut b).map(|_| b)
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    reader.join().unwrap().map_err(|e| e.to_string())
+}"#,
+    );
+    // waiting after a kill is no deadlock
+    assert!(!kinds(
+        r#"fn stop(argv: &[String]) {
+    let mut child = Command::new(&argv[0]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut so = child.stdout.take().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+}"#
+    )
+    .contains(&"pipe-wait"));
+}
+
+/// Codex on #68: thirty commits kept before the related ones were put first.
+#[test]
+fn silent_cap_before_sorting_or_unsaid() {
+    pair(
+        "silent-cap",
+        r#"fn commits(all: Vec<Commit>, terms: &[String]) -> Vec<Commit> {
+    let mut v: Vec<Commit> = all.into_iter().take(LIST_MAX).collect();
+    v.sort_by_key(|c| !c.related(terms));
+    v
+}"#,
+        r#"fn commits(all: Vec<Commit>, terms: &[String]) -> (Vec<Commit>, usize) {
+    let mut v = all;
+    v.sort_by_key(|c| !c.related(terms));
+    let omitted = v.len().saturating_sub(LIST_MAX);
+    v.truncate(LIST_MAX);
+    (v, omitted)
+}"#,
+    );
+    pair(
+        "silent-cap",
+        r#"fn hits(mut v: Vec<String>) -> Vec<String> {
+    v.truncate(20);
+    v
+}"#,
+        r#"fn hits(mut v: Vec<String>) -> (usize, Vec<String>) {
+    let total = v.len();
+    v.truncate(20);
+    (total, v)
+}"#,
+    );
+    // a shortened line of text is not a list
+    assert!(
+        !kinds("fn short(t: &str) -> String {\n    t.chars().take(80).collect()\n}\n")
+            .contains(&"silent-cap")
+    );
+}
+
+/// Codex on #68: a run that exits 0 without writing the summary.
+#[test]
+fn stale_output_after_a_run() {
+    pair(
+        "stale-output",
+        r#"fn run_and_read(argv: &[String], summary: &Path) -> Result<String, String> {
+    let st = Command::new(&argv[0]).args(&argv[1..]).status().map_err(|e| e.to_string())?;
+    if !st.success() {
+        return Err("failed".into());
+    }
+    std::fs::read_to_string(summary).map_err(|e| e.to_string())
+}"#,
+        r#"fn run_and_read(argv: &[String], summary: &Path) -> Result<String, String> {
+    let _ = std::fs::remove_file(summary);
+    let st = Command::new(&argv[0]).args(&argv[1..]).status().map_err(|e| e.to_string())?;
+    if !st.success() {
+        return Err("failed".into());
+    }
+    std::fs::read_to_string(summary).map_err(|e| e.to_string())
+}"#,
+    );
+    // freshness weighed only on the failure path
+    assert!(kinds(
+        r#"fn go(argv: &[String], path: &Path) -> String {
+    let before = mtime(path);
+    let res = run_in(argv);
+    let fresh = mtime(path).is_some_and(|m| before != Some(m));
+    match res {
+        Ok(()) => "ran".into(),
+        Err(e) if fresh => format!("ran, {e}"),
+        Err(e) => format!("{e}"),
+    }
+}"#
+    )
+    .contains(&"stale-output"));
+}
+
+/// Codex on #68 and #74: a branch looked for on `origin` only, then a
+/// remote name cut at its first '/'.
+#[test]
+fn origin_only_refs_and_splitn() {
+    pair(
+        "origin-only",
+        r#"fn branch(g: &Git, name: &str) -> bool {
+    g.has(&format!("refs/remotes/origin/{name}"))
+}"#,
+        r#"fn branch(g: &Git, name: &str) -> bool {
+    g.remotes().iter().any(|r| g.has(&format!("refs/remotes/{r}/{name}")))
+}"#,
+    );
+    pair(
+        "origin-only",
+        r#"fn on_remote(refs: &str, name: &str) -> bool {
+    refs.lines().any(|r| {
+        // refs/remotes/<remote>/<branch>
+        r.splitn(4, '/').nth(3) == Some(name)
+    })
+}"#,
+        r#"fn on_remote(refs: &str, remotes: &[String], name: &str) -> bool {
+    refs.lines().any(|r| {
+        remotes.iter().any(|m| r.strip_prefix("refs/remotes/").and_then(|x| x.strip_prefix(m.as_str())) == Some(name))
+    })
+}"#,
+    );
+    // our own command line's default is a default, not an assumption
+    assert!(!kinds(
+        "fn main() {\n    let mut base = \"origin/main\".to_string();\n    let _ = &mut base;\n}\n"
+    )
+    .contains(&"origin-only"));
+}
+
+/// Codex on #74: `git branch -r --contains` for every commit, then the
+/// list cut to thirty.
+#[test]
+fn process_per_item_before_the_cut() {
+    pair(
+        "process-per-item",
+        r#"fn pushed(h: &str) -> bool {
+    Command::new("git").args(["branch", "-r", "--contains", h]).status().is_ok()
+}
+fn commits(all: Vec<String>) -> Vec<(String, bool)> {
+    let mut v = Vec::new();
+    for h in all {
+        let p = pushed(&h);
+        v.push((h, p));
+    }
+    v.truncate(30);
+    v
+}"#,
+        r#"fn pushed(h: &str) -> bool {
+    Command::new("git").args(["branch", "-r", "--contains", h]).status().is_ok()
+}
+fn commits(mut all: Vec<String>) -> Vec<(String, bool)> {
+    all.truncate(30);
+    let mut v = Vec::new();
+    for h in all {
+        let p = pushed(&h);
+        v.push((h, p));
+    }
+    v
+}"#,
+    );
+}
+
+/// Codex on #65: a symlink in the read-only tree skipped, its target left
+/// writable.
+#[test]
+fn symlink_walk_skipped_or_unnamed() {
+    pair(
+        "symlink-walk",
+        r#"fn take_write(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut saved = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let m = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+        if m.file_type().is_symlink() {
+            continue;
+        }
+        if m.is_dir() {
+            for e in fs::read_dir(&p).map_err(|e| e.to_string())? {
+                stack.push(e.map_err(|e| e.to_string())?.path());
+            }
+        }
+        saved.push(p);
+    }
+    Ok(saved)
+}"#,
+        r#"fn take_write(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut saved = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let m = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+        if m.file_type().is_symlink() {
+            return Err(format!("{}: a symlink; read-only cannot cover it", p.display()));
+        }
+        if m.is_dir() {
+            for e in fs::read_dir(&p).map_err(|e| e.to_string())? {
+                stack.push(e.map_err(|e| e.to_string())?.path());
+            }
+        }
+        saved.push(p);
+    }
+    Ok(saved)
+}"#,
+    );
+    pair(
+        "symlink-walk",
+        r#"fn files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let p = e?.path();
+        if p.is_dir() {
+            files(&p, out)?;
+        } else {
+            out.push(p);
+        }
+    }
+    Ok(())
+}"#,
+        r#"fn files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let t = e.file_type()?;
+        if t.is_dir() {
+            files(&e.path(), out)?;
+        } else if t.is_file() {
+            out.push(e.path());
+        }
+    }
+    Ok(())
+}"#,
+    );
+}
+
+/// Codex on #70: clipped by the scroll area checked top and bottom only.
+#[test]
+fn one_axis_rectangles() {
+    pair(
+        "one-axis",
+        r#"fn hidden(x: i32, y: i32, w: i32, h: i32, port: Option<(i32, i32)>) -> bool {
+    if let Some((top, bottom)) = port {
+        if y + h <= top {
+            return true;
+        }
+        if y >= bottom {
+            return true;
+        }
+    }
+    false
+}"#,
+        r#"fn hidden(x: i32, y: i32, w: i32, h: i32, port: Option<(i32, i32, i32, i32)>) -> bool {
+    if let Some((left, top, right, bottom)) = port {
+        if y + h <= top || y >= bottom {
+            return true;
+        }
+        if x + w <= left || x >= right {
+            return true;
+        }
+    }
+    false
+}"#,
+    );
+    pair(
+        "one-axis",
+        r#"fn clips(x: i32, y: i32, w: i32, h: i32, a: (i32, i32, i32, i32)) -> bool {
+    let (ax, ay, aw, ah) = a;
+    if y >= ay && y + h <= ay + ah {
+        return false;
+    }
+    let left = ax.max(0);
+    let right = (ax + aw).max(0);
+    let top = ay;
+    let bottom = ay + ah;
+    if bottom - top > 0 && right - left > 0 {
+        return true;
+    }
+    false
+}"#,
+        r#"fn clips(x: i32, y: i32, w: i32, h: i32, a: (i32, i32, i32, i32)) -> bool {
+    let (ax, ay, aw, ah) = a;
+    if y >= ay && y + h <= ay + ah && x >= ax && x + w <= ax + aw {
+        return false;
+    }
+    true
+}"#,
+    );
+    // the area held on x in a block of its own (#70's fix): both axes are checked
+    assert!(!kinds(
+        r#"fn hidden(x: i32, y: i32, w: i32, h: i32, f: &F) -> bool {
+    if let Some((top, bottom)) = f.port {
+        if y + h <= top {
+            return true;
+        }
+    }
+    if let Some((left, right)) = f.port_x {
+        if x + w <= left {
+            return true;
+        }
+    }
+    false
+}"#
+    )
+    .contains(&"one-axis"));
+    // a scroll offset is one axis by nature: no rectangle in sight
+    assert!(!kinds("fn down(y: i32, top: i32) -> bool {\n    if y > top {\n        return true;\n    }\n    false\n}\n").contains(&"one-axis"));
+}
+
+/// Codex on #74: the cut was the added line; the loop of `git` processes
+/// above it was already there. Only the cut line is new here.
+#[test]
+fn process_per_item_seen_from_the_cut() {
+    let text = r#"fn pushed(h: &str) -> bool {
+    Command::new("git").args(["branch", "-r", "--contains", h]).status().is_ok()
+}
+fn commits(all: Vec<String>) -> Vec<(String, bool)> {
+    let mut v = Vec::new();
+    for h in all {
+        let p = pushed(&h);
+        v.push((h, p));
+    }
+    v.sort();
+    v.truncate(30);
+    v
+}"#;
+    let cut: BTreeSet<usize> = [11].into();
+    let found: Vec<&str> = review_file("src/x.rs", text, &cut)
+        .into_iter()
+        .map(|f| f.kind)
+        .collect();
+    assert!(found.contains(&"process-per-item"), "{found:?}");
+}
+
+/// #74's own fix: every remote listed by for-each-ref, then cut at '/'.
+#[test]
+fn origin_only_splitn_even_when_all_remotes_are_listed() {
+    let k = kinds(
+        r#"fn on_remote(g: &Git, name: &str) -> bool {
+    g.run(&["for-each-ref", "--format=%(refname)", "refs/remotes/"])
+        .map(|o| o.lines().any(|r| r.splitn(4, '/').nth(3) == Some(name)))
+        .unwrap_or(false)
+}"#,
+    );
+    assert!(k.contains(&"origin-only"), "{k:?}");
+}

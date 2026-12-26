@@ -31,6 +31,14 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "overwrite-key", what: "insert into a map in a loop, the old value thrown away: two different things with the same key, the later wins silently", example: "#60 src/path_robust.rs «Keep the workspace package in each test key»" },
     Kind { id: "shell-quote", what: "a value goes into a generated shell script by format! in hand-made '…' quotes or none at all", example: "path-robust on main: fake scripts in j2me_parity, land, notifications, upstream_status, weblate_watch tests; vm_stand.rs has shell_quote" },
     Kind { id: "guessed-parse", what: "another program's output is cut by a guess (a marker prefix, the last ' (') where the content can hold the same", example: "#58 src/land/resolve.rs «Match the actual conflict delimiter»; #60 path_robust.rs test-line parsing" },
+    Kind { id: "swallowed-failure", what: "a failed read or process quietly becomes «nothing» (let Ok(..) else { continue }, if let Ok(..) with no else, unwrap_or_default on a process's result)", example: "#65 src/faults.rs «Fail closed when snapshot traversal cannot read a directory», «Treat failed Git state reads as an error»; #68 reply_facts.rs" },
+    Kind { id: "pipe-wait", what: "a child with piped stdout/stderr is waited for (try_wait/wait) before anything reads the pipe", example: "#69 src/live_numbers.rs «Drain command output while the process is running»" },
+    Kind { id: "silent-cap", what: "a list cut with .take(N)/.truncate(N) before it is sorted by importance, or with nothing saying how many were left out", example: "#68 src/reply_facts.rs «Report when the commit list was capped»" },
+    Kind { id: "stale-output", what: "a program's result file read after the run with nothing telling this run renewed it", example: "#68 src/reply_facts.rs «Reject a successful run that leaves the summary untouched»; #75 deps_diet.rs" },
+    Kind { id: "origin-only", what: "`origin` taken for every remote (refs/remotes/origin/, \"origin/…\") or a ref cut at '/' as if a remote's name were one word", example: "#68 src/reply_facts.rs «Check all remotes when resolving a branch»; #74 «Match the complete remote prefix»" },
+    Kind { id: "process-per-item", what: "a process started for every item of a loop whose list is cut or filtered afterwards", example: "#74 src/reply_facts.rs «Defer push checks until after truncation»" },
+    Kind { id: "symlink-walk", what: "a tree walk that skips a symlink with `continue`, or follows links with no word about them", example: "#65 src/faults.rs «Reject symlinked read-only targets», «Reject descendant symlinks in read-only targets»" },
+    Kind { id: "one-axis", what: "a rectangle checked against its area on one axis only (top/bottom without left/right, or the other way)", example: "#70 src/in_sight.rs «Check horizontal clipping within the scroll area»; src/robot.rs" },
 ];
 
 pub fn kind(id: &str) -> Option<&'static Kind> {
@@ -57,12 +65,14 @@ pub struct Source {
     pub loops: Vec<(usize, usize)>,
     pub tests: Vec<(usize, usize)>,
     pub test_file: bool,
+    /// This file's functions that start a process (see `more::process_fns`).
+    pub procs: std::collections::BTreeSet<String>,
 }
 
 impl Source {
     pub fn new(path: &str, text: &str) -> Source {
         let lx = lex(text);
-        Source {
+        let mut s = Source {
             path: path.to_string(),
             fns: fn_spans(&lx.code),
             loops: loop_spans(&lx.code),
@@ -71,7 +81,10 @@ impl Source {
                 || path.contains("/tests/")
                 || path.ends_with("/tests.rs"),
             lx,
-        }
+            procs: Default::default(),
+        };
+        s.procs = super::more::process_fns(&s);
+        s
     }
 
     /// The innermost function around 0-based line `l`, if there is one.
@@ -447,6 +460,8 @@ pub fn check_line(src: &Source, l: usize) -> Vec<Finding> {
             }
         }
     }
+
+    out.extend(super::more::check(src, l));
 
     // guessed-parse
     if MARKER_PREFIX.is_match(cl) {

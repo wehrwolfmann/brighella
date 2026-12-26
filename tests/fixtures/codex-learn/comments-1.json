@@ -1,0 +1,1302 @@
+[
+  {
+    "id": 5050966977,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/34",
+    "path": "src/j2me_suite.rs",
+    "line": null,
+    "original_line": 1439,
+    "created_at": "2026-12-24T23:28:35Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Bind resumed results to the current run inputs**\n\nWhen `resume = true` and a variant config, jar contents, `decompile_args`, or the Arlecchino binary changes between runs, this reuses any old `{stem}.log` containing a `RESULT` without checking that it came from the current inputs. The suite can then compare stale scores and miss a regression; only resume logs whose recorded inputs match the current run.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5050966982,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/34",
+    "path": "src/j2me_suite.rs",
+    "line": null,
+    "original_line": 1424,
+    "created_at": "2026-12-24T23:28:36Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Give same-named jars distinct result keys**\n\nIf `jars` contains different files with the same basename, such as `a/field.jar` and `b/field.jar`, both runs use the same output directory, log path, and map key. The later result overwrites the earlier one, and both report rows then show that same score, so the comparison silently omits one jar and can hide a regression. Use a unique key derived from each jar path.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051165905,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/35",
+    "path": "src/name_grade.rs",
+    "line": 3478,
+    "original_line": 3479,
+    "created_at": "2026-12-25T00:06:50Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Keep the --tag value out of positional confidence parsing**\n\nWhen callers use the documented `twin-map TSV BASE.map OUT.map --tag T` form without the optional confidence, `plain` still contains `T`, so this selects it as `lv`; `twin_map` then rejects it as an unknown confidence instead of using the documented `medium` default. Parse `--tag` and its value separately, or only accept an actual fourth positional argument.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051209216,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/36",
+    "path": "src/j2me_parity.rs",
+    "line": 108,
+    "original_line": 106,
+    "created_at": "2026-12-25T00:15:46Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Resolve case path placeholders before changing cwd**\n\nWhen `--out` or `golden` is a relative path, these placeholders remain relative even though `run_split` launches the command with the case directory as its cwd. The documented `{out}` and `{golden}` arguments are then resolved from inside that directory, so tools can write to the wrong nested path or fail to find golden inputs. Make the paths absolute before substituting them.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051209220,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/36",
+    "path": "src/j2me_parity.rs",
+    "line": 381,
+    "original_line": 333,
+    "created_at": "2026-12-25T00:15:46Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Preserve integer precision in numeric comparisons**\n\nWhen `compare = \"numbers\"` is used for integers above 2^53, parsing the decimal token as `f64` can round distinct values to the same number; with the default zero tolerance, `compare_bytes` then accepts the changed output. Use a lossless representation for integer tokens so parity checks catch these differences.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051234376,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/37",
+    "path": "src/upstream_status.rs",
+    "line": null,
+    "original_line": 829,
+    "created_at": "2026-12-25T00:20:57Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Page GitHub search results past the fixed cutoff**\n\nWhen a search has more than 300 matching items, this loop returns success after page 15 even if `hasNextPage` is still true. The source is then treated as complete and its checked timestamp advances, so an omitted item closed in that interval can fall behind the next search window and never be reported; continue paging or mark the source as incomplete.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051234380,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/37",
+    "path": "src/upstream_status.rs",
+    "line": null,
+    "original_line": 1011,
+    "created_at": "2026-12-25T00:20:57Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Paginate GitLab merge-request results**\n\nFor a host with more than 100 created merge requests, or more than 100 closed/updated since the previous run, these `per_page=100` requests only collect the first page. The responses are accepted as complete and the source's checked timestamp advances, silently omitting items; a closed MR beyond the cutoff can then be missed permanently. Consume all pages or report the source as incomplete.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051234387,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/37",
+    "path": "src/upstream_status.rs",
+    "line": 858,
+    "original_line": 691,
+    "created_at": "2026-12-25T00:20:57Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Read enough comment history to detect intervening replies**\n\nIf an item receives more than 10 comments after the previous run, a human reply can fall outside this window while the newest comments are from bots or other users; classification then sees no human answer and can report the item unchanged. The same limit applies to issue comments and PR reviews, and the collected total count is not used to detect truncation. Page back to the saved activity cursor or mark truncated history for a look.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051292592,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/38",
+    "path": "src/upstream_main.rs",
+    "line": null,
+    "original_line": 698,
+    "created_at": "2026-12-25T00:32:03Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Preserve the hostname for GitHub Enterprise**\n\nWhen `repo` points to a GitHub Enterprise host and `forge = \"github\"`, this branch discards the host, so `forge_for` constructs a client that calls `gh api repos/...` without `--hostname`. The [`gh api` manual](https://cli.github.com/manual/gh_api) says the hostname defaults to `github.com`; unless the caller sets `GH_HOST`, these checks query public GitHub instead of the configured enterprise repository.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051292600,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/38",
+    "path": "src/upstream_main.rs",
+    "line": null,
+    "original_line": 1285,
+    "created_at": "2026-12-25T00:32:03Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Resolve relative local remotes before cloning**\n\nFor a supported local repo such as `repo = \"./other-project\"`, light checks resolve the path from Brighella's working directory, but this leaves it unchanged as the build clone's remote. Git then resolves that relative remote from `<work_dir>/<check-name>`, so the build fetch fails instead of checking the configured repository.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051292604,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/38",
+    "path": "src/upstream_main.rs",
+    "line": null,
+    "original_line": 893,
+    "created_at": "2026-12-25T00:32:03Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Keep pipe draining under the command timeout**\n\nIf a command exits after starting a background child that inherits stdout or stderr (for example, `sh -c 'sleep 30 & exit'`), the child process is reaped and the timeout loop ends, but these joins wait for the descendant to close its pipes. The CLI can therefore hang past `timeout` without killing the process group.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051292608,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/38",
+    "path": "src/upstream_main.rs",
+    "line": null,
+    "original_line": 1210,
+    "created_at": "2026-12-25T00:32:03Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Fail builds when the branch moved after resolution**\n\nIf the upstream branch advances after `resolve` but before `fetch_clone`, light checks use the recorded `sha` while the build runs at the newer `head`. This code only records a warning suffix, which is added on failure; a successful build or verify still reports `ok`, even if the new head no longer satisfies the light checks. Pin the build to `sha` or make the mismatch visible as a non-ok result.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051292615,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/38",
+    "path": "src/upstream_main.rs",
+    "line": 1016,
+    "original_line": 963,
+    "created_at": "2026-12-25T00:32:03Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Treat a skipped-only check as unverified**\n\nWhen a check contains only `[check.build]` and builds are disabled, `run_check` adds a `Skipped` item with no controls. This fallback ignores skipped items and reports the check as `ok`, so the command exits successfully without running the check's only criterion.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051292621,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/38",
+    "path": "src/upstream_main.rs",
+    "line": 168,
+    "original_line": 168,
+    "created_at": "2026-12-25T00:32:03Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Reject configs with no checks**\n\nAn empty TOML file or one with no `[[check]]` entries is accepted; `main` then reports zero checks and `exit_code([])` returns 0. If a checks file is accidentally emptied, CI treats it as successful, so parsing should reject a configuration with no checks.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051327691,
+    "user": {
+      "login": "wehrwolfmann"
+    },
+    "in_reply_to_id": 5051209216,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/36",
+    "path": "src/j2me_parity.rs",
+    "line": 108,
+    "original_line": 106,
+    "created_at": "2026-12-25T00:39:27Z",
+    "body": "Fixed in 74baecf: `{out}` and `{golden}` are made absolute (from the current folder) before substitution, so a relative `--out` or `golden` no longer resolves inside the case folder. Test: `a_relative_out_and_golden_point_where_they_say` (fails without the fix)."
+  },
+  {
+    "id": 5051327846,
+    "user": {
+      "login": "wehrwolfmann"
+    },
+    "in_reply_to_id": 5051209220,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/36",
+    "path": "src/j2me_parity.rs",
+    "line": 381,
+    "original_line": 333,
+    "created_at": "2026-12-25T00:39:29Z",
+    "body": "Fixed in 74baecf: integer tokens (decimal or `0x` hex) are now compared without loss — as i128, or as normalised digits beyond that; f64 is used only for fractional tokens. Test: `integers_past_2_53_are_compared_without_loss` (2^53+1 vs 2^53 at tolerance 0 now fails; fails without the fix)."
+  },
+  {
+    "id": 5051358806,
+    "user": {
+      "login": "wehrwolfmann"
+    },
+    "in_reply_to_id": 5051234376,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/37",
+    "path": "src/upstream_status.rs",
+    "line": null,
+    "original_line": 829,
+    "created_at": "2026-12-25T00:45:06Z",
+    "body": "Fixed in b0359f0: the search now reads up to 50 pages of 20 (the 1000 results GitHub search gives at most). If pages are still left over, the source counts as incomplete: its time stamp stays where it was and its old records are kept. Test: `a_github_search_that_does_not_end_is_not_complete`."
+  },
+  {
+    "id": 5051359112,
+    "user": {
+      "login": "wehrwolfmann"
+    },
+    "in_reply_to_id": 5051234380,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/37",
+    "path": "src/upstream_status.rs",
+    "line": null,
+    "original_line": 1011,
+    "created_at": "2026-12-25T00:45:09Z",
+    "body": "Fixed in b0359f0: both GitLab lists (open MRs, and MRs updated since the last look) are read page by page (`page=1, 2, …`, up to 20 pages of 100). An error, or pages left over, marks the source incomplete the same way. Test: `gitlab_lists_are_read_page_by_page`."
+  },
+  {
+    "id": 5051359309,
+    "user": {
+      "login": "wehrwolfmann"
+    },
+    "in_reply_to_id": 5051234387,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/37",
+    "path": "src/upstream_status.rs",
+    "line": 858,
+    "original_line": 691,
+    "created_at": "2026-12-25T00:45:11Z",
+    "body": "Fixed in b0359f0: when the comment, review or note window is cut (totalCount is larger than what was read) and it starts after the newest activity seen last time, the item goes to \"needs a look\" with \"history truncated (comments: the newest 10 of N read)\", never \"unchanged\". Test: `a_cut_comment_history_is_never_unchanged`."
+  },
+  {
+    "id": 5051404320,
+    "user": {
+      "login": "wehrwolfmann"
+    },
+    "in_reply_to_id": 5051292592,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/38",
+    "path": "src/upstream_main.rs",
+    "line": null,
+    "original_line": 698,
+    "created_at": "2026-12-25T00:54:00Z",
+    "body": "Fixed in ed4b4d1: `classify_repo` keeps the host, and a GitHub check on a host other than github.com runs `gh api --hostname HOST`. Test: `a_github_enterprise_host_is_kept`."
+  },
+  {
+    "id": 5051637986,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/39",
+    "path": "src/agents.rs",
+    "line": null,
+    "original_line": 882,
+    "created_at": "2026-12-25T01:38:10Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Avoid treating an unknown base as zero**\n\nWhen the configured base cannot be resolved for a worktree, `inspect` leaves `ahead` as `None` (the AHEAD column shows `?`), but this coerces it to zero. Once the checkout has no file changes and is older than `idle_minutes`, `state_of` reports `Clean` even though it cannot establish that the worktree has nothing on top of its base. Keep unknown ahead status distinguishable from clean so an unfetched or divergent worktree is not reported as finished.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051690149,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/40",
+    "path": "src/jar_info.rs",
+    "line": null,
+    "original_line": 1157,
+    "created_at": "2026-12-25T01:49:04Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Treat a bare filename as a direct path**\n\nWhen a jar is in the current directory but outside the configured index, passing its bare filename (for example, `foo.jar`) does not analyze it: this branch requires `/` in the argument, so the command searches indexed names instead and may return not found or report a different indexed jar. Check whether the path is a file regardless of whether it contains a slash.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051690153,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/40",
+    "path": "src/jar_info.rs",
+    "line": null,
+    "original_line": 747,
+    "created_at": "2026-12-25T01:49:04Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Normalize manifest attribute names before lookup**\n\nFor a valid jar whose manifest uses different casing for `MIDlet-Name` or `MIDlet-Vendor`, `parse_manifest` preserves that spelling and these exact-key lookups miss the values. The jar then cannot be found by that name or vendor, and the report omits those manifest fields; compare attribute names case-insensitively or normalize them when parsing.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051766935,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/41",
+    "path": "src/scenario.rs",
+    "line": null,
+    "original_line": 1368,
+    "created_at": "2026-12-25T02:01:47Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Avoid quoting placeholders inside existing shell quotes**\n\nWhen a stand folder or app path contains spaces or quotes and a `stand_run` command already wraps its placeholder in shell quotes (for example, `cat \"{home}/a file\"`), this inserts another quoted shell word inside those quotes. The inner single quotes then become literal characters in the path, so the command looks for the wrong file and fails. Preserve the command's existing quoting context or otherwise make this usage explicit and safe.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051790679,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/42",
+    "path": "src/package_watch.rs",
+    "line": 300,
+    "original_line": 300,
+    "created_at": "2026-12-25T02:06:12Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Skip separator runs instead of ordering by their length**\n\nWhen `min_version` uses the same pacman version with a different punctuation count (for example, installed `1.0rc1` and minimum `1.0+rc1`), this orders the versions by separator-run length. libalpm’s `rpmvercmp` skips non-alphanumeric separators, so these versions compare equal; the watch is incorrectly marked `waiting` until a later version even though the minimum is met.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051790685,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/42",
+    "path": "src/package_watch.rs",
+    "line": 795,
+    "original_line": 795,
+    "created_at": "2026-12-25T02:06:12Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Persist the missing-package state before returning**\n\nIf all packages in a watch are removed for one invocation, this branch returns `not-installed` without recording the empty version map. If those same package versions are later reinstalled, the stale recorded versions still match, so the watch is reported `unchanged` and its check is skipped despite the package being added again.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051844292,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/44",
+    "path": "src/land.rs",
+    "line": 545,
+    "original_line": 496,
+    "created_at": "2026-12-25T02:16:43Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Fetch PR heads from their source repository**\n\nWhen an authored PR comes from a fork, its head branch is not necessarily present in the target repository's `origin`. This refspec then fails (or fetches a same-named but different branch); because `plan` shares that fetch result across rows, one fork PR can mark every listed PR's conflict as unknown, and `apply` cannot process the fork PR. Fetch and push using the PR's head repository, or handle cross-repository PRs explicitly.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051844294,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/44",
+    "path": "src/land.rs",
+    "line": null,
+    "original_line": 36,
+    "created_at": "2026-12-25T02:16:43Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Paginate review threads before clearing the Codex check**\n\nWhen a PR has more than 100 review threads, this query returns only one page and never requests the remaining threads. An unanswered Codex note outside that page is therefore absent from `unanswered_codex`, allowing `apply` to pass its Codex check and merge despite the note; paginate the connection before treating it as clear.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051890498,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/45",
+    "path": "src/notifications.rs",
+    "line": 601,
+    "original_line": 601,
+    "created_at": "2026-12-25T02:26:12Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Fetch review comments when only a reply is new**\n\nWhen a PR gets a reply to an existing inline review thread, the original review may be outside the window, so `reviewed` is false and this code skips `/pulls/{n}/comments`. If unrelated timeline activity is also in the window, the later `latest_comment_url` fallback is skipped too, hiding the reply; `--mark-read` can then mark the notification as handled. Review-comment replies are available through GitHub’s [review-comments API](https://docs.github.com/en/rest/pulls/comments).\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5051957511,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/47",
+    "path": "src/machine_health.rs",
+    "line": 493,
+    "original_line": 473,
+    "created_at": "2026-12-25T02:39:19Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Treat unreadable MemAvailable as unmeasured**\n\nIf `/proc/meminfo` contains a readable `MemTotal` but omits or has an unparsable `MemAvailable`, `agents::machine` leaves `mem_available_mib` at zero. This guard checks only `MemTotal`, so the following code classifies the missing measurement as a memory failure; `precheck` then blocks every `--scenario` and `--all` run. Check whether `MemAvailable` was actually read before applying the threshold.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5052102572,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/49",
+    "path": "src/upstream_dupes.rs",
+    "line": 630,
+    "original_line": 483,
+    "created_at": "2026-12-25T03:02:44Z",
+    "body": "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Treat truncated search results as incomplete**\n\nWhen a search has more than the 50 returned results, `search_tracker` records truncation but this status branch ignores it and still reports `Complete`. A matching duplicate outside the first page can therefore be missed while the command gives a complete verdict; mark truncated results incomplete or fetch the remaining pages before declaring completeness.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5052153053,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/50",
+    "path": "src/jar_info/risk.rs",
+    "line": 678,
+    "original_line": 678,
+    "created_at": "2026-12-25T03:13:01Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Preserve per-call connection categories**\n\nWhen one method calls `Connector.open` or `platformRequest` with different schemes, calls with the same method and API label are merged into one site, whose category is fixed by the first call. A later `sms://` address can therefore be omitted from the SMS summary when the first call used HTTP, or an HTTP address can be counted as an SMS number when the first call used SMS. Keep sites separate by category or retain the category alongside each address.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5052207893,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/51",
+    "path": "src/j2me_twins.rs",
+    "line": 787,
+    "original_line": 787,
+    "created_at": "2026-12-25T03:23:53Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Resolve compiler paths before changing its working directory**\n\nWhen `work` or the suite’s `--out` is relative, `out` and `classes` are relative too, but the compiler is launched with `cwd=classes`; it then resolves the `-s` and `-o` paths from inside that directory rather than from the caller’s working directory, so an otherwise valid suite cannot compile. Relative `libs` paths are affected as well. Make these paths absolute before launching the compiler or avoid changing its working directory.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5052207904,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/51",
+    "path": "src/j2me_twins.rs",
+    "line": 943,
+    "original_line": 943,
+    "created_at": "2026-12-25T03:23:53Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Discover unit dependencies after preprocessing**\n\nWhen a program’s `uses` clause comes from a `{$I ...}` include, `pre` was parsed from the raw source before preprocessing and does not contain that dependency. `units_of` therefore misses a unit that is present in the configured sources, so it is not compiled before the program and the compiler can fail to resolve it. Discover dependencies from the preprocessed program text.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5052223049,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/52",
+    "path": "src/load_watch.rs",
+    "line": 675,
+    "original_line": 590,
+    "created_at": "2026-12-25T03:26:50Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Surface log write failures**\n\nIf the log opens successfully but a write fails—for example, when the disk fills during a watch—the `writeln!` error is discarded. The command continues without warning, leaving users with an incomplete log and an unreliable morning summary; report write errors as well as open errors.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5052346935,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/53",
+    "path": "src/weblate_watch.rs",
+    "line": 431,
+    "original_line": 431,
+    "created_at": "2026-12-25T03:53:15Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Accept paginated responses without a count**\n\nWhen this runs against Weblate 2027.1, paginated responses may omit `count`; after successfully following `next` to the end, this branch still marks the translation incomplete. That makes the command exit 1 and prevents `--since-last` from advancing its state even though every page was read. Weblate’s [2026.12 pagination docs](https://docs.weblate.org/en/weblate-2026.12/api.html#navigating-paginated-results) announce this change and say clients must handle omitted counts.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054347452,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/55",
+    "path": "src/j2me_twins.rs",
+    "line": 994,
+    "original_line": 994,
+    "created_at": "2026-12-25T10:20:52Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Preserve the prepared source while compiling dependencies**\n\nWhen a checked program and one of its used units have the same file stem (for example, from different source paths), `prepare` writes both to `sdir/src/<stem>.mpsrc`. Preparing and compiling the dependency overwrites the file referenced by `p`, so `compile_prepared(&p)` feeds the compiler the unit contents while judging the program's saved text. Re-prepare the program after compiling dependencies or give prepared sources unique output paths.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054462652,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/58",
+    "path": "src/land/review.rs",
+    "line": 121,
+    "original_line": 110,
+    "created_at": "2026-12-25T10:45:04Z",
+    "body": "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Require the Codex state to match the current head**\n\nWhen a PR head changes while its previous review summary still says `completed`, this accepts that summary without checking its `commit_sha` against the PR head. `codex_gate` can then proceed to merge code that Codex did not review; treat a summary for another head as stale and wait for a matching review.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054462656,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/58",
+    "path": "src/land.rs",
+    "line": 317,
+    "original_line": 311,
+    "created_at": "2026-12-25T10:45:04Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Verify commit identity before treating metadata as ancestry**\n\nWhen two distinct commits share a headline and author date, this treats them as the same despite different OIDs. `stack_on` can then choose the child PR's commit as `old_base`, so `git rebase --onto` omits that commit and all earlier commits, silently dropping PR changes. Confirm rebased equivalence with patch or content identity before using a match as the stack base.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054528512,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/58",
+    "path": "src/land.rs",
+    "line": null,
+    "original_line": 961,
+    "created_at": "2026-12-25T10:59:38Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Use whitespace-preserving identity for patch matches**\n\nThe fresh evidence is that `git patch-id -h` says `--verbatim` is the mode that does not strip whitespace, while this helper uses `--stable`. If two distinct commits have the same headline and author date but differ only in semantically meaningful whitespace, the match can treat a child commit as the already-merged base and omit it during `rebase --onto`; the same normalization can also let an old Codex review stand for edited code. Use a whitespace-preserving or content-based check for these safety decisions.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054528518,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/58",
+    "path": "src/land.rs",
+    "line": null,
+    "original_line": 1018,
+    "created_at": "2026-12-25T10:59:38Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Search beyond the first 30 merged PRs for a stack**\n\n`gh pr list --help` defines `--limit` as the maximum number of items to fetch. If a squash-merged parent is outside the 30 PRs returned for its base in the deleted-branch case, `find_stack` misses it and falls back to an ordinary rebase instead of excluding the parent commits with `--onto`; those commits can be replayed on top of the squash merge, duplicating changes or causing the batch to stop. Paginate this query or fail closed when the candidate list is truncated.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054568759,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/58",
+    "path": "src/land/resolve.rs",
+    "line": null,
+    "original_line": 108,
+    "created_at": "2026-12-25T11:08:48Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Match the actual conflict delimiter before closing a hunk**\n\nWhen both sides add documentation or changelog text and one added line literally begins with `>>>>>>>` (for example, a documented conflict-marker snippet), this prefix check treats that content as the hunk terminator. The resolver can then omit the line from the added text and return success, allowing corrupted documentation to be pushed. Distinguish the actual delimiter from marker-like content or reject ambiguous hunks.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054612613,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/58",
+    "path": "src/land.rs",
+    "line": 941,
+    "original_line": 919,
+    "created_at": "2026-12-25T11:19:19Z",
+    "body": "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Preserve commits before the matched stack base**\n\nWhen a PR has its own commit before a rebased copy of a merged PR’s commits, `stack_on` accepts the later matching commit as `old_base`; `land_one` then uses it as the `git rebase --onto` upstream, excluding the earlier commit even though it is not part of the merged PR. Verify that the entire prefix belongs to the merged PR before cutting there, or fail closed.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054618310,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/59",
+    "path": "src/merge_sanity.rs",
+    "line": null,
+    "original_line": 106,
+    "created_at": "2026-12-25T11:20:42Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Reset conflict-marker state at the closing marker**\n\nWhen a tracked file contains a resolved conflict followed by a standalone Markdown `=======` underline, `open` is still true after `>>>>>>>`, so this line is reported as a conflict marker and makes the command exit 1 on valid content. Clear the state when the closing marker is seen.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054618315,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/59",
+    "path": "src/inbox.rs",
+    "line": null,
+    "original_line": 471,
+    "created_at": "2026-12-25T11:20:42Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Paginate the check-run list**\n\nWhen a pull request's head commit has more check runs than `per_page`, this request reads only the first page. A failing run on a later page is therefore missed by `help_of`, and the pull request can be reported without its CI issue; fetch subsequent pages or detect truncation.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054634992,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/60",
+    "path": "src/path_robust.rs",
+    "line": 87,
+    "original_line": 68,
+    "created_at": "2026-12-25T11:24:31Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Keep the workspace package in each test key**\n\nWhen a workspace has two library members with the same test name, Cargo emits both as `unittests src/lib.rs` with distinct executable paths, but this strips those paths and makes the tests share a key; the later result overwrites the earlier one in `Results`. A path-dependent failure in the overwritten member can therefore be missed.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054634996,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/60",
+    "path": "src/path_robust.rs",
+    "line": null,
+    "original_line": 189,
+    "created_at": "2026-12-25T11:24:31Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Override Cargo's configured target directory per clone**\n\nIf the user's Cargo config sets `[build] target-dir`, unsetting only `CARGO_TARGET_DIR` does not isolate the clones; Cargo supports this config setting as well as the environment variable ([Cargo configuration docs](https://doc.rust-lang.org/stable/cargo/reference/config.html)). The plain control's compiled path-dependent test can then be reused in the awkward clone, causing the control to report `BLIND` and the command to exit 1 instead of checking the repository.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054634998,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/60",
+    "path": "src/tools_refresh.rs",
+    "line": 522,
+    "original_line": 487,
+    "created_at": "2026-12-25T11:24:31Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Restore the destination when its install fails**\n\nIf `install -D` fails after starting to copy over an existing destination (for example, when storage fills), the destination can be left partial. GNU documents `-D` as creating parent directories and then “copy[ing] source to dest” ([Coreutils manual](https://www.gnu.org/software/coreutils/manual/coreutils.pdf#page=128)); this branch rolls back only earlier entries in `done`, while the current destination is added only after installation succeeds, so its saved backup is not restored.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054654525,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/59",
+    "path": "src/merge_sanity.rs",
+    "line": null,
+    "original_line": 212,
+    "created_at": "2026-12-25T11:29:01Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Ignore tilde-fenced Markdown code**\n\nWhen a tracked Markdown file uses the valid `~~~` fence syntax, duplicate content inside the fence is passed to `prose` as ordinary text because this toggle only recognizes backticks. That can emit findings and make `merge-sanity` exit 1 on valid documentation; recognize tilde fences and their matching closing delimiter too.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054654528,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/59",
+    "path": "src/inbox.rs",
+    "line": 372,
+    "original_line": 357,
+    "created_at": "2026-12-25T11:29:01Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Keep unknown PR mergeability out of clean reports**\n\nWhen the first pull-request response has `mergeable: null` and `mergeable_state: \"unknown\"` while GitHub computes mergeability in the background, this condition adds no help reason and the report still appears complete, so a conflicted PR can be omitted from the help group for that run. GitHub documents `null` as the background-computation state ([REST API docs](https://docs.github.com/en/rest/pulls/pulls)); retry the read or report the state as unknown/incomplete rather than clean.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054671481,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/60",
+    "path": "src/tools_refresh.rs",
+    "line": null,
+    "original_line": 594,
+    "created_at": "2026-12-25T11:33:00Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Return a no-verdict status when rollback fails**\n\nWhen the suites are red and any rollback operation fails, this unconditional `3` still represents the documented result that the old copies are back, even though one or more new files may remain installed. Automation therefore cannot distinguish successful recovery from a partial update; return a no-verdict code when `errs` is nonempty.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054689260,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/59",
+    "path": "src/inbox.rs",
+    "line": null,
+    "original_line": 501,
+    "created_at": "2026-12-25T11:37:17Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Paginate combined commit statuses**\n\nWhen a PR head has more than 30 legacy status contexts and a failing context falls outside the first page, this default `/status` request returns only page 1 and `help_of` checks only that array, so `inbox` can miss the CI failure. GitHub documents a default `per_page` of 30, pagination parameters, and an aggregate `state` for this endpoint; paginate the statuses or use the aggregate failure state before treating the PR as clear ([GitHub docs](https://docs.github.com/en/rest/commits/statuses?apiVersion=2026-03-10)).\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054701381,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/61",
+    "path": "src/release_check.rs",
+    "line": null,
+    "original_line": 892,
+    "created_at": "2026-12-25T11:40:14Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Compare the remote release tag with the local tag**\n\nWhen `--after` is used, this reduces the remote `ls-remote` result to a non-empty check, then verifies only the local tag’s signature. If the remote has a same-name lightweight tag or a different tag object, the check can still report the tag as present on the remote and mark the release ready even though the tag whose signature was checked was not pushed. Compare the remote tag object ID with the local tag object ID and fail on a mismatch.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054701385,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/61",
+    "path": "src/po_status.rs",
+    "line": null,
+    "original_line": 757,
+    "created_at": "2026-12-25T11:40:14Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Inspect every nonempty plural form for tags**\n\nFor a plural entry, `first` is only the first nonempty translation form. If that form preserves the source markup but a later nonempty `msgstr[n]` adds or drops a tag, this check misses it and the catalog can pass with broken rendered text. Compare the source tags against every nonempty plural form.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054701388,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/61",
+    "path": "src/po_status.rs",
+    "line": null,
+    "original_line": 652,
+    "created_at": "2026-12-25T11:40:14Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Detect CJK scripts beyond the first 200 entries**\n\nIf a CJK catalog has no translated CJK strings in its first 200 entries—for example, because those entries are untranslated—this sets `cjk` to false even when later entries contain valid CJK translations. Those later strings are then subject to the short-translation length check and can be reported as suspicious, making `po-status` exit 1 for valid translations. Detect the script across translated entries rather than stopping at the first 200 catalog entries.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054711561,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/60",
+    "path": "src/path_robust.rs",
+    "line": null,
+    "original_line": 250,
+    "created_at": "2026-12-25T11:42:28Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Use a neutral basename for the plain clone**\n\nWhen `--repo` has an awkward basename such as `wt-brighella-flaky`, this copies that name into the supposedly plain clone (`WORK/plain/wt-brighella-flaky`). A test matching `*flaky*` can then fail in both runs and be noted only as red in both, so the check misses the path-dependent behavior it is meant to catch. Use a neutral plain-clone name or reject an awkward source basename.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054711570,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/60",
+    "path": "src/path_robust.rs",
+    "line": null,
+    "original_line": 130,
+    "created_at": "2026-12-25T11:42:28Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Treat newly ignored tests as findings**\n\nWhen a test passes in the plain run but is reported as `ignored` in an awkward run, this match recognizes only `FAILED` and falls through. The test is then neither path-dependent nor missing, so the command can report zero findings even though the test no longer runs. Treat `Some(Outcome::Ignored)` as missing for a test that was `Ok` in the plain run.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054725424,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/59",
+    "path": "src/merge_sanity.rs",
+    "line": 227,
+    "original_line": 209,
+    "created_at": "2026-12-25T11:45:22Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Respect Markdown fence indentation limits**\n\nIn a Markdown file with a fenced code block containing a line indented by four spaces that consists of a fence marker, `trim_start()` lets this parser treat that code line as a real close (or opener). CommonMark permits fenced-block markers to be indented by at most three spaces, so the parser can scan code as prose and report a false duplicate, or skip prose after a false opener ([CommonMark §4.5](https://spec.commonmark.org/current/#fenced-code-blocks)). Check the leading indentation before accepting a fence.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054754536,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/60",
+    "path": "src/ci_lint.rs",
+    "line": 212,
+    "original_line": 212,
+    "created_at": "2026-12-25T11:51:09Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Reject empty `uses` and `run` values**\n\nWhen `actionlint` is unavailable and a workflow has a step like `- uses:` with no value, YAML parses the value as null, but this presence-only check accepts it and the fallback can report the invalid step as passing. Validate that `run` and `uses` contain non-empty strings before treating them as present.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054759756,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/59",
+    "path": "src/inbox.rs",
+    "line": 336,
+    "original_line": 336,
+    "created_at": "2026-12-25T11:51:53Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Recognize in-progress check runs as pending CI**\n\nFor a PR whose GitHub Actions checks are `queued` or `in_progress` while there are no pending legacy commit statuses, these check runs have no `conclusion`, so this match ignores them and `help_of` reports no CI-waiting reason. The PR can then appear outside the help group while CI is still running. Check-run objects expose these states in `status` ([Checks API](https://docs.github.com/en/rest/checks/runs)); consider treating them as pending too.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054764425,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/61",
+    "path": "src/release_check.rs",
+    "line": 348,
+    "original_line": 342,
+    "created_at": "2026-12-25T11:52:39Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Keep step logs outside the repository**\n\nWhen `project.log_dir` points inside `repo` and the log files are not ignored, `tree` passes before merge-sanity and the configured steps create their logs; the run can then report ready even though those steps left the working tree dirty. Reject an in-repository log directory or check the tree again after the commands finish.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054764432,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/61",
+    "path": "src/release_check.rs",
+    "line": null,
+    "original_line": 673,
+    "created_at": "2026-12-25T11:52:39Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Accept whitespace around metainfo version attributes**\n\nFor a valid metainfo tag formatted as `<release version = \"2.1.0\">`, this exact `version=` search returns `None`, so the `versions` check treats a correctly versioned project as missing its version and fails. Match the XML attribute while allowing whitespace around `=`, or parse the XML.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054815624,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/63",
+    "path": "src/pre_review.rs",
+    "line": null,
+    "original_line": 37,
+    "created_at": "2026-12-25T12:01:23Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Handle quoted paths from `git diff`**\n\nWhen a changed Rust file has a non-ASCII or control character in its path, Git’s default diff output C-quotes the `+++` header (for example, `+++ \"b/src/\\303\\274ber.rs\"`). That quoted path does not match the raw `b/` prefix here, so `file` becomes `None` and the added lines are silently skipped; pre-review can report no findings without checking the file. Parse quoted diff paths or request an unquoted/NUL-delimited diff.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054878526,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/61",
+    "path": "src/po_status.rs",
+    "line": 113,
+    "original_line": 113,
+    "created_at": "2026-12-25T12:13:09Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Decode octal PO escapes as encoded bytes**\n\nWhen a valid UTF-8 PO file uses octal byte escapes such as `\\303\\251` for `é`, this appends U+00C3 and U+00A9 separately, producing `Ã©`. The report and its comparisons then use corrupted text; decode escaped octets according to the catalog encoding before interpreting them as UTF-8.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054878530,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/61",
+    "path": "src/po_status.rs",
+    "line": 607,
+    "original_line": 607,
+    "created_at": "2026-12-25T12:13:09Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Count extended Latin letters as Latin**\n\nFor a catalog predominantly written in Vietnamese or another Latin-script language using letters in U+1E00–U+1EFF, those letters are counted as non-Latin here, which can make `non_latin` true. A legitimate ASCII-only translation containing a brand or term absent from its source can then be flagged as `nonsense`, causing `po-status` to exit 1.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5054878533,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/61",
+    "path": "src/release_check.rs",
+    "line": 1387,
+    "original_line": 1387,
+    "created_at": "2026-12-25T12:13:09Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Detect edits to already-dirty paths after steps**\n\nWhen a run uses `--only` to select a command and the checkout already has an unstaged change, that command can further edit the same tracked file while its porcelain row remains unchanged. This membership check then reports `tree-after` OK and the run can exit successfully even though the command changed the checkout; compare the file state, not only whether its status row is new.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5057688071,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/64",
+    "path": "src/mutate/rules.rs",
+    "line": null,
+    "original_line": 98,
+    "created_at": "2026-12-25T23:34:41Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Handle raw C-string prefixes as string literals**\n\nWhen a changed Rust line contains a raw C string such as `cr#\"before \"true\" after\"#`, this branch only recognizes `r` and `b` prefixes. The `r` is preceded by an identifier byte (`c`), so the scanner falls through to ordinary quote handling and can mark tokens inside the literal as code. That can produce misleading mutation results for string contents; recognize the raw C-string prefix in the literal scanner too.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5057708069,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/63",
+    "path": "src/pre_review.rs",
+    "line": null,
+    "original_line": 41,
+    "created_at": "2026-12-25T23:40:01Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Track diff state before treating `+++` as a header**\n\nWhen a hunk replaces lines inside a multiline raw string whose old and new contents begin with `-- ` and `++ b/foo.rs`, Git emits `--- ...` followed by `+++ b/foo.rs` inside the hunk. This condition mistakes that added content for a file header, so subsequent added Rust lines are attributed to the wrong file or ignored, and pre-review can miss them. Distinguish file headers from hunk contents instead of relying on the previous line prefix.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5057818376,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/63",
+    "path": "src/pre_review/rules.rs",
+    "line": 659,
+    "original_line": 659,
+    "created_at": "2026-12-26T00:10:17Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Look ahead for API calls after endpoint literals**\n\nWhen a list endpoint is built into a local string and `g.api(&path)` is on the following line, this check runs on the endpoint literal but `one_call` only checks that line and earlier lines. The call line has no endpoint literal, so neither line reports `first-page`; look ahead for the call or associate endpoint literals with calls in the function.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5057818378,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/63",
+    "path": "src/pre_review/rules.rs",
+    "line": 475,
+    "original_line": 475,
+    "created_at": "2026-12-26T00:10:17Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Scan added lines inside multiline shell literals**\n\nWhen a new line is added inside an existing multiline `format!` shell template, the lexer records the literal only at its opening line, so this filter finds no literal for the added line. The analyzer then misses an unquoted placeholder added to the script and can report no finding; track the literal's content lines when checking added lines.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5057818380,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/63",
+    "path": "src/pre_review.rs",
+    "line": 341,
+    "original_line": 341,
+    "created_at": "2026-12-26T00:10:18Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Preserve full-file functions when matching replay notes**\n\nWhen a Rust file consists of one function spanning the entire file, `fn_of` returns the same range used here as the whole-file sentinel. This condition therefore rejects same-function matches, so replay notes and findings more than five lines apart are reported as unrelated; distinguish an actual full-file function from the no-function fallback.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058171833,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/65",
+    "path": "src/faults.rs",
+    "line": null,
+    "original_line": 836,
+    "created_at": "2026-12-26T01:36:01Z",
+    "body": "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Restore modes when read-only setup fails**\n\nIf a non-root run can change the target directory but cannot change a descendant's permissions (for example, a mixed-owner tree), this loop may already have removed write bits from the directory or earlier entries when `set_permissions` fails. `run_fault` then returns without calling `restore_modes`, leaving the real target altered after a failed check. Roll back every mode changed before returning the error.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058171837,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/65",
+    "path": "src/faults.rs",
+    "line": 899,
+    "original_line": 825,
+    "created_at": "2026-12-26T01:36:01Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Reject symlinked read-only targets**\n\nWhen `target_dir` is a symlink to a directory, the preceding `is_dir()` check accepts it, but this branch skips the symlink without traversing or changing the target's modes. The command therefore runs without the read-only fault and can be reported honest. Resolve the target or explicitly skip/error on this case rather than treating it as a successful check.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058171839,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/65",
+    "path": "src/faults.rs",
+    "line": null,
+    "original_line": 222,
+    "created_at": "2026-12-26T01:36:01Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Reject out-of-range timeout values**\n\nA TOML value such as `timeout = inf` passes this check, but `run_fault` later passes it to `Duration::from_secs_f64`, which panics for non-finite or out-of-range values. The CLI then crashes instead of rejecting the config or returning a report; validate that the timeout is finite and representable before running checks.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058171842,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/65",
+    "path": "src/faults.rs",
+    "line": null,
+    "original_line": 1171,
+    "created_at": "2026-12-26T01:36:01Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Match the raw final line before shortening it**\n\nIf an exit-0 command's final line is longer than 120 characters and its only error-pattern match occurs after that point, `last_line` truncates the text before this check. The full-output scan still sets `message`, but `ends_with_error` is false and the honest error is reported as `false-ok`. Match against the unabridged final nonempty line, then shorten it only for display.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058356564,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/68",
+    "path": "src/reply_facts.rs",
+    "line": null,
+    "original_line": 665,
+    "created_at": "2026-12-26T02:20:36Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Resolve engine-order table links before reading them**\n\nWhen a valid `j2me-check --suite` writes its table under a relative `--out`/`check.work` path, or that path contains whitespace, this regex captures only a slash-prefixed suffix (for example, `out/suite/engine-order.md` can become `/suite/engine-order.md`). The subsequent read misses the real table, but the summary is still treated as successfully read, omitting per-jar values from the report and draft checks. Parse the full link, resolve relative paths against the summary or command working directory, and surface missing linked tables as errors.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058389132,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/69",
+    "path": "src/live_numbers.rs",
+    "line": 241,
+    "original_line": 217,
+    "created_at": "2026-12-26T02:30:10Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Drain command output while the process is running**\n\nWhen a `count_from.command` writes enough stdout to fill the pipe, the child blocks on its write while this loop keeps polling `try_wait`; because stdout is not read until the child exits, a valid command can instead time out after 30 seconds. Drain stdout concurrently or otherwise avoid waiting for process exit before reading it.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058390003,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/70",
+    "path": "src/scenario.rs",
+    "line": 4680,
+    "original_line": 4507,
+    "created_at": "2026-12-26T02:30:27Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Count only in-sight matches for `min_count`**\n\nWhen an `assert` combines `visible = true` (or scenario-wide `require_visible = true`) with `min_count`, the step is marked `InSight`, but the count still uses `self.s.find(target)` and can include matches whose rectangles are outside the visible area. If one match is visible and another is reported as showing while clipped offscreen, `min_count = 2` can pass even though only one match is in sight. Apply the same in-sight predicate to the count.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058390006,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/70",
+    "path": "src/in_sight.rs",
+    "line": 101,
+    "original_line": 97,
+    "created_at": "2026-12-26T02:30:27Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Check horizontal clipping within the scroll area**\n\nWhen an element is clipped beyond the left or right edge of a scroll area but remains inside the window, this check considers only its vertical position. If the toolkit still reports it as VISIBLE and SHOWING, `visible = true` and `require_visible = true` can accept it and let a step act on an element that is not in sight. Include the scroll area's horizontal bounds in the visibility test.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058433559,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/68",
+    "path": "src/reply_facts.rs",
+    "line": null,
+    "original_line": 695,
+    "created_at": "2026-12-26T02:42:42Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Resolve relative table paths from the run working directory**\n\nWhen a `[[run]]` invokes `j2me-check --suite` with a relative `--out` or `check.work` such as `out`, the generated summary records the table path relative to the command's working directory (for example, `out/suite/engine-order.md`), but this code joins it to the summary's parent (`out`), looking for `out/out/suite/engine-order.md` and marking a valid run failed. Fresh evidence: the added space-path test covers a summary-relative link, while the suite producer writes `table.display()` into the summary detail. Resolve the link against the run working directory, or accept the existing working-directory-relative path.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058479383,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/65",
+    "path": "src/faults.rs",
+    "line": null,
+    "original_line": 438,
+    "created_at": "2026-12-26T02:55:52Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Fail closed when snapshot traversal cannot read a directory**\n\nWhen a `targets` or `untouched` tree contains a searchable but non-readable subdirectory (for example, mode `0711`), `read_dir` fails and this branch silently omits that subtree from the snapshot. A command can still modify a known writable file beneath it, while the before and after maps remain identical, so the report misses the change; surface the traversal failure instead of treating unreadable data as unchanged.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058479389,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/65",
+    "path": "src/faults.rs",
+    "line": null,
+    "original_line": 891,
+    "created_at": "2026-12-26T02:55:52Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Reject unreadable subtrees when setting up read-only**\n\nIf `target_dir` contains a searchable but non-readable subdirectory, `read_dir` fails here and its writable files are never chmodded. A command can still reach a known file path under that directory and write to it, so the run is not actually testing the promised read-only fault and can produce a misleading verdict; fail the setup when a subtree cannot be enumerated.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058495588,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/68",
+    "path": "src/reply_facts.rs",
+    "line": null,
+    "original_line": 842,
+    "created_at": "2026-12-26T03:00:31Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Reject a successful run that leaves the summary untouched**\n\nWhen a run has a configured command and an old summary already exists, a command that exits successfully without renewing that file is still marked `ran`, and the old measurements are parsed as current. Check freshness on successful commands too, so a skipped run or a command writing to a different working directory cannot silently report stale results.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058529786,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/72",
+    "path": "src/jar_info/risk.rs",
+    "line": null,
+    "original_line": 530,
+    "created_at": "2026-12-26T03:10:46Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Include the WMA protocol permission for SMS/MMS opens**\n\nWhen a MIDlet opens a constant `sms://` or `mms://` URL, this branch records only the message-send permission. If its manifest declares `javax.wireless.messaging.sms.send` but omits `javax.microedition.io.Connector.sms`, `undeclared` is empty even though opening the connection also requires the Connector permission; account for the protocol permission as well. [WMA permission table](https://wosign.com/Support/resources/MIDP_2_0_Tutorial_On_Signed_MIDlets_v1_1_en.pdf#page=29)\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058529790,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/72",
+    "path": "src/jar_info/risk.rs",
+    "line": null,
+    "original_line": 530,
+    "created_at": "2026-12-26T03:10:46Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Do not treat every SMS-category site as a send**\n\nThis assigns `sms.send` to every non-vendor `Category::Sms` site, including `MessageConnection.newMessage` and payload/address setters that only prepare a message; a MIDlet that uses those APIs but never calls `send` will be reported as missing a permission it does not need. It also treats a `cbs://` connection as an SMS send, although WMA assigns CBS its own connection/receive permissions. [WMA permission tables](https://jcp.org/aboutJava/communityprocess/maintenance/jsr120/Diffs.pdf#page=46)\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058529796,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/72",
+    "path": "src/jar_info/risk.rs",
+    "line": null,
+    "original_line": 538,
+    "created_at": "2026-12-26T03:10:46Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Keep `platformRequest` URLs out of Connector permissions**\n\nA `MIDlet.platformRequest(\"http://…\")` site is categorized as `Network`, so this code reports `javax.microedition.io.Connector.http` as needed even though `platformRequest` hands the URL to the platform to handle rather than opening a GCF HTTP connection. MIDlets that only open a link can therefore get a false missing-permission warning; restrict this mapping to Connector sites (and wrappers that actually open a connection). [MIDlet API documentation](https://nikita36078.github.io/J2ME_Docs/docs/midp-2.0/javax/microedition/midlet/MIDlet.html)\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058529799,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/72",
+    "path": "src/jar_info/risk.rs",
+    "line": null,
+    "original_line": 851,
+    "created_at": "2026-12-26T03:10:47Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Base the loop summary on actual SMS send sites**\n\nIf a method loops while building a message with `newMessage` or `setPayloadText` but calls `MessageConnection.send` only once after the loop, those preparation sites set `in_loop`, and this condition still adds “in a loop” to the SMS summary. Check whether a send site itself is in the loop before claiming that the SMS is sent repeatedly.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058537529,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/68",
+    "path": "src/reply_facts.rs",
+    "line": 1413,
+    "original_line": 1413,
+    "created_at": "2026-12-26T03:13:02Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Report when the commit list was capped**\n\nIf more than 30 commits exist since the last answer, this truncates the history before related commits are prioritized and gives no indication that entries were omitted. An older commit relevant to the question can disappear from the report, unlike the pull-request list, which explicitly marks truncation; prioritize related commits or report that the list is incomplete.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058537532,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/68",
+    "path": "src/reply_facts.rs",
+    "line": 1119,
+    "original_line": 1119,
+    "created_at": "2026-12-26T03:13:02Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Check all remotes when resolving a branch**\n\nWhen a draft names a branch published to a remote other than `origin` (for example, a GitHub `fork` remote), this lookup misses that remote and reports the branch as local-only or nonexistent. The draft check then emits a false branch warning and can return exit code 3 even though the branch is published; check all remote-tracking refs, consistent with `pushed()`.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058545472,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/69",
+    "path": "src/scenario.rs",
+    "line": 2865,
+    "original_line": 2865,
+    "created_at": "2026-12-26T03:15:24Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Expand hold-lock labels with the computed count**\n\nIf a `count_from` step’s label is also used by `[stand.hold_lock].after`, this replaces `{count}` only in the runtime step label; the hold-lock reference remains unexpanded. `start_lock_clocks(Some(&s.label))` then cannot match them, so the lock’s countdown never starts and it stays held until teardown. Resolve the lock reference with the same count or compare against the unexpanded label.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058554758,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/73",
+    "path": "src/name_grade.rs",
+    "line": 3451,
+    "original_line": 3451,
+    "created_at": "2026-12-26T03:18:04Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Preserve package identity when resolving type descriptors**\n\nWhen the names map contains classes with the same simple name in different packages, this key overwrites one class's mapping. Later, `tdesc` also reduces a type to its simple name, so a field or method using the other class can get the wrong JVM descriptor and be reported as unpaired (or matched against the wrong overload). Resolve qualified types without collapsing distinct classes into one key.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058563859,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/70",
+    "path": "src/robot.rs",
+    "line": 4379,
+    "original_line": 4379,
+    "created_at": "2026-12-26T03:20:48Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Check horizontal clipping when finding scrollbar-free areas**\n\nFor a scrollbar-free clipping area, a target can be entirely left or right of its ancestor while still within the ancestor's vertical span. The new `port_x` assignment is only reached after vertical overflow is detected, so this case leaves `port_x` unset and `find_in_sight` can accept the target if it remains inside the window. Check horizontal overflow when deciding whether the ancestor clips the target; otherwise `visible = true` can still act on a horizontally hidden element. This is fresh evidence beyond the scrollbar-container path: the fallback for scrollbar-free ancestors still gates the bounds check on vertical overflow.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058568197,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/65",
+    "path": "src/faults.rs",
+    "line": 926,
+    "original_line": 926,
+    "created_at": "2026-12-26T03:22:08Z",
+    "body": "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Protect the parent of an in-place read-only target**\n\nWhen an in-place `target_dir` has a writable parent, chmodding only this tree does not prevent the command from renaming the directory entry through its parent. If it moves or replaces `target_dir`, `restore_modes` later addresses the old paths and can return an error before the after-snapshot, leaving the user's directory moved or replaced; protect the parent or isolate this check.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058568202,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/65",
+    "path": "src/faults.rs",
+    "line": 899,
+    "original_line": 899,
+    "created_at": "2026-12-26T03:22:08Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Reject descendant symlinks in read-only targets**\n\nWhen `target_dir` contains a symlink to a writable path, this branch skips it and leaves the referent writable; a command can write through that link while `snapshot` records only the unchanged link text, so the check can be reported honest. Reject descendant symlinks or include their referents in the read-only setup. This is distinct from the now-rejected case where `target_dir` itself is a symlink.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058568204,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/65",
+    "path": "src/faults.rs",
+    "line": 503,
+    "original_line": 503,
+    "created_at": "2026-12-26T03:22:08Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Treat failed Git state reads as an error**\n\nWhen `git` is missing or either Git command fails, this closure converts the failure to empty stdout. Since snapshots skip `.git`, an `untouched` checkout can then compare equal even if its `HEAD` or status changed; propagate the command failure so the check cannot silently omit Git state.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058570888,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/74",
+    "path": "src/reply_facts.rs",
+    "line": 1426,
+    "original_line": 1420,
+    "created_at": "2026-12-26T03:22:56Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Defer push checks until after truncation**\n\nWhen more than 30 commits fall in this window, this loop calls `gi.pushed()` for every commit before truncating the list; `pushed()` launches a separate `git branch -r --contains` process each time. Large windows can therefore trigger hundreds or thousands of Git processes even though only 30 commits are shown. Select the displayed commits first, then check push status for those.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058591997,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/74",
+    "path": "src/reply_facts.rs",
+    "line": null,
+    "original_line": 1121,
+    "created_at": "2026-12-26T03:29:06Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Match the complete remote prefix**\n\nWhen a checkout uses a slash-containing remote name such as `team/fork`, Git stores branch `fix/foo` at `refs/remotes/team/fork/fix/foo`; this `splitn(4, '/')` comparison sees `fork/fix/foo`, so the branch still fails the remote check and `check_draft` warns that a published branch is missing or only local. Match the configured remote prefix rather than assuming the remote is one path component.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058594612,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/75",
+    "path": "src/deps_diet.rs",
+    "line": 978,
+    "original_line": 978,
+    "created_at": "2026-12-26T03:29:58Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Avoid recommending a move when the dependency is also used by tests**\n\nWhen a normal dependency is used by both `build.rs` and `tests/`, `benches/`, or `examples/` (but not main code), this branch labels it build-only and recommends moving it to `[build-dependencies]`. That removes it from the test compilation context and can break those targets; only emit this hint when the dependency is not also used by auxiliary targets.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058594614,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/75",
+    "path": "src/deps_diet.rs",
+    "line": 1075,
+    "original_line": 1075,
+    "created_at": "2026-12-26T03:29:58Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Match direct lock edges to the declared dependency**\n\nWhen a member declares two aliases for different versions of the same package, both direct lock edges have the same package name, so this lookup picks the first edge for each declaration and the `seen` check drops the second. The heavy report then omits a direct dependency and can show the wrong version and `gone` counts; match each declaration to its specific resolved edge.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  },
+  {
+    "id": 5058594617,
+    "user": {
+      "login": "chatgpt-codex-connector[bot]"
+    },
+    "in_reply_to_id": null,
+    "pull_request_url": "https://api.github.com/repos/wehrwolfmann/brighella/pulls/75",
+    "path": "src/deps_diet.rs",
+    "line": 539,
+    "original_line": 539,
+    "created_at": "2026-12-26T03:29:58Z",
+    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Count only active default-feature users**\n\nWhen another package declares an optional dependency with default features enabled but does not activate that optional dependency, its manifest entry still satisfies this condition. It is then listed as an `also_by` user, incorrectly suggesting that disabling defaults for the direct dependency saves nothing; derive these users from active resolved dependency edges.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->"
+  }
+]

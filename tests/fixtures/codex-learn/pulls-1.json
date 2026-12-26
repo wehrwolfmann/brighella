@@ -1,0 +1,452 @@
+[
+  {
+    "number": 75,
+    "title": "deps-diet: where the dependencies of a Cargo project can be cut",
+    "created_at": "2026-12-26T03:23:49Z",
+    "merged_at": null
+  },
+  {
+    "number": 74,
+    "title": "reply-facts: the two notes left on #68",
+    "created_at": "2026-12-26T03:21:04Z",
+    "merged_at": "2026-12-26T03:38:18Z"
+  },
+  {
+    "number": 73,
+    "title": "grade ref: guessed names against a person's rename map",
+    "created_at": "2026-12-26T03:14:39Z",
+    "merged_at": null
+  },
+  {
+    "number": 72,
+    "title": "jar-info --risk: SMS sent in a loop, permissions the manifest does not ask for",
+    "created_at": "2026-12-26T03:05:26Z",
+    "merged_at": null
+  },
+  {
+    "number": 71,
+    "title": "scenarios: do = \"reboot\" reboots a VM stand's machine and goes on after it",
+    "created_at": "2026-12-26T02:41:13Z",
+    "merged_at": "2026-12-26T02:59:12Z"
+  },
+  {
+    "number": 70,
+    "title": "Steps in sight: visible = true, require_visible, scenario-lint",
+    "created_at": "2026-12-26T02:26:31Z",
+    "merged_at": null
+  },
+  {
+    "number": 69,
+    "title": "scenario-lint, count_from, log_limit: numbers from live data in scenarios",
+    "created_at": "2026-12-26T02:26:18Z",
+    "merged_at": null
+  },
+  {
+    "number": 68,
+    "title": "reply-facts: the facts and numbers for an answer to a person",
+    "created_at": "2026-12-26T02:16:29Z",
+    "merged_at": "2026-12-26T03:16:44Z"
+  },
+  {
+    "number": 67,
+    "title": "Usage and README: a short request for a star on GitHub",
+    "created_at": "2026-12-26T02:11:23Z",
+    "merged_at": null
+  },
+  {
+    "number": 66,
+    "title": "Follow-up: Codex notes on #59–#63, land GraphQL and README merges, tests for land's surviving mutants",
+    "created_at": "2026-12-26T01:39:57Z",
+    "merged_at": "2026-12-26T02:56:51Z"
+  },
+  {
+    "number": 65,
+    "title": "faults: check how a program behaves when its surroundings fail",
+    "created_at": "2026-12-26T01:30:16Z",
+    "merged_at": null
+  },
+  {
+    "number": 64,
+    "title": "mutate: do the tests of a branch's new lines catch anything?",
+    "created_at": "2026-12-25T23:30:27Z",
+    "merged_at": "2026-12-25T23:44:58Z"
+  },
+  {
+    "number": 63,
+    "title": "pre-review: look for Codex's old findings in a branch before the PR",
+    "created_at": "2026-12-25T11:57:10Z",
+    "merged_at": "2026-12-26T00:13:23Z"
+  },
+  {
+    "number": 62,
+    "title": "Tests that pass in any folder; quote the beacon's log path",
+    "created_at": "2026-12-25T11:45:27Z",
+    "merged_at": "2026-12-25T23:32:58Z"
+  },
+  {
+    "number": 61,
+    "title": "release-check: one command before a release; po-status: translations and suspicious entries",
+    "created_at": "2026-12-25T11:35:37Z",
+    "merged_at": "2026-12-25T23:30:48Z"
+  },
+  {
+    "number": 60,
+    "title": "path-robust, tools-refresh, ci-lint: three new checks",
+    "created_at": "2026-12-25T11:17:17Z",
+    "merged_at": "2026-12-25T12:01:51Z"
+  },
+  {
+    "number": 59,
+    "title": "inbox: what people wait for from us; merge-sanity: traces of a bad conflict merge",
+    "created_at": "2026-12-25T11:16:38Z",
+    "merged_at": "2026-12-25T11:56:33Z"
+  },
+  {
+    "number": 58,
+    "title": "land: stacked PRs onto main, union of list conflicts, wait for Codex",
+    "created_at": "2026-12-25T10:41:36Z",
+    "merged_at": "2026-12-25T11:28:24Z"
+  },
+  {
+    "number": 57,
+    "title": "jar-info: ask Arlecchino whether a jar is MIDletPascal",
+    "created_at": "2026-12-25T10:32:25Z",
+    "merged_at": "2026-12-25T10:47:26Z"
+  },
+  {
+    "number": 56,
+    "title": "commands: one table of subcommands for both binaries",
+    "created_at": "2026-12-25T10:21:10Z",
+    "merged_at": "2026-12-25T10:27:04Z"
+  },
+  {
+    "number": 55,
+    "title": "Codex notes on #34–#54: fix the real ones",
+    "created_at": "2026-12-25T10:17:14Z",
+    "merged_at": "2026-12-25T10:24:18Z"
+  },
+  {
+    "number": 54,
+    "title": "tests: palm edge-check fakes written out of process too (stacked on #46)",
+    "created_at": "2026-12-25T04:25:56Z",
+    "merged_at": "2026-12-25T10:06:25Z"
+  },
+  {
+    "number": 53,
+    "title": "weblate-watch: the strings still waiting in our translations on Weblate",
+    "created_at": "2026-12-25T03:49:28Z",
+    "merged_at": "2026-12-25T10:03:20Z"
+  },
+  {
+    "number": 52,
+    "title": "load-watch: a night watch over load and heat, and a summary of its log",
+    "created_at": "2026-12-25T03:24:15Z",
+    "merged_at": "2026-12-25T10:00:24Z"
+  },
+  {
+    "number": 51,
+    "title": "j2me-check: pascal-twins suites — our Pascal programs, the MIDletPascal compiler, Arlecchino's recognition",
+    "created_at": "2026-12-25T03:19:21Z",
+    "merged_at": "2026-12-25T09:56:32Z"
+  },
+  {
+    "number": 50,
+    "title": "jar-info --risk: where a J2ME program sends SMS, goes online, calls",
+    "created_at": "2026-12-25T03:08:19Z",
+    "merged_at": "2026-12-25T09:53:20Z"
+  },
+  {
+    "number": 49,
+    "title": "upstream-dupes: look for look-alike issues and PRs upstream before filing",
+    "created_at": "2026-12-25T02:58:25Z",
+    "merged_at": "2026-12-25T09:50:32Z"
+  },
+  {
+    "number": 48,
+    "title": "j2me-check: a cargo-test suite sees the SKIP: of a passed test",
+    "created_at": "2026-12-25T02:43:29Z",
+    "merged_at": "2026-12-25T09:47:13Z"
+  },
+  {
+    "number": 47,
+    "title": "machine-health: check the machine before a run (kernel modules, reboot, heat, room)",
+    "created_at": "2026-12-25T02:35:41Z",
+    "merged_at": "2026-12-25T09:44:48Z"
+  },
+  {
+    "number": 46,
+    "title": "tests: write fake tools out of process (ETXTBSY), match the flaky jar by name",
+    "created_at": "2026-12-25T02:27:42Z",
+    "merged_at": "2026-12-25T09:42:43Z"
+  },
+  {
+    "number": 45,
+    "title": "notifications, codex-review: GitHub notifications and Codex findings, read by the robot",
+    "created_at": "2026-12-25T02:21:20Z",
+    "merged_at": "2026-12-25T09:39:02Z"
+  },
+  {
+    "number": 44,
+    "title": "land: plan and merge a stack of our pull requests",
+    "created_at": "2026-12-25T02:10:52Z",
+    "merged_at": "2026-12-25T09:36:23Z"
+  },
+  {
+    "number": 43,
+    "title": "tests: two flaky tests that lost a race with their neighbours",
+    "created_at": "2026-12-25T02:07:08Z",
+    "merged_at": "2026-12-25T09:33:55Z"
+  },
+  {
+    "number": 42,
+    "title": "package-watch: re-run the checks that wait for a package when it changes",
+    "created_at": "2026-12-25T02:02:41Z",
+    "merged_at": "2026-12-25T09:29:31Z"
+  },
+  {
+    "number": 41,
+    "title": "stand: window_shot reads one X window; stand_run fills {app}",
+    "created_at": "2026-12-25T01:56:47Z",
+    "merged_at": "2026-12-25T09:27:18Z"
+  },
+  {
+    "number": 40,
+    "title": "jar-info: find our J2ME jars and tell what made them",
+    "created_at": "2026-12-25T01:45:54Z",
+    "merged_at": "2026-12-25T09:24:16Z"
+  },
+  {
+    "number": 39,
+    "title": "agents: who of the background agents is busy with what, in one table",
+    "created_at": "2026-12-25T01:31:54Z",
+    "merged_at": "2026-12-25T02:14:54Z"
+  },
+  {
+    "number": 38,
+    "title": "upstream-main: check another project's branch after our pull request is merged",
+    "created_at": "2026-12-25T00:25:55Z",
+    "merged_at": "2026-12-25T02:12:25Z"
+  },
+  {
+    "number": 37,
+    "title": "upstream-status: a summary of our pull requests and bugs in other projects",
+    "created_at": "2026-12-25T00:16:21Z",
+    "merged_at": "2026-12-25T02:09:59Z"
+  },
+  {
+    "number": 36,
+    "title": "j2me-check: a tool-parity suite holds a rewritten tool to the old one's outputs",
+    "created_at": "2026-12-25T00:12:10Z",
+    "merged_at": "2026-12-25T01:49:41Z"
+  },
+  {
+    "number": 35,
+    "title": "grade: the name guesser's grades and the corpus stand's tools in Rust",
+    "created_at": "2026-12-25T00:04:16Z",
+    "merged_at": "2026-12-25T02:04:40Z"
+  },
+  {
+    "number": 34,
+    "title": "j2me-check: an engine-order suite compares Arlecchino's engine lists",
+    "created_at": "2026-12-24T23:25:50Z",
+    "merged_at": "2026-12-25T02:02:17Z"
+  },
+  {
+    "number": 33,
+    "title": "stand: x_class waits for an X window without AT-SPI",
+    "created_at": "2026-12-20T13:55:44Z",
+    "merged_at": "2026-12-25T01:49:02Z"
+  },
+  {
+    "number": 32,
+    "title": "robot: a vm_only scenario runs in its guest",
+    "created_at": "2026-12-20T12:53:13Z",
+    "merged_at": "2026-12-25T01:54:13Z"
+  },
+  {
+    "number": 31,
+    "title": "VM stand: boot installed UEFI disks",
+    "created_at": "2026-12-20T12:53:07Z",
+    "merged_at": "2026-12-25T01:48:04Z"
+  },
+  {
+    "number": 30,
+    "title": "j2me-check: --update-recordings records a stale recording again",
+    "created_at": "2026-12-20T11:35:25Z",
+    "merged_at": "2026-12-20T11:58:58Z"
+  },
+  {
+    "number": 29,
+    "title": "j2me-check: prove the reference midp-rt is the current build",
+    "created_at": "2026-12-20T10:35:37Z",
+    "merged_at": "2026-12-20T11:13:33Z"
+  },
+  {
+    "number": 28,
+    "title": "Stand: Xvfb covers the whole screen, hide/run/fetch, OCR by language, vm_only scenarios",
+    "created_at": "2026-12-20T08:58:13Z",
+    "merged_at": "2026-12-20T09:03:08Z"
+  },
+  {
+    "number": 27,
+    "title": "j2me-check: a game's own port-rust/port-check arguments, resources from the whole jar, ARLECCHINO_HOME",
+    "created_at": "2026-12-19T18:25:52Z",
+    "merged_at": "2026-12-19T18:28:03Z"
+  },
+  {
+    "number": 26,
+    "title": "j2me-check: every check proves it can fail",
+    "created_at": "2026-12-19T17:04:20Z",
+    "merged_at": "2026-12-19T17:06:42Z"
+  },
+  {
+    "number": 25,
+    "title": "Keep inherited descriptors from the robot's children",
+    "created_at": "2026-12-19T17:04:16Z",
+    "merged_at": "2026-12-19T17:06:38Z"
+  },
+  {
+    "number": 24,
+    "title": "Scenarios: whole words, a sharper untranslated check, a time limit for session-stand runs",
+    "created_at": "2026-12-19T15:19:40Z",
+    "merged_at": "2026-12-19T15:21:52Z"
+  },
+  {
+    "number": 23,
+    "title": "j2me-check: bytecode audits and name grades (--audits)",
+    "created_at": "2026-12-19T15:10:01Z",
+    "merged_at": "2026-12-19T15:12:24Z"
+  },
+  {
+    "number": 22,
+    "title": "pkg-cache: do not hand the caller's descriptors to the long-lived container",
+    "created_at": "2026-12-19T13:38:06Z",
+    "merged_at": "2026-12-19T13:42:00Z"
+  },
+  {
+    "number": 21,
+    "title": "J2ME checks, Arlecchino runtime suites and an automatic player",
+    "created_at": "2026-12-19T12:28:36Z",
+    "merged_at": "2026-12-19T12:31:31Z"
+  },
+  {
+    "number": 20,
+    "title": "Pictures: do not judge cards cut by the view's edge; OCR keeps punctuation",
+    "created_at": "2026-12-17T23:44:30Z",
+    "merged_at": "2026-12-17T23:46:49Z"
+  },
+  {
+    "number": 19,
+    "title": "Stand: a store item's picture and file",
+    "created_at": "2026-12-12T10:43:16Z",
+    "merged_at": "2026-12-12T10:45:09Z"
+  },
+  {
+    "number": 18,
+    "title": "Ink: read the screen again while the cards in view change",
+    "created_at": "2026-12-12T10:42:08Z",
+    "merged_at": "2026-12-12T10:42:53Z"
+  },
+  {
+    "number": 17,
+    "title": "Ink: a row ink from edge to edge is no letter",
+    "created_at": "2026-12-12T10:39:58Z",
+    "merged_at": "2026-12-12T10:40:43Z"
+  },
+  {
+    "number": 16,
+    "title": "scroll: turn the wheel over the part of the element in view",
+    "created_at": "2026-12-12T10:38:23Z",
+    "merged_at": "2026-12-12T10:39:08Z"
+  },
+  {
+    "number": 15,
+    "title": "Stand: copy a package file of this machine into the stand",
+    "created_at": "2026-12-12T09:01:43Z",
+    "merged_at": "2026-12-12T09:03:07Z"
+  },
+  {
+    "number": 14,
+    "title": "Steps: own_pictures, and a slow network for the stand",
+    "created_at": "2026-12-12T00:17:18Z",
+    "merged_at": "2026-12-12T00:18:10Z"
+  },
+  {
+    "number": 13,
+    "title": "New step reachable: in view or reached by a scroll bar, never the wheel",
+    "created_at": "2026-12-11T23:57:38Z",
+    "merged_at": "2026-12-11T23:58:31Z"
+  },
+  {
+    "number": 12,
+    "title": "Stand: restart a process the app started, on any stand",
+    "created_at": "2026-12-11T20:55:04Z",
+    "merged_at": "2026-12-11T20:55:56Z"
+  },
+  {
+    "number": 11,
+    "title": "Ink: hold the letters against their element, not tesseract's box",
+    "created_at": "2026-12-11T19:09:46Z",
+    "merged_at": "2026-12-11T19:11:03Z"
+  },
+  {
+    "number": 10,
+    "title": "VM and login stands: console user, guest files, GDM and GNOME logins, host input",
+    "created_at": "2026-12-11T09:12:53Z",
+    "merged_at": "2026-12-11T09:13:28Z"
+  },
+  {
+    "number": 9,
+    "title": "Stand: window_kind, a scenario for one kind of window",
+    "created_at": "2026-12-11T09:03:49Z",
+    "merged_at": "2026-12-11T09:04:24Z"
+  },
+  {
+    "number": 8,
+    "title": "OCR: a no_text step, live reads of the app window, Polish and Portuguese",
+    "created_at": "2026-12-11T08:50:14Z",
+    "merged_at": "2026-12-11T08:51:21Z"
+  },
+  {
+    "number": 7,
+    "title": "Placement: an item cut by the window's edge is not wholly in view",
+    "created_at": "2026-12-11T08:41:22Z",
+    "merged_at": "2026-12-11T08:41:58Z"
+  },
+  {
+    "number": 6,
+    "title": "Stand screen size and more layout checks",
+    "created_at": "2026-12-11T00:25:12Z",
+    "merged_at": "2026-12-11T00:26:19Z"
+  },
+  {
+    "number": 5,
+    "title": "Steps guest_run and a session stand for autostart",
+    "created_at": "2026-12-11T00:14:19Z",
+    "merged_at": "2026-12-11T00:14:58Z"
+  },
+  {
+    "number": 4,
+    "title": "VM stand: run a scenario inside a virtual machine of its own",
+    "created_at": "2026-12-11T00:02:09Z",
+    "merged_at": "2026-12-11T00:03:16Z"
+  },
+  {
+    "number": 3,
+    "title": "Stand: the system the window sees, and what it leaves behind",
+    "created_at": "2026-12-10T23:50:25Z",
+    "merged_at": "2026-12-10T23:51:00Z"
+  },
+  {
+    "number": 2,
+    "title": "Checks for pages of cards and their layout",
+    "created_at": "2026-12-10T23:37:32Z",
+    "merged_at": "2026-12-10T23:38:07Z"
+  },
+  {
+    "number": 1,
+    "title": "Steps that find things by the text on screen",
+    "created_at": "2026-12-10T23:27:11Z",
+    "merged_at": "2026-12-10T23:27:57Z"
+  }
+]
