@@ -1,0 +1,48 @@
+{
+  "number": 67,
+  "title": "Usage and README: a short request for a star on GitHub",
+  "state": "OPEN",
+  "isDraft": false,
+  "headRefName": "docs/star-request",
+  "baseRefName": "main",
+  "headRefOid": "f7f89a9495297efa1b828a7d97caabcf557f701d",
+  "mergeable": "UNKNOWN",
+  "mergeStateStatus": "UNKNOWN",
+  "isCrossRepository": false,
+  "author": {
+    "login": "wehrwolfmann"
+  },
+  "files": [
+    {
+      "path": "CHANGELOG.md"
+    },
+    {
+      "path": "README.md"
+    },
+    {
+      "path": "src/bin/brighella.rs"
+    }
+  ],
+  "commits": [
+    {
+      "oid": "f7f89a9495297efa1b828a7d97caabcf557f701d",
+      "messageHeadline": "Usage and README: a short request for a star on GitHub",
+      "authoredDate": "2026-12-26T02:11:19Z",
+      "committedDate": "2026-12-26T02:11:19Z"
+    }
+  ],
+  "statusCheckRollup": [
+    {
+      "__typename": "CheckRun",
+      "name": "Formatting",
+      "status": "COMPLETED",
+      "conclusion": "SUCCESS"
+    },
+    {
+      "__typename": "CheckRun",
+      "name": "Build and test",
+      "status": "COMPLETED",
+      "conclusion": "SUCCESS"
+    }
+  ]
+}

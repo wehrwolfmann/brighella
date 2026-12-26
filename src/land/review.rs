@@ -10,6 +10,8 @@ use serde_json::Value;
 
 const MARK: &str = "<!-- codex-review-state:v1 ";
 const LIMIT: &str = "usage limits";
+/// Codex's receipt of a finished review.
+const RECEIPT: &str = "<!-- codex-review-receipt:v1";
 
 /// What Codex's review says.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,8 +26,10 @@ pub enum Review {
         findings: bool,
         unresolved: bool,
     },
-    /// Out of quota: no review was made.
-    Limit,
+    /// Out of quota: no review was made. `since`: when Codex first said so
+    /// after its last finished review (UTC); `commit`: the commit of its
+    /// failed state comment, empty when there is none.
+    Limit { since: String, commit: String },
     /// Finished without a review, for another reason.
     Failed { commit: String },
 }
@@ -52,7 +56,10 @@ impl Review {
                     " (resolved)"
                 }
             ),
-            Review::Limit => "no review: Codex usage limits reached".into(),
+            Review::Limit { since, .. } => format!(
+                "Codex on its limit (usage limits, since {}), waiting",
+                local_hm(since)
+            ),
             Review::Failed { commit } => format!("review failed ({})", c(commit)),
         }
     }
@@ -86,6 +93,66 @@ pub fn state_of(body: &str) -> Option<Value> {
     serde_json::from_str(body[start..end].trim()).ok()
 }
 
+/// When Codex hit its limit on this PR: its first limit notice after the
+/// last review it finished ([`last_done`]); the newest notice when none is
+/// after it. Empty when there is no notice.
+fn limit_start(comments: &[Value], limits: &[&&Value]) -> String {
+    let done = last_done(comments).unwrap_or_default();
+    let at: Vec<&str> = limits.iter().map(|c| s(c, "created_at")).collect();
+    at.iter()
+        .filter(|t| **t > done.as_str())
+        .min()
+        .or_else(|| at.iter().max())
+        .copied()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The newest limit notice of Codex in these comments (UTC), if any.
+pub fn last_limit(comments: &[Value]) -> Option<String> {
+    comments
+        .iter()
+        .filter(|c| is_codex(c) && s(c, "body").contains(LIMIT) && state_of(s(c, "body")).is_none())
+        .map(|c| s(c, "created_at").to_string())
+        .max()
+}
+
+/// When Codex last finished a review here (UTC): a receipt or a completed
+/// state comment. Its limit is over when this is newer than the limit.
+pub fn last_done(comments: &[Value]) -> Option<String> {
+    comments
+        .iter()
+        .filter(|c| is_codex(c))
+        .filter_map(|c| {
+            let body = s(c, "body");
+            if state_of(body).is_some_and(|st| {
+                st.pointer("/code_review/status").and_then(Value::as_str) == Some("completed")
+            }) {
+                Some(s(c, "updated_at").to_string())
+            } else if body.contains(RECEIPT) {
+                Some(s(c, "created_at").to_string())
+            } else {
+                None
+            }
+        })
+        .max()
+}
+
+/// Local `HH:MM` of a UTC time stamp; `??:??` when it cannot be read.
+pub fn local_hm(utc: &str) -> String {
+    let Some(t) = crate::inbox::secs_of(utc).and_then(|t| libc::time_t::try_from(t).ok()) else {
+        return "??:??".into();
+    };
+    // SAFETY: localtime_r into a zeroed struct of our own.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return "??:??".into();
+        }
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
 /// Reads the PR's issue comments (REST, `user.login`, `created_at`,
 /// `updated_at`, `body`). `cutoff` is the date of the PR's last commit: a
 /// limit notice older than it speaks of an earlier review.
@@ -104,12 +171,13 @@ pub fn review_of(comments: &[Value], cutoff: &str) -> Review {
     let limit_now = limits
         .iter()
         .any(|c| !cutoff.is_empty() && s(c, "created_at") > cutoff);
+    let since = limit_start(comments, &limits);
+    let limit = |commit: &str| Review::Limit {
+        since: since.clone(),
+        commit: commit.to_string(),
+    };
     let Some(st) = state else {
-        return if limit_now {
-            Review::Limit
-        } else {
-            Review::None
-        };
+        return if limit_now { limit("") } else { Review::None };
     };
     let cr = st.get("code_review").cloned().unwrap_or(Value::Null);
     let commit = s(&cr, "commit_sha").to_string();
@@ -121,10 +189,10 @@ pub fn review_of(comments: &[Value], cutoff: &str) -> Review {
             findings: flag("has_any_findings"),
             unresolved: flag("has_unresolved_findings"),
         },
-        Some("failed") if limit_now || !limits.is_empty() => Review::Limit,
+        Some("failed") if limit_now || !limits.is_empty() => limit(&commit),
         Some("failed") => Review::Failed { commit },
         Some(_) => Review::Running { commit },
-        None if limit_now => Review::Limit,
+        None if limit_now => limit(""),
         None => Review::None,
     }
 }
@@ -180,11 +248,26 @@ mod tests {
             ],
             cut,
         );
-        assert_eq!(r, Review::Limit);
+        assert_eq!(
+            r,
+            Review::Limit {
+                since: "2026-12-25T10:00:02Z".into(),
+                commit: "c5125b9ce88e".into()
+            }
+        );
+        assert!(
+            r.word()
+                .starts_with("Codex on its limit (usage limits, since "),
+            "{}",
+            r.word()
+        );
         // The limit notice alone, after the last commit.
         assert_eq!(
             review_of(&[comment(BOT, at, LIMIT_TEXT)], cut),
-            Review::Limit
+            Review::Limit {
+                since: at.into(),
+                commit: String::new()
+            }
         );
         // An old limit notice and a later completed review: the review stands.
         let r = review_of(
@@ -265,6 +348,35 @@ mod tests {
             ],
             "2026-12-20T00:00:00Z",
         );
-        assert_eq!(r, Review::Limit);
+        assert!(matches!(r, Review::Limit { .. }), "{r:?}");
+    }
+
+    /// The limit began at the first notice after the last finished review
+    /// (a receipt), not at an older notice before it nor at a later repeat.
+    #[test]
+    fn the_limit_starts_after_the_last_finished_review() {
+        let receipt =
+            "<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues.";
+        let comments = [
+            comment(BOT, "2026-12-24T08:00:00Z", LIMIT_TEXT),
+            comment(BOT, "2026-12-25T09:00:00Z", receipt),
+            comment(BOT, "2026-12-26T04:01:08Z", LIMIT_TEXT),
+            comment(BOT, "2026-12-26T05:47:39Z", LIMIT_TEXT),
+            comment(BOT, "2026-12-26T05:47:37Z", &state("failed", true, true)),
+        ];
+        match review_of(&comments, "2026-12-26T00:00:00Z") {
+            Review::Limit { since, .. } => assert_eq!(since, "2026-12-26T04:01:08Z"),
+            r => panic!("{r:?}"),
+        }
+        assert_eq!(
+            last_done(&comments).as_deref(),
+            Some("2026-12-25T09:00:00Z")
+        );
+        assert_eq!(
+            last_limit(&comments).as_deref(),
+            Some("2026-12-26T05:47:39Z")
+        );
+        assert_eq!(local_hm("not a time"), "??:??");
+        assert_eq!(local_hm("2026-12-26T04:01:08Z").len(), 5);
     }
 }

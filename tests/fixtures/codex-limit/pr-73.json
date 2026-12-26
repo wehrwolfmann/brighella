@@ -1,0 +1,69 @@
+{
+  "number": 73,
+  "title": "grade ref: guessed names against a person's rename map",
+  "state": "OPEN",
+  "isDraft": false,
+  "headRefName": "steps/twin-grade",
+  "baseRefName": "main",
+  "headRefOid": "f0cc50748c104897bd1bf8faa1595e5c37b5293e",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "isCrossRepository": false,
+  "author": {
+    "login": "wehrwolfmann"
+  },
+  "files": [
+    {
+      "path": "CHANGELOG.md"
+    },
+    {
+      "path": "src/name_grade.rs"
+    }
+  ],
+  "commits": [
+    {
+      "oid": "82a3b9eecea9a170e5ecb05d7e5babd7c8c9cf76",
+      "messageHeadline": "grade ref: guessed names against a person's rename map",
+      "authoredDate": "2026-12-26T02:59:47Z",
+      "committedDate": "2026-12-26T03:08:10Z"
+    },
+    {
+      "oid": "37ea312997d6f44ce12a0942f287abe48f09fb0c",
+      "messageHeadline": "grade ref: keep classes of one simple name in two packages apart",
+      "authoredDate": "2026-12-26T03:32:57Z",
+      "committedDate": "2026-12-26T03:32:57Z"
+    },
+    {
+      "oid": "df4bdce8e4161e1bb9fc55fbdd59747ff791960f",
+      "messageHeadline": "Merge remote-tracking branch 'origin/main' into steps/twin-grade",
+      "authoredDate": "2026-12-26T03:41:48Z",
+      "committedDate": "2026-12-26T03:41:48Z"
+    },
+    {
+      "oid": "69d7ca9a5a3bf744ab115a7019fe41289c5f73d4",
+      "messageHeadline": "grade ref: a simple name two mapped classes share is not taken for ja…",
+      "authoredDate": "2026-12-26T04:04:07Z",
+      "committedDate": "2026-12-26T04:04:07Z"
+    },
+    {
+      "oid": "f0cc50748c104897bd1bf8faa1595e5c37b5293e",
+      "messageHeadline": "grade ref: a simple name several mapped classes share is one of them",
+      "authoredDate": "2026-12-26T04:19:06Z",
+      "committedDate": "2026-12-26T04:19:06Z"
+    }
+  ],
+  "statusCheckRollup": [
+    {
+      "__typename": "CheckRun",
+      "name": "Formatting",
+      "status": "COMPLETED",
+      "conclusion": "SUCCESS"
+    },
+    {
+      "__typename": "CheckRun",
+      "name": "Build and test",
+      "status": "COMPLETED",
+      "conclusion": "SUCCESS"
+    }
+  ]
+}

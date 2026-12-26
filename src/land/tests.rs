@@ -338,6 +338,7 @@ impl Lab {
             no_codex_ok: false,
             check: String::new(),
             merged_limit: 1000,
+            limit_state: None,
         }
     }
 

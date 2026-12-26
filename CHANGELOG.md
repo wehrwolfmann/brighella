@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Added — `land` knows Codex's usage limit: a review that failed on "You
+  have reached your Codex usage limits" reads "Codex on its limit (usage
+  limits, since HH:MM), waiting", not "no review"; when the limit began is
+  kept in `$XDG_CACHE_HOME/brighella/codex-limit.json`, so a PR Codex has
+  not answered yet says so too. `land --rerequest-reviews [--dry-run]`
+  writes `@codex review` after the reset into every open PR of ours whose
+  last review failed on the limit, once per head; it asks the first PR,
+  waits for the answer and stops (exit 3) when Codex is still on its limit.
+  Without the network it is an error. Tests on recorded gh answers.
+  `docs/land.md`.
+- Added — `locale-matrix`: runs the tests under `LANG=C.UTF-8` and
+  `LANG=ru_RU.UTF-8` (or `--locale` …), each in parallel and with
+  `--test-threads=1`, and sorts the failed tests: depend on the locale,
+  depend on running in parallel (shared process or global state), fail only
+  one-at-a-time, fail in every run. A run that failed with no test named is
+  BROKEN. Through `heavy-run`. `docs/locale-matrix.md`.
+- Added — `flag-matrix`: runs a script of ours in its plan-only mode (its
+  dry-run flag, or an environment variable from the config) for every
+  combination of its flags with sets of positional arguments, and finds the
+  flags that change nothing in a combination (SILENT) and the cases whose
+  exit code or output is not the expected one. `docs/flag-matrix.md`, with
+  an example config for Rexon's `scripts/check`.
 - Fixed — what was left after the reviews of #58–#63:
   - `inbox`: check runs that are queued or in progress are "CI still
     running", not a clean PR; a PR whose `mergeable` is still null is read

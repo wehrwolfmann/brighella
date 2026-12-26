@@ -19,7 +19,11 @@
 //! `gh pr merge --squash --delete-branch` and believes the merge only when
 //! GitHub shows the PR MERGED. The first stop ends the run. Nothing outside
 //! the list is touched.
+//!
+//! `--rerequest-reviews` asks Codex again (`@codex review`, once per head)
+//! in the PRs whose review failed on its usage limit (see [`limit`]).
 
+pub mod limit;
 pub mod resolve;
 pub mod review;
 
@@ -80,6 +84,9 @@ pub struct Opts {
     /// The most merged PRs read when looking for a stack's parent; a
     /// list this long counts as cut.
     pub merged_limit: usize,
+    /// Where the Codex usage limit is remembered between runs (see
+    /// [`limit`]); `None`: nowhere.
+    pub limit_state: Option<PathBuf>,
 }
 
 impl Default for Opts {
@@ -99,6 +106,7 @@ impl Default for Opts {
             no_codex_ok: false,
             check: DEFAULT_CHECK.into(),
             merged_limit: 1000,
+            limit_state: Some(limit::default_path()),
         }
     }
 }
@@ -590,7 +598,10 @@ fn review_verdict(o: &Opts, r: &Review) -> Result<String, String> {
         }
     };
     match r {
-        Review::Limit => owner_ok("usage limits reached, no review"),
+        Review::Limit { since, .. } => owner_ok(&format!(
+            "usage limits reached (since {}), no review",
+            review::local_hm(since)
+        )),
         Review::Failed { .. } => owner_ok(&r.word()),
         Review::Running { .. } => owner_ok(&format!(
             "the review still runs after {} min",
@@ -694,14 +705,16 @@ fn ask_review(o: &Opts, repo: &str, pr: &Pr, head: &str) -> Result<String, Strin
     loop {
         let comments = issue_comments(o, repo, n)?;
         if review::limit_since(&comments, &asked) {
-            return review_verdict(o, &Review::Limit);
+            let since = review::last_limit(&comments).unwrap_or_default();
+            let commit = String::new();
+            return review_verdict(o, &Review::Limit { since, commit });
         }
         let r = review::review_of(&comments, &pr.last_commit_at);
         match &r {
             Review::Done { commit, .. } | Review::Failed { commit } if commit == head => {
                 return review_verdict(o, &r)
             }
-            Review::Limit => return review_verdict(o, &r),
+            Review::Limit { .. } => return review_verdict(o, &r),
             _ => {}
         }
         if start.elapsed() >= o.codex_wait {
@@ -1270,6 +1283,9 @@ pub struct Plan {
     pub repo: String,
     pub rows: Vec<PlanRow>,
     pub order: Vec<u64>,
+    /// "Codex on its limit (since HH:MM), waiting" while it is (from this
+    /// look and the state file).
+    pub limit: Option<String>,
 }
 
 impl Plan {
@@ -1318,19 +1334,46 @@ fn conflict_of(o: &Opts, repo: &str, p: &Pr) -> (Conflict, Option<Stack>, Option
     (c, stack, err)
 }
 
+/// The most open PRs of ours read at once.
+const OPEN_LIMIT: usize = 200;
+
+/// The open PRs of ours in `repo`, by number.
+fn open_ours(o: &Opts, repo: &str) -> Result<Vec<u64>, String> {
+    let v = o.gh_json(&[
+        "pr",
+        "list",
+        "--repo",
+        repo,
+        "--state",
+        "open",
+        "--author",
+        "@me",
+        "--json",
+        "number",
+        "--limit",
+        &OPEN_LIMIT.to_string(),
+    ])?;
+    let mut n: Vec<u64> = v
+        .as_array()
+        .ok_or("gh pr list: the answer is not a list")?
+        .iter()
+        .map(|p| p.get("number").and_then(Value::as_u64))
+        .collect::<Option<_>>()
+        .ok_or("gh pr list: a PR without a number")?;
+    // A full list may be cut: name the PRs rather than act on a part.
+    if n.len() >= OPEN_LIMIT {
+        return Err(format!(
+            "{OPEN_LIMIT} or more open PRs of ours in {repo}: the list may be cut; name the PRs"
+        ));
+    }
+    n.sort_unstable();
+    Ok(n)
+}
+
 pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
     let repo = o.repo_name()?;
     let numbers: Vec<u64> = if numbers.is_empty() {
-        let v = o.gh_json(&[
-            "pr", "list", "--repo", &repo, "--state", "open", "--author", "@me", "--json",
-            "number", "--limit", "200",
-        ])?;
-        let mut n: Vec<u64> = v
-            .as_array()
-            .map(|a| a.iter().filter_map(|p| p.get("number")?.as_u64()).collect())
-            .unwrap_or_default();
-        n.sort_unstable();
-        n
+        open_ours(o, &repo)?
     } else {
         numbers.to_vec()
     };
@@ -1339,6 +1382,7 @@ pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
         .map(|n| load_pr(o, &repo, *n))
         .collect::<Result<Vec<_>, _>>()?;
     let open: Vec<&Pr> = prs.iter().filter(|p| p.state == "OPEN").collect();
+    let mut seen = limit::Seen::default();
     let mut rows = Vec::new();
     for p in &prs {
         let mut blockers = Vec::new();
@@ -1354,7 +1398,9 @@ pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
             (c, s)
         };
         let codex = codex_notes(o, &repo, p.number, &p.last_commit_at)?;
-        let review = review::review_of(&issue_comments(o, &repo, p.number)?, &p.last_commit_at);
+        let comments = issue_comments(o, &repo, p.number)?;
+        let review = review::review_of(&comments, &p.last_commit_at);
+        seen.add(&review, &comments);
         let review_note = if p.state == "OPEN" && !p.fork {
             let onto = stack.as_ref().map_or(p.base.as_str(), |s| s.onto.as_str());
             stale_review(o, p, onto, &review, &p.head_oid)
@@ -1398,11 +1444,20 @@ pub fn plan(o: &Opts, numbers: &[u64]) -> Result<Plan, String> {
         });
     }
     let order = merge_order(&open.into_iter().cloned().collect::<Vec<_>>());
-    Ok(Plan { repo, rows, order })
+    let limit = limit::remember(o, &seen).word();
+    Ok(Plan {
+        repo,
+        rows,
+        order,
+        limit,
+    })
 }
 
 pub fn render_plan(p: &Plan) -> String {
     let mut s = format!("land --plan: {} open PR(s) in {}\n", p.rows.len(), p.repo);
+    if let Some(l) = &p.limit {
+        s += &format!("{l}; after the reset `land --rerequest-reviews` asks again\n");
+    }
     for r in &p.rows {
         let pr = &r.pr;
         s += &format!(
@@ -1426,7 +1481,10 @@ pub fn render_plan(p: &Plan) -> String {
         } else {
             ""
         };
-        s += &format!("  Codex review: {}{wait}\n", r.review.word());
+        match (&r.review, &p.limit) {
+            (Review::None, Some(l)) => s += &format!("  Codex review: none yet — {l}\n"),
+            _ => s += &format!("  Codex review: {}{wait}\n", r.review.word()),
+        }
         if let Some(note) = &r.review_note {
             let ask = if note.contains("stale") {
                 " — --apply asks `@codex review` once and waits"
@@ -1972,6 +2030,7 @@ pub fn parse_list(s: &str) -> Result<Vec<u64>, String> {
 
 const USAGE: &str = "usage: brighella land --plan [--repo OWNER/REPO] [PR…]
        brighella land --apply N,N,… [--repo OWNER/REPO]
+       brighella land --rerequest-reviews [--dry-run] [--repo OWNER/REPO] [PR…]
   --checkout DIR     the local clone (default: the current folder)
   --work-dir DIR     where worktrees of our own go (default: ~/build)
   --ci-timeout MIN   wait for the CI at most this long (default: 20)
@@ -1981,11 +2040,21 @@ const USAGE: &str = "usage: brighella land --plan [--repo OWNER/REPO] [PR…]
   --check CMD        the local checks after a conflict resolved by keeping
                      both sides (sh -c, in the worktree; '' for none;
                      default: fmt --check, clippy -D warnings, tests via heavy-run)
-  --poll SECS        between looks at GitHub (default: 20)";
+  --poll SECS        between looks at GitHub (default: 20)
+  --rerequest-reviews  after Codex's limit is reset: `@codex review` in every
+                     open PR of ours whose last review failed on the limit,
+                     once per head; stops (exit 3) when Codex answers the
+                     first with its limit again
+  --dry-run          with --rerequest-reviews: only tell what would be asked
+  --answer-wait MIN  wait for Codex to answer the first ask (default: 3)
+  --state FILE       where the Codex limit is remembered
+                     (default: $XDG_CACHE_HOME/brighella/codex-limit.json)";
 
 pub fn main(args: &[String]) -> i32 {
     let mut o = Opts::default();
     let (mut plan_mode, mut apply_list, mut numbers) = (false, None::<Vec<u64>>, Vec::new());
+    let (mut rerequest, mut dry_run) = (false, false);
+    let mut answer_wait = Duration::from_secs(3 * 60);
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -2016,6 +2085,10 @@ pub fn main(args: &[String]) -> i32 {
                 "--ci-timeout" => o.ci_timeout = minutes(value()?, key)?,
                 "--codex-wait" => o.codex_wait = minutes(value()?, key)?,
                 "--no-codex-ok" => o.no_codex_ok = true,
+                "--rerequest-reviews" => rerequest = true,
+                "--dry-run" => dry_run = true,
+                "--answer-wait" => answer_wait = minutes(value()?, key)?,
+                "--state" => o.limit_state = Some(PathBuf::from(value()?)),
                 "--check" => o.check = value()?,
                 "--poll" => {
                     let s: u64 = value()?.parse().map_err(|_| "--poll: seconds")?;
@@ -2035,6 +2108,30 @@ pub fn main(args: &[String]) -> i32 {
             return 2;
         }
         i += 1;
+    }
+    if rerequest {
+        if plan_mode || apply_list.is_some() {
+            eprintln!("brighella land: --rerequest-reviews goes alone, without --plan or --apply");
+            eprintln!("{USAGE}");
+            return 2;
+        }
+        return match limit::rerequest(&o, &numbers, dry_run, answer_wait) {
+            Ok(r) => {
+                print!("{}", limit::render(&r));
+                limit::code(&r)
+            }
+            Err(e) => {
+                eprintln!("brighella land: {e}");
+                1
+            }
+        };
+    }
+    if dry_run {
+        eprintln!(
+            "brighella land: --dry-run goes with --rerequest-reviews (--plan only looks anyway)"
+        );
+        eprintln!("{USAGE}");
+        return 2;
     }
     match (plan_mode, apply_list) {
         (true, None) => match plan(&o, &numbers) {

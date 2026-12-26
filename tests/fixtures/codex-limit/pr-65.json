@@ -1,0 +1,117 @@
+{
+  "number": 65,
+  "title": "faults: check how a program behaves when its surroundings fail",
+  "state": "OPEN",
+  "isDraft": false,
+  "headRefName": "steps/faults",
+  "baseRefName": "main",
+  "headRefOid": "90c9399b6841c43ed391ba7684b926ad79c55d91",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "CLEAN",
+  "isCrossRepository": false,
+  "author": {
+    "login": "wehrwolfmann"
+  },
+  "files": [
+    {
+      "path": "CHANGELOG.md"
+    },
+    {
+      "path": "README.md"
+    },
+    {
+      "path": "docs/faults.example.toml"
+    },
+    {
+      "path": "docs/faults.md"
+    },
+    {
+      "path": "src/commands.rs"
+    },
+    {
+      "path": "src/faults.rs"
+    },
+    {
+      "path": "src/faults/tests.rs"
+    },
+    {
+      "path": "src/lib.rs"
+    }
+  ],
+  "commits": [
+    {
+      "oid": "dc2602f7d709197ff998697365ce457bf423f6c8",
+      "messageHeadline": "faults: check how a program behaves when its surroundings fail",
+      "authoredDate": "2026-12-26T01:27:49Z",
+      "committedDate": "2026-12-26T01:27:49Z"
+    },
+    {
+      "oid": "ebb729488a790bb05b6b8195f0c92f4b4b021c3b",
+      "messageHeadline": "faults: give modes back after a failed chmod, refuse a symlinked targ…",
+      "authoredDate": "2026-12-26T02:14:26Z",
+      "committedDate": "2026-12-26T02:14:26Z"
+    },
+    {
+      "oid": "d7710ee2d5fe424b231681ca63e7e665aff1eea6",
+      "messageHeadline": "faults: clippy and quoting in the new tests",
+      "authoredDate": "2026-12-26T02:27:56Z",
+      "committedDate": "2026-12-26T02:27:56Z"
+    },
+    {
+      "oid": "a2624b90a20dc1a192e855e0f1d61c7a3680031b",
+      "messageHeadline": "faults: a missing program is a config error even where the fault cann…",
+      "authoredDate": "2026-12-26T02:39:37Z",
+      "committedDate": "2026-12-26T02:39:37Z"
+    },
+    {
+      "oid": "212a9eba6ca992193400596d8483debfa5ea76c6",
+      "messageHeadline": "faults: fail closed on a folder that cannot be listed, in snapshots a…",
+      "authoredDate": "2026-12-26T03:03:13Z",
+      "committedDate": "2026-12-26T03:03:13Z"
+    },
+    {
+      "oid": "726022116a96d0304d3efe91a1834c712149cfe8",
+      "messageHeadline": "faults: a type for snapshots (clippy)",
+      "authoredDate": "2026-12-26T03:12:50Z",
+      "committedDate": "2026-12-26T03:12:50Z"
+    },
+    {
+      "oid": "aeb154cd79fc98af9dc5693447da72111366990e",
+      "messageHeadline": "Merge origin/main into steps/faults",
+      "authoredDate": "2026-12-26T03:12:57Z",
+      "committedDate": "2026-12-26T03:12:57Z"
+    },
+    {
+      "oid": "c063e2c2aaafc2ad416a967d953d170585bb83fe",
+      "messageHeadline": "faults: guard the folder above a read-only target, refuse links insid…",
+      "authoredDate": "2026-12-26T03:27:10Z",
+      "committedDate": "2026-12-26T03:27:10Z"
+    },
+    {
+      "oid": "2bcfb6cfc56a3ab4e0efdeab0dde1d990d21b862",
+      "messageHeadline": "faults: refuse links in a disk-full target, stop the systemd-run unit…",
+      "authoredDate": "2026-12-26T03:54:58Z",
+      "committedDate": "2026-12-26T03:54:58Z"
+    },
+    {
+      "oid": "90c9399b6841c43ed391ba7684b926ad79c55d91",
+      "messageHeadline": "faults: run_cmd takes the opened log and the unit (clippy)",
+      "authoredDate": "2026-12-26T04:10:59Z",
+      "committedDate": "2026-12-26T04:10:59Z"
+    }
+  ],
+  "statusCheckRollup": [
+    {
+      "__typename": "CheckRun",
+      "name": "Formatting",
+      "status": "COMPLETED",
+      "conclusion": "SUCCESS"
+    },
+    {
+      "__typename": "CheckRun",
+      "name": "Build and test",
+      "status": "COMPLETED",
+      "conclusion": "SUCCESS"
+    }
+  ]
+}
