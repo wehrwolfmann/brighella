@@ -3446,9 +3446,27 @@ pub struct RefRow {
 /// through `rmap`; a member pairs only with one of a matching descriptor.
 pub fn ref_rows(refs: &[RefEntry], rmap: &RenameMap, map_text: &str) -> Vec<RefRow> {
     let m = parse_map(map_text);
-    let mut new2was: HashMap<String, String> = HashMap::new();
+    // A class's full name (`p.Item`; the jar name's package when the line
+    // has none) → its jar name; a simple name only while one class has it,
+    // so two `Item`s of two packages never stand for each other.
+    let mut full2was: HashMap<String, String> = HashMap::new();
+    let mut simple2was: HashMap<String, Option<String>> = HashMap::new();
     for c in &m {
-        new2was.insert(simple_name(&c.name).to_string(), c.was.replace('.', "/"));
+        let was_dots = c.was.replace('/', ".");
+        let was = was_dots.replace('.', "/");
+        let full = match (c.name.contains('.'), was_dots.rsplit_once('.')) {
+            (false, Some((pkg, _))) => format!("{pkg}.{}", c.name),
+            _ => c.name.clone(),
+        };
+        full2was.insert(full, was.clone());
+        simple2was
+            .entry(simple_name(&c.name).to_string())
+            .and_modify(|w| {
+                if w.as_deref() != Some(was.as_str()) {
+                    *w = None;
+                }
+            })
+            .or_insert(Some(was));
     }
     let tdesc = |t: &str| -> String {
         let (t, dims) = bare_type(t);
@@ -3456,7 +3474,12 @@ pub fn ref_rows(refs: &[RefEntry], rmap: &RenameMap, map_text: &str) -> Vec<RefR
             Some(p) => p.to_string(),
             None => {
                 let s = simple_name(&t);
-                if let Some(w) = new2was.get(s) {
+                let user = if t.contains('.') {
+                    full2was.get(&t).cloned()
+                } else {
+                    simple2was.get(s).cloned().flatten()
+                };
+                if let Some(w) = user {
                     format!("L{w};")
                 } else if let Some(j) = lookup(JL, s) {
                     format!("L{j};")
@@ -4877,5 +4900,39 @@ mod twin_tool_tests {
         let (ok, blind, log) = self_test();
         assert_eq!(blind, 0, "{log}");
         assert!(ok >= 12);
+    }
+
+    #[test]
+    fn ref_rows_keep_two_classes_of_one_simple_name_apart() {
+        // two `Item`s, one in package p and one in q; r takes either
+        let refs =
+            parse_ref_map("r.c:(Lp/a;)V=useFirst\nr.c:(Lq/a;)V=useSecond\nr.d:Lp/a;=firstItem\n").0;
+        let guess = "class Item /* was p.a */ {\n}\n\
+            class Item /* was q.a */ {\n}\n\
+            class r /* was r */ {\n\
+            \x20   p.Item firstItem /* was d */; // auto: type 0.40 type p.Item\n\
+            \x20   void useFirst(p.Item it) /* was c */; // auto: api 0.80 x\n\
+            \x20   void useSecond(q.Item it) /* was c */; // auto: api 0.80 x\n\
+            }\n";
+        let rows = ref_rows(&refs, &[], guess);
+        let got: Vec<(&str, Option<&str>)> = rows
+            .iter()
+            .map(|r| (r.entry.name.as_str(), r.pred.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("useFirst", Some("useFirst")),
+                ("useSecond", Some("useSecond")),
+                ("firstItem", Some("firstItem")),
+            ]
+        );
+        // a bare `Item` is ambiguous: it stands for neither
+        let rows = ref_rows(
+            &refs,
+            &[],
+            &guess.replace("p.Item firstItem", "Item firstItem"),
+        );
+        assert_eq!(rows[2].pred, None);
     }
 }
