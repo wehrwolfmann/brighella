@@ -14,8 +14,8 @@ It reads the changes of the branch: `git diff` from the merge base of
 the working tree, with Rust files not yet added counted whole. Only the
 **added lines of Rust files** are looked at, each with its file around it
 (its function, its loop, its neighbours). Test code (`#[cfg(test)]`,
-`#[test]`, `tests/`, `…/tests.rs`) is skipped except by `shell-quote`, whose
-mistakes live in the fake scripts of tests.
+`#[test]`, `tests/`, `…/tests.rs`) is skipped except by `shell-quote` and
+`exec-busy`, whose mistakes live in the fake scripts of tests.
 
 Every finding is `file:line [kind] why`, the line itself, and where Codex
 found one like it (`before: #58 src/land.rs «…»`). The exit code is 0 with
@@ -51,6 +51,16 @@ after `—`, `--`, ` - ` or `:`; an allow without a reason silences nothing.
 | `overwrite-key` | `map.insert(key, …);` in a loop, the old value dropped, the key pieced together from text (`format!`, slices, splits, `strip_prefix`), and no `contains_key`/`get`/`entry` | #60 |
 | `shell-quote` | a `format!`/`write!` string that is a shell script (`#!/bin/sh`, `cd`, `cat`, `echo`, `$(`, …) with a placeholder in hand-made `'{…}'` quotes, or a path-like one (`{dir}`, `{path}`, `{}` of a `.display()`) with no quotes at all; `shell_quote` near it makes it right | path-robust on main (tests of j2me_parity, land, notifications, upstream_status, weblate_watch) |
 | `guessed-parse` | `starts_with`/`strip_prefix` of a whole conflict marker (`>>>>>>>` with no space after it); `rfind(" (")`/`split_once('(')` in a function reading `.lines()` of another program's output | #58, #60 |
+| `exec-busy` | in test code only: `set_permissions(E, …)` with an execute bit (`0o755`, `0o700`, … on the line or the three before it) of a file `E` (`fake`, `bin.join("conky")`) that the same function wrote before (`fs::write(E, …)`, `File::create(E)`) and runs after it: `Command::new(E)`; a script (`#!` in the write) handed to a call that is no file operation, on one line or as an argument line of a split call; a script in `B.join(…)` with `B` put into `"PATH"` — or a script written by a helper (a closure, a function with no test attribute) for its callers to run. Quiet when the file waits out ETXTBSY anywhere (`ExecutableFileBusy`, `ETXTBSY`, `Text file busy`, a `*_busy(` helper), and on files only kept or packed with their mode (no run seen). A parallel test that forks while the file is open for writing keeps a write descriptor of it until its child execs, and the exec answers «Text file busy». The fix: retry on `ErrorKind::ExecutableFileBusy`, or write the file out of process (`test_support::write_script`, `install -m 755`) | Rexon `conky_procs.rs` `failed_start_tells_the_reason_from_log` (fell in a full test-core under load); right: `spawn_retry_busy` in Rexon's `tests/sudo_shim.rs` |
+
+`exec-busy` on our trees (26.12.2026, every file with a `set_permissions`
+read whole): Rexon integrate/0.1.5 — 11 findings, all fake tools run by the
+test (the conky test that fell, `conky_autostart` ×4, `conky_overlay`,
+`de_customization`, `distro_looks_manifests` ×2, `qml_modules_parity`,
+`rxn_live_roundtrip_parity`); Brighella main — 3, fixed with the rule;
+Arlecchino main — 0. A first, looser draft also took directories,
+`File::open` and scripts only packed with their mode: 24 in Rexon, 13 of
+them false.
 
 ## Holding the rules to Codex's past: `--replay`
 

@@ -31,6 +31,7 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "overwrite-key", what: "insert into a map in a loop, the old value thrown away: two different things with the same key, the later wins silently", example: "#60 src/path_robust.rs «Keep the workspace package in each test key»" },
     Kind { id: "shell-quote", what: "a value goes into a generated shell script by format! in hand-made '…' quotes or none at all", example: "path-robust on main: fake scripts in j2me_parity, land, notifications, upstream_status, weblate_watch tests; vm_stand.rs has shell_quote" },
     Kind { id: "guessed-parse", what: "another program's output is cut by a guess (a marker prefix, the last ' (') where the content can hold the same", example: "#58 src/land/resolve.rs «Match the actual conflict delimiter»; #60 path_robust.rs test-line parsing" },
+    Kind { id: "exec-busy", what: "a test writes a script, makes it executable and runs it at once with no retry on ETXTBSY: a parallel test that forks while the file is open for writing keeps a write descriptor until its child execs, and exec answers «Text file busy»", example: "Rexon rexon-core/src/conky_procs.rs failed_start_tells_the_reason_from_log (fell in a full test-core under load); right: tests/sudo_shim.rs spawn_retry_busy" },
 ];
 
 pub fn kind(id: &str) -> Option<&'static Kind> {
@@ -264,6 +265,7 @@ pub fn check_line(src: &Source, l: usize) -> Vec<Finding> {
     // kind 11 looks into tests too: their fake scripts broke on odd paths
     out.extend(shell_quote(src, l));
     if in_test {
+        out.extend(exec_busy(src, l));
         return finish(src, l, out);
     }
 
@@ -473,6 +475,145 @@ fn is_map(src: &Source, f: (usize, usize), name: &str) -> bool {
         d.contains("Map") || aliases.iter().any(|a| d.contains(a.as_str()))
     });
     found
+}
+
+pat!(EXEC_MODE, r"\b0o[0-7]?[1357][0-7]{2}\b");
+pat!(
+    BUSY_HANDLED,
+    r"ExecutableFileBusy|ETXTBSY|Text file busy|\w*_busy\s*\("
+);
+pat!(
+    NOT_A_RUN,
+    r"\bfs::|set_permissions|remove_file|remove_dir|read_to_string|metadata\(|exists\(|\.join\(|File::|Path::new|PathBuf|^\s*(?:assert\w*|println|eprintln|panic|format|write|writeln)!\("
+);
+
+/// `exec-busy`: on the `set_permissions(E, …0o7xx…)` line of a test, the
+/// file `E` written in the same function before it (`fs::write(E, …)`,
+/// `File::create(E)`) and run after it — `Command::new(E)`; a script (`#!`
+/// in the write) handed to a call that is no file operation; a script in
+/// `B.join(…)` with `B` put into PATH — or a script written by a helper
+/// (a closure, or a function that is not a test) for its callers to run;
+/// with nothing in the file that waits out ETXTBSY.
+fn exec_busy(src: &Source, l: usize) -> Vec<(&'static str, String)> {
+    let cl = src.lx.clean.get(l).map(String::as_str).unwrap_or("");
+    let Some(e) = perms_target(src, l) else {
+        return Vec::new();
+    };
+    if !EXEC_MODE.is_match(&src.clean((l.saturating_sub(3), l + 1))) || cl.is_empty() {
+        return Vec::new();
+    }
+    let whole = src.lx.raw.join("\n");
+    if BUSY_HANDLED.is_match(&whole) {
+        return Vec::new();
+    }
+    let f = src.fn_of(l);
+    let ee = regex::escape(&e);
+    let Ok(written) = Regex::new(&format!(
+        r"(?:\bwrite\(\s*&?{ee}\s*,|File::create\(\s*&?{ee}\s*\))"
+    )) else {
+        return Vec::new();
+    };
+    // the code before the line, with the strings: a write with `#!` in it
+    // (up to its `;`) writes a script
+    let before = src.clean((f.0, l.saturating_sub(1).max(f.0)));
+    let Some(w) = written.find_iter(&before).last() else {
+        return Vec::new();
+    };
+    let call = &before[w.start()..];
+    let script = call[..call.find(';').unwrap_or(call.len())].contains("#!");
+    let simple = e.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let base: String = e
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    let (Ok(word), Ok(command), Ok(arg_line), Ok(base_word)) = (
+        Regex::new(&format!(r"\b{ee}\b")),
+        Regex::new(&format!(r"Command::new\(\s*&?{ee}")),
+        Regex::new(&format!(r"^\s*&?{ee}\b[^;]*,\s*$")),
+        Regex::new(&format!(r"\b{}\b", regex::escape(&base))),
+    ) else {
+        return Vec::new();
+    };
+    let run = ((l + 1)..=f.1).find(|&k| {
+        let code = src.lx.code.get(k).map(String::as_str).unwrap_or("");
+        let clean = src.lx.clean.get(k).map(String::as_str).unwrap_or("");
+        if command.is_match(code) {
+            return true;
+        }
+        if !script {
+            return false;
+        }
+        if !simple {
+            // a fake tool found through PATH
+            return clean.contains("\"PATH\"") && base_word.is_match(code);
+        }
+        let Some(at) = word.find(code) else {
+            return false;
+        };
+        if NOT_A_RUN.is_match(code) || code.contains(&format!("let {e}")) {
+            return false;
+        }
+        // an argument of a call on this line, or of a call split over lines
+        code[..at.start()].contains('(') || arg_line.is_match(code)
+    });
+    let how = match run {
+        Some(k) => format!(
+            "is written, made executable and run (line {}) at once",
+            k + 1
+        ),
+        None if script && helper(src, f, l) => {
+            "is written as a script and made executable for the callers to run".to_string()
+        }
+        None => return Vec::new(),
+    };
+    vec![(
+        "exec-busy",
+        format!(
+            "`{e}` {how}: when a parallel test forks while the file is still open for writing, its child holds a write descriptor until it execs, and the exec fails with «Text file busy» — flaky under load; retry while the error is ErrorKind::ExecutableFileBusy (a few seconds, like spawn_retry_busy in Rexon's tests/sudo_shim.rs), or write the file out of process (install -m 755, like test_support::write_script)"
+        ),
+    )]
+}
+
+/// The first argument of `set_permissions(` on line `l` (or the line after
+/// it, when the call is split), `&` dropped: `fake`, `bin.join("conky")`.
+fn perms_target(src: &Source, l: usize) -> Option<String> {
+    let cl = src.lx.clean.get(l)?;
+    let k = cl.find("set_permissions(")? + "set_permissions(".len();
+    let mut rest = cl[k..].to_string();
+    if rest.trim().is_empty() {
+        rest = src.lx.clean.get(l + 1)?.to_string();
+    }
+    let mut depth = 0i32;
+    let mut arg = String::new();
+    for c in rest.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' if depth == 0 => break,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => break,
+            _ => {}
+        }
+        arg.push(c);
+    }
+    let arg = arg.trim().trim_start_matches('&').trim().to_string();
+    (!arg.is_empty() && arg.starts_with(|c: char| c.is_alphabetic() || c == '_')).then_some(arg)
+}
+
+/// Whether line `l` is in a helper that makes files for others: a closure,
+/// or a function with no test attribute above it.
+fn helper(src: &Source, f: (usize, usize), l: usize) -> bool {
+    static CLOSURE: LazyLock<Regex> = LazyLock::new(|| re(r"\|[^|]*\|\s*(?:->\s*[^{]+)?\{\s*$"));
+    if src.fn_span(l).is_none() {
+        return false;
+    }
+    let closure = ((f.0 + 1)..l).any(|k| src.lx.code.get(k).is_some_and(|c| CLOSURE.is_match(c)));
+    let test_fn = (f.0.saturating_sub(3)..f.0).any(|k| {
+        src.lx
+            .code
+            .get(k)
+            .is_some_and(|c| c.contains("#[test]") || c.contains("::test]"))
+    });
+    closure || !test_fn
 }
 
 fn shell_quote(src: &Source, l: usize) -> Vec<(&'static str, String)> {

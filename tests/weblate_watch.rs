@@ -2,7 +2,6 @@
 //! secret-tool: the message without a key, and no key in any output.
 
 use brighella::util::shell_quote as q;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -21,8 +20,19 @@ fn dir(name: &str) -> PathBuf {
 
 fn script(d: &Path, name: &str, body: &str) -> String {
     let p = d.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Written out of process: a test that writes the script itself races the
+    // others, whose forked children hold its write descriptor until they exec,
+    // and running it then fails with ETXTBSY ("Text file busy").
+    let side = d.join(format!("{name}.txt"));
+    std::fs::write(&side, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let ok = Command::new("install")
+        .args(["-m", "755"])
+        .arg(&side)
+        .arg(&p)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "install {}", p.display());
     p.to_string_lossy().into_owned()
 }
 

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Added — `pre-review` kind `exec-busy`: a test that writes a script, makes
+  it executable and runs it at once, with nothing that waits out ETXTBSY.
+  A parallel test that forks while the file is open for writing keeps a
+  write descriptor until its child execs, and the exec answers «Text file
+  busy» — Rexon's `conky_procs` test fell so in a full test-core under load
+  and passed alone. The advice: retry on `ErrorKind::ExecutableFileBusy`
+  for a few seconds (like `spawn_retry_busy` in Rexon's
+  `tests/sudo_shim.rs`) or write the file out of process.
+  Its first run found three of our own: the fake compilers and the
+  preprocessor of `j2me_twins` tests now go through
+  `test_support::write_script`, and the curl and secret-tool stand-ins of
+  `tests/weblate_watch.rs` are installed out of process too.
+
 - Fixed — what was left after the reviews of #58–#63:
   - `inbox`: check runs that are queued or in progress are "CI still
     running", not a clean PR; a PR whose `mergeable` is still null is read
