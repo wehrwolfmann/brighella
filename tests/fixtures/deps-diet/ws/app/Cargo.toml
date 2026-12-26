@@ -14,6 +14,7 @@ md-hash = { path = "../../libs/md" }
 gen = { path = "../../libs/macros" }
 gen-derive = { path = "../../libs/macros-derive" }
 buildonly = { path = "../../libs/buildonly" }
+bothuse = { path = "../../libs/bothuse" }
 dup = { path = "../../libs/dup-new" }
 feat = { path = "../../libs/feat" }
 quiet = { path = "../../libs/quiet" }

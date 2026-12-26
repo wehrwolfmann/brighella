@@ -26,11 +26,11 @@ package); the default is the current folder. `Cargo.lock` must be there.
 | section | what | a finding? |
 |---|---|---|
 | `UNUSED` | a dependency of a workspace member whose crate name is not found in that member's Rust code | yes |
-| `MISPLACED` | a normal dependency found only in the build script (→ `[build-dependencies]`) or only in `tests/`, `benches/`, `examples/` (→ `[dev-dependencies]`) | hint |
+| `MISPLACED` | a normal dependency found only in the build script (→ `[build-dependencies]`) or only in `tests/`, `benches/`, `examples/` (→ `[dev-dependencies]`); found in both, it goes to both tables | hint |
 | `DUPLICATES` | a package built in two or more versions (`Cargo.lock`, and with `cargo metadata` only the versions built on this machine); for every version the packages that depend on it and one shortest chain from a member. Packages whose other versions are only for other platforms (`windows-sys` on Linux) are one line, `in the lock only` | yes (`in the lock only`: no) |
 | `HEAVY` | for every direct dependency: `reach` (packages it brings, itself counted), `gone` (packages that leave the lock without that line: nothing else reaches them), `gone built` (of those, built on this machine), `gone secs` (the build time of their units summed, with a timings report: CPU-side seconds, not the wall time a parallel build saves; `-` when the report built none of them) | info |
 | `BUILD TIME` | the slowest units of the timings report | info |
-| `DEFAULT FEATURES ON` | a direct dependency with its default features on that has some, and the other packages that turn them on anyway (then switching them off wins nothing) | hint |
+| `DEFAULT FEATURES ON` | a direct dependency with its default features on that has some, and the other packages that turn them on anyway, by the edges of the resolved graph (an optional dependency nobody turned on does not count); then switching them off wins nothing | hint |
 
 ### How a dependency is found in code
 
@@ -76,8 +76,10 @@ feature hints. The lock is never written.
 lines of `cargo build --timings=json -Zunstable-options`. Every unit of a
 package (library, build script, its run) is summed. `--build` runs `cargo
 build --timings` with the arguments after `--` in the project, through
-`heavy-run` when it is on `PATH`, and reads the report it wrote (under
-`CARGO_TARGET_DIR` when set). Without `--build` nothing is built.
+`heavy-run` when it is on `PATH`, and reads the report it wrote: under the
+`--target-dir` of those arguments, else `CARGO_TARGET_DIR`, else `target/`
+(relative to the project). A report older than the build is an error, not
+taken for this build's. Without `--build` nothing is built.
 
 A build from scratch is what the numbers mean: with a warm `target/` the
 report has only what was rebuilt.

@@ -56,14 +56,25 @@ fn the_fixture_with_cargo_metadata() {
     let (code, v) = json(&[]);
     assert_eq!(code, 3, "{v:#}");
     assert_eq!(v["metadata"], true, "{v:#}");
-    assert_eq!(v["packages"]["in_lock"], 15);
+    assert_eq!(v["packages"]["in_lock"], 16);
     assert_eq!(v["packages"]["external"], 0);
     // unused: a comment is not code; `gen` is unnamed but `gen-derive` is
     // used (its macros may need it); `quiet` is silenced by cargo-machete's
     // list; `mdh`, the library name of md-hash, is found; the rename and the
     // dev and build dependencies are found where they belong.
     assert_eq!(names(&v, "unused"), ["app:gen:check", "app:unused:likely"]);
-    assert_eq!(names(&v, "moves"), ["app:buildonly:build-dependencies"]);
+    assert_eq!(
+        names(&v, "moves"),
+        [
+            "app:bothuse:build-dependencies",
+            "app:buildonly:build-dependencies"
+        ]
+    );
+    // bothuse is used by the build script AND a test: moving it to the
+    // build table alone would break the test, so the hint names both.
+    let why = v["moves"][0]["why"].as_str().unwrap();
+    assert!(why.contains("[dev-dependencies]"), "{why}");
+    assert_eq!(v["moves"][1]["why"], "used only in the build script");
     let dups = v["duplicates"].as_array().unwrap();
     assert_eq!(dups.len(), 1);
     assert_eq!(dups[0]["name"], "dup");

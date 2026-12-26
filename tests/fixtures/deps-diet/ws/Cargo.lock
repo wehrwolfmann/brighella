@@ -7,6 +7,7 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "base",
+ "bothuse",
  "builder",
  "buildonly",
  "dup 0.2.0",
@@ -28,6 +29,10 @@ dependencies = [
  "dup 0.1.0",
  "feat",
 ]
+
+[[package]]
+name = "bothuse"
+version = "0.1.0"
 
 [[package]]
 name = "builder"

@@ -241,6 +241,10 @@ pub struct DepDecl {
     pub optional: bool,
     pub default_features: bool,
     pub path: Option<String>,
+    /// The version requirement (`"0.2"`, `version = "…"`).
+    pub version: Option<String>,
+    /// `git = "…"`.
+    pub git: Option<String>,
 }
 
 impl DepDecl {
@@ -357,6 +361,8 @@ fn dep_decl(
         optional: false,
         default_features: true,
         path: None,
+        version: v.as_str().map(str::to_string),
+        git: None,
     };
     let Some(t) = v.as_table() else {
         return d;
@@ -364,26 +370,37 @@ fn dep_decl(
     let get_bool = |t: &toml::Table, k: &str, k2: &str| {
         t.get(k).or_else(|| t.get(k2)).and_then(|v| v.as_bool())
     };
-    // `workspace = true`: package, path and default-features come from
-    // `[workspace.dependencies]`.
+    let get_str = |t: &toml::Table, k: &str| t.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    // `workspace = true`: package, path, version, git and default-features
+    // come from `[workspace.dependencies]`.
     if t.get("workspace").and_then(|v| v.as_bool()) == Some(true) {
-        if let Some(w) = ws.get(key) {
-            if let Some(wt) = w.as_table() {
-                if let Some(p) = wt.get("package").and_then(|v| v.as_str()) {
-                    d.package = p.to_string();
+        match ws.get(key) {
+            Some(toml::Value::String(v)) => d.version = Some(v.clone()),
+            Some(toml::Value::Table(wt)) => {
+                if let Some(p) = get_str(wt, "package") {
+                    d.package = p;
                 }
-                d.path = wt.get("path").and_then(|v| v.as_str()).map(str::to_string);
+                d.path = get_str(wt, "path");
+                d.version = get_str(wt, "version");
+                d.git = get_str(wt, "git");
                 if get_bool(wt, "default-features", "default_features") == Some(false) {
                     d.default_features = false;
                 }
             }
+            _ => {}
         }
     }
-    if let Some(p) = t.get("package").and_then(|v| v.as_str()) {
-        d.package = p.to_string();
+    if let Some(p) = get_str(t, "package") {
+        d.package = p;
     }
-    if let Some(p) = t.get("path").and_then(|v| v.as_str()) {
-        d.path = Some(p.to_string());
+    if let Some(p) = get_str(t, "path") {
+        d.path = Some(p);
+    }
+    if let Some(p) = get_str(t, "version") {
+        d.version = Some(p);
+    }
+    if let Some(p) = get_str(t, "git") {
+        d.git = Some(p);
     }
     d.optional = t.get("optional").and_then(|v| v.as_bool()) == Some(true);
     if get_bool(t, "default-features", "default_features") == Some(false) {
@@ -392,6 +409,78 @@ fn dep_decl(
     d
 }
 
+/// Does `version` satisfy the requirement `req` (`1.2`, `^0.3.1`, `~1.2`,
+/// `=1.0.0`, `>=1, <2`)? Caret rules for a bare or `^` requirement; the
+/// others only by their leading numbers, which is enough to tell two
+/// versions of one package apart.
+pub fn req_matches(req: &str, version: &str) -> bool {
+    let nums = |s: &str| -> Vec<u64> {
+        s.split(['.', '-', '+'])
+            .map_while(|p| p.trim().parse().ok())
+            .collect()
+    };
+    let v = nums(version);
+    req.split(',').all(|part| {
+        let part = part.trim();
+        let (op, rest) = match part.find(|c: char| c.is_ascii_digit()) {
+            Some(i) => (part[..i].trim(), &part[i..]),
+            None => return true, // `*`
+        };
+        let r = nums(rest);
+        let prefix = |n: usize| v.len() >= n && v[..n] == r[..n];
+        match op {
+            "" | "^" => {
+                // Up to the first non-zero component (or every one given).
+                let sig = r.iter().position(|&x| x != 0).map_or(r.len(), |i| i + 1);
+                prefix(sig.min(r.len())) && v >= r
+            }
+            "~" => prefix(r.len().min(2)) && v >= r,
+            "=" => prefix(r.len()),
+            ">=" => v >= r,
+            ">" => v > r,
+            "<" => v < r,
+            "<=" => v <= r || prefix(r.len()),
+            _ => true,
+        }
+    })
+}
+
+/// The package of `Cargo.lock` that the declaration `d` of the member at
+/// `mx` resolved to: among the member's edges to a package of that name,
+/// the one its path, git source or version requirement names (two
+/// declarations of one package in two versions get one edge each).
+pub fn lock_dep_for(lock: &Lock, mx: usize, d: &DepDecl) -> Option<usize> {
+    let cands: Vec<usize> = lock.pkgs[mx]
+        .deps
+        .iter()
+        .copied()
+        .filter(|&j| lock.pkgs[j].name == d.package)
+        .collect();
+    if cands.len() <= 1 {
+        return cands.first().copied();
+    }
+    let fits = |j: usize| {
+        let p = &lock.pkgs[j];
+        if d.path.is_some() {
+            return p.source.is_none();
+        }
+        if let Some(g) = &d.git {
+            return p
+                .source
+                .as_deref()
+                .is_some_and(|s| s.starts_with(&format!("git+{g}")));
+        }
+        p.source.as_deref().is_some_and(|s| !s.starts_with("git+"))
+            && d.version
+                .as_deref()
+                .is_none_or(|r| req_matches(r, &p.version))
+    };
+    cands
+        .iter()
+        .copied()
+        .find(|&j| fits(j))
+        .or(cands.first().copied())
+}
 /// Reads the member at `dir`.
 pub fn read_member(dir: &Path, ws_deps: &toml::Table) -> Result<Member, String> {
     let t = read_toml(&dir.join("Cargo.toml"))?;
@@ -497,6 +586,8 @@ pub struct Meta {
 pub fn parse_meta(v: &Value) -> Meta {
     let mut m = Meta::default();
     let mut id_to_key: HashMap<String, String> = HashMap::new();
+    // (package id, its name, a dependency it wants with default features)
+    let mut wants_defaults: Vec<(String, String, String)> = Vec::new();
     for p in v["packages"].as_array().into_iter().flatten() {
         let (Some(name), Some(ver)) = (p["name"].as_str(), p["version"].as_str()) else {
             continue;
@@ -531,22 +622,42 @@ pub fn parse_meta(v: &Value) -> Meta {
                     .collect(),
             );
         }
-        for d in p["dependencies"].as_array().into_iter().flatten() {
-            if d["uses_default_features"].as_bool() == Some(true)
-                && d["kind"].as_str() != Some("dev")
-            {
-                if let Some(dn) = d["name"].as_str() {
-                    m.default_users
-                        .entry(dn.to_string())
-                        .or_default()
-                        .insert(name.to_string());
+        if let Some(id) = p["id"].as_str() {
+            for d in p["dependencies"].as_array().into_iter().flatten() {
+                if d["uses_default_features"].as_bool() == Some(true)
+                    && d["kind"].as_str() != Some("dev")
+                {
+                    if let Some(dn) = d["name"].as_str() {
+                        wants_defaults.push((id.to_string(), name.to_string(), dn.to_string()));
+                    }
                 }
             }
         }
     }
+    // Only the edges the resolved graph has: an optional dependency nobody
+    // turned on asks for defaults in the manifest, yet is not built.
+    let mut active: BTreeSet<(String, String)> = BTreeSet::new();
     for n in v["resolve"]["nodes"].as_array().into_iter().flatten() {
-        if let Some(k) = n["id"].as_str().and_then(|id| id_to_key.get(id)) {
+        let Some(id) = n["id"].as_str() else {
+            continue;
+        };
+        if let Some(k) = id_to_key.get(id) {
             m.built.insert(k.clone());
+        }
+        for d in n["deps"].as_array().into_iter().flatten() {
+            if let Some(dep_name) = d["pkg"]
+                .as_str()
+                .and_then(|p| id_to_key.get(p))
+                .and_then(|k| k.rsplit_once('@'))
+                .map(|(n, _)| n.to_string())
+            {
+                active.insert((id.to_string(), dep_name));
+            }
+        }
+    }
+    for (id, user, dep) in wants_defaults {
+        if active.contains(&(id, dep.clone())) {
+            m.default_users.entry(dep).or_default().insert(user);
         }
     }
     m
@@ -953,11 +1064,7 @@ pub fn analyse(
         for d in &m.deps {
             let lib = meta.and_then(|mt| {
                 let idx = member_idx[mi]?;
-                let dep_i = lock.pkgs[idx]
-                    .deps
-                    .iter()
-                    .copied()
-                    .find(|&j| lock.pkgs[j].name == d.package)?;
+                let dep_i = lock_dep_for(lock, idx, d)?;
                 mt.lib_names.get(&lock.pkgs[dep_i].id()).cloned()
             });
             let names = code_names(d, lib.as_deref());
@@ -972,11 +1079,19 @@ pub fn analyse(
                 continue;
             }
             if d.kind == Kind::Normal && f.build {
+                // Moved to the build script's table alone, tests that use
+                // it too would no longer build: both tables then.
+                let why = if f.aux {
+                    "used only in the build script and in tests/, benches/ or examples/: \
+                     declare it in both [build-dependencies] and [dev-dependencies]"
+                } else {
+                    "used only in the build script"
+                };
                 r.moves.push(Move {
                     member: m.name.clone(),
                     dep: d.key.clone(),
                     to: Kind::Build,
-                    why: "used only in the build script".into(),
+                    why: why.into(),
                 });
                 continue;
             }
@@ -1068,12 +1183,7 @@ pub fn analyse(
             if member_names.contains(d.package.as_str()) {
                 continue;
             }
-            let Some(di) = lock.pkgs[mx]
-                .deps
-                .iter()
-                .copied()
-                .find(|&j| lock.pkgs[j].name == d.package)
-            else {
+            let Some(di) = lock_dep_for(lock, mx, d) else {
                 continue;
             };
             if !seen.insert(di) {
@@ -1127,12 +1237,7 @@ pub fn analyse(
                 if member_names.contains(d.package.as_str()) {
                     continue;
                 }
-                let Some(di) = lock.pkgs[mx]
-                    .deps
-                    .iter()
-                    .copied()
-                    .find(|&j| lock.pkgs[j].name == d.package)
-                else {
+                let Some(di) = lock_dep_for(lock, mx, d) else {
                     continue;
                 };
                 let Some(defs) = mt.defaults.get(&lock.pkgs[di].id()) else {
@@ -1403,18 +1508,51 @@ fn build_timings(root: &Path, extra: &[String]) -> Result<PathBuf, String> {
         .arg("--timings")
         .args(extra)
         .current_dir(root);
+    // A second early: file times are whole seconds on some file systems.
+    let started = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
     let st = c.status().map_err(|e| format!("cargo build: {e}"))?;
     if !st.success() {
         return Err(format!("cargo build --timings: {st}"));
     }
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target"));
-    let f = target.join("cargo-timings").join("cargo-timing.html");
-    if f.is_file() {
-        Ok(f)
-    } else {
-        Err(format!("cargo build --timings wrote no {}", f.display()))
+    fresh_report(
+        &timings_path(root, extra, std::env::var_os("CARGO_TARGET_DIR")),
+        started,
+    )
+}
+
+/// Where `cargo build --timings ARGS` in `root` writes its report: under
+/// the `--target-dir` of ARGS, else `CARGO_TARGET_DIR`, else `root/target`
+/// (a relative folder is taken from `root`, as cargo does).
+pub fn timings_path(root: &Path, extra: &[String], env: Option<std::ffi::OsString>) -> PathBuf {
+    let mut dir: Option<PathBuf> = env.map(PathBuf::from);
+    let mut it = extra.iter();
+    while let Some(a) = it.next() {
+        if a == "--" {
+            break;
+        }
+        if a == "--target-dir" {
+            if let Some(v) = it.next() {
+                dir = Some(PathBuf::from(v));
+            }
+        } else if let Some(v) = a.strip_prefix("--target-dir=") {
+            dir = Some(PathBuf::from(v));
+        }
+    }
+    root.join(dir.unwrap_or_else(|| PathBuf::from("target")))
+        .join("cargo-timings")
+        .join("cargo-timing.html")
+}
+
+/// The report at `f` if this build wrote it (not older than `started`): an
+/// old report of another build must not pass for this one.
+pub fn fresh_report(f: &Path, started: std::time::SystemTime) -> Result<PathBuf, String> {
+    match std::fs::metadata(f).and_then(|m| m.modified()) {
+        Ok(t) if t >= started => Ok(f.to_path_buf()),
+        Ok(_) => Err(format!(
+            "cargo build --timings wrote no new report: {} is from an earlier build",
+            f.display()
+        )),
+        Err(_) => Err(format!("cargo build --timings wrote no {}", f.display())),
     }
 }
 
@@ -1647,6 +1785,132 @@ dependencies = [
             .map(|&i| l.pkgs[i].id())
             .collect();
         assert_eq!(c, ["core@0.1.0", "dup@1.0.0"]);
+    }
+
+    #[test]
+    fn two_aliases_of_one_package_get_an_edge_each() {
+        let lock = Lock::parse(
+            "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             dependencies = [\"dup 0.1.0\", \"dup 0.2.0\"]\n\n\
+             [[package]]\nname = \"dup\"\nversion = \"0.1.0\"\nsource = \"registry+r\"\n\n\
+             [[package]]\nname = \"dup\"\nversion = \"0.2.0\"\nsource = \"registry+r\"\n",
+        )
+        .unwrap();
+        let manifest: toml::Table = "[dependencies]\n\
+             dup = \"0.2\"\n\
+             old-dup = { package = \"dup\", version = \"0.1\" }\n"
+            .parse()
+            .unwrap();
+        let mut deps = Vec::new();
+        dep_tables(&manifest, None, &toml::Table::new(), &mut deps);
+        let by = |k: &str| deps.iter().find(|d| d.key == k).unwrap().clone();
+        assert_eq!(
+            lock.pkgs[lock_dep_for(&lock, 0, &by("dup")).unwrap()].version,
+            "0.2.0"
+        );
+        assert_eq!(
+            lock.pkgs[lock_dep_for(&lock, 0, &by("old-dup")).unwrap()].version,
+            "0.1.0"
+        );
+        let m = Member {
+            name: "app".into(),
+            version: "0.1.0".into(),
+            dir: PathBuf::from("/nonexistent/deps-diet"),
+            deps,
+            build: None,
+            ignored: Vec::new(),
+        };
+        let r = analyse(Path::new("."), &[m], &lock, None, None);
+        let mut heavy: Vec<String> = r
+            .heavy
+            .iter()
+            .map(|h| format!("{}@{}", h.dep, h.version))
+            .collect();
+        heavy.sort();
+        assert_eq!(heavy, ["dup@0.1.0", "dup@0.2.0"]);
+    }
+
+    #[test]
+    fn version_requirements() {
+        assert!(req_matches("0.2", "0.2.7"));
+        assert!(!req_matches("0.2", "0.1.0"));
+        assert!(!req_matches("0.2", "0.3.0"));
+        assert!(req_matches("^1.2", "1.9.0"));
+        assert!(!req_matches("1.2", "2.0.0"));
+        assert!(!req_matches("1.2", "1.1.0"));
+        assert!(req_matches("=0.1.0", "0.1.0"));
+        assert!(req_matches(">=1, <2", "1.5.0"));
+        assert!(!req_matches(">=1, <2", "2.0.0"));
+        assert!(req_matches("*", "9.0.0"));
+    }
+
+    #[test]
+    fn defaults_count_only_for_edges_the_resolved_graph_has() {
+        let v: Value = serde_json::from_str(
+            r#"{
+              "packages": [
+                {"name": "feat", "version": "1.0.0", "id": "feat-id", "targets": [],
+                 "features": {"default": ["x"]}, "dependencies": []},
+                {"name": "on", "version": "1.0.0", "id": "on-id", "targets": [], "features": {},
+                 "dependencies": [{"name": "feat", "kind": null, "uses_default_features": true}]},
+                {"name": "off", "version": "1.0.0", "id": "off-id", "targets": [], "features": {},
+                 "dependencies": [{"name": "feat", "kind": null, "optional": true, "uses_default_features": true}]}
+              ],
+              "resolve": {"nodes": [
+                {"id": "feat-id", "deps": []},
+                {"id": "on-id", "deps": [{"name": "feat", "pkg": "feat-id"}]},
+                {"id": "off-id", "deps": []}
+              ]}
+            }"#,
+        )
+        .unwrap();
+        let m = parse_meta(&v);
+        // `off` declares feat as an optional dependency nobody turned on.
+        assert_eq!(m.default_users["feat"].iter().collect::<Vec<_>>(), ["on"]);
+        assert_eq!(m.built.len(), 3);
+    }
+
+    #[test]
+    fn the_timings_report_is_looked_for_where_the_build_writes_it() {
+        let root = Path::new("/w");
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let tail = Path::new("cargo-timings/cargo-timing.html");
+        assert_eq!(
+            timings_path(root, &[], None),
+            root.join("target").join(tail)
+        );
+        assert_eq!(
+            timings_path(root, &[], Some("/env-t".into())),
+            Path::new("/env-t").join(tail)
+        );
+        assert_eq!(
+            timings_path(
+                root,
+                &s(&["--release", "--target-dir", "t2"]),
+                Some("/env-t".into())
+            ),
+            root.join("t2").join(tail)
+        );
+        assert_eq!(
+            timings_path(root, &s(&["--target-dir=/abs"]), None),
+            Path::new("/abs").join(tail)
+        );
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("deps-diet-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("cargo-timing.html");
+        std::fs::write(&f, "old").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert!(fresh_report(&f, later)
+            .unwrap_err()
+            .contains("earlier build"));
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        assert_eq!(fresh_report(&f, earlier).unwrap(), f);
+        assert!(fresh_report(&dir.join("none.html"), earlier)
+            .unwrap_err()
+            .contains("wrote no"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
