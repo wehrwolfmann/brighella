@@ -12,9 +12,10 @@
   connection, `cbs.receive` for a broadcast one, `sms.send`/`mms.send` only
   for a real send; the `Connector` permission of a connection opened with a
   constant `http://`, `socket://` ... address, not of a URL given to
-  `platformRequest`; the location); not judged for MIDP 1.0 or a jar without
-  a manifest. JSON: `in_loop`, `permissions`, `undeclared`. Tests on
-  synthetic class files.
+  `platformRequest`; the location; a MIDletPascal library wrapping one of
+  these APIs counts as the API itself); not judged for MIDP 1.0 or a jar
+  without a manifest. JSON: `in_loop`, `permissions`, `undeclared`. Tests
+  on synthetic class files.
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its
   name (found by `path-robust`: 29 tests were red there). The fake tools of
   the tests take paths through `util::shell_quote` or as arguments of their

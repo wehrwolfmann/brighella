@@ -504,15 +504,20 @@ pub fn declared_permissions(m: &BTreeMap<String, String>) -> Vec<String> {
     out
 }
 
+/// The platform API under a MIDletPascal library's label:
+/// `Lib_geo.loc (library: Location)` is `Location`; any other label is itself.
+pub fn base_api(api: &str) -> &str {
+    api.rsplit_once("(library: ")
+        .and_then(|(_, b)| b.strip_suffix(')'))
+        .unwrap_or(api)
+}
+
 /// A site that sends the message, not one that only composes it
 /// (`newMessage`, `setPayloadText`, `setAddress`): `MessageConnection.send`,
 /// MIDletPascal's `SM.send`, the vendors' `SMS.send`, and a MIDletPascal
 /// library function wrapping one of them.
 pub fn is_send(s: &Site) -> bool {
-    let base = s
-        .api
-        .rsplit_once("(library: ")
-        .map_or(s.api.as_str(), |(_, b)| b.trim_end_matches(')'));
+    let base = base_api(&s.api);
     s.category == Category::Sms
         && (base == "MessageConnection.send"
             || base.starts_with("SM.send")
@@ -547,7 +552,10 @@ pub fn needed_permissions(r: &Risk) -> Vec<String> {
         }
     };
     let program: Vec<&Site> = r.sites.iter().filter(|s| !s.runtime).collect();
-    let vendor = |s: &Site| s.api.starts_with("Siemens ") || s.api.starts_with("Samsung ");
+    let vendor = |s: &Site| {
+        let b = base_api(&s.api);
+        b.starts_with("Siemens ") || b.starts_with("Samsung ")
+    };
     let sends: Vec<&&Site> = program
         .iter()
         .filter(|s| is_send(s) && !vendor(s))
@@ -573,7 +581,7 @@ pub fn needed_permissions(r: &Risk) -> Vec<String> {
     }
     let pascal_send = sends
         .iter()
-        .any(|s| s.api.starts_with("SM.send") || s.api.contains("(library: SM.send"));
+        .any(|s| base_api(&s.api).starts_with("SM.send"));
     if pascal_send {
         schemes.insert("sms");
     }
@@ -586,7 +594,7 @@ pub fn needed_permissions(r: &Risk) -> Vec<String> {
     if !sends.is_empty() {
         let multipart = program
             .iter()
-            .any(|s| s.api.starts_with("MultipartMessage"));
+            .any(|s| base_api(&s.api).starts_with("MultipartMessage"));
         if schemes.contains("mms") || multipart {
             add("javax.wireless.messaging.mms.send");
         }
@@ -599,7 +607,9 @@ pub fn needed_permissions(r: &Risk) -> Vec<String> {
     }
     for s in &program {
         match s.category {
-            Category::Network if s.kind != Kind::Request && !s.api.contains("platformRequest") => {
+            Category::Network
+                if s.kind != Kind::Request && !base_api(&s.api).contains("platformRequest") =>
+            {
                 for a in s.addresses.iter().chain(&s.prefixes) {
                     let l = a.trim().to_ascii_lowercase();
                     for scheme in ["http", "https", "socket", "ssl", "datagram"] {
@@ -609,7 +619,7 @@ pub fn needed_permissions(r: &Risk) -> Vec<String> {
                     }
                 }
             }
-            Category::Personal if s.api == "Location" => {
+            Category::Personal if base_api(&s.api) == "Location" => {
                 add("javax.microedition.location.Location");
             }
             _ => {}
@@ -1905,5 +1915,54 @@ mod tests {
         assert!(text.in_loop, "{:?}", r.sites);
         assert!(!send_site(&r).in_loop, "{:?}", r.sites);
         assert_eq!(r.summary, "sends SMS to 1 number (1234)");
+    }
+
+    /// A MIDletPascal library wrapping a vendor's SMS class needs no MIDP
+    /// permission, as the vendor's class itself.
+    #[test]
+    fn a_library_wrapping_a_vendor_send_needs_no_permission() {
+        let p = needs(vec![
+            site(
+                Category::Sms,
+                "Lib_sie.sms (library: Siemens SMS.send)",
+                &["1234"],
+                SMS,
+            ),
+            site(
+                Category::Sms,
+                "Lib_sam.sms (library: Samsung SMS.send)",
+                &["1234"],
+                SMS,
+            ),
+        ]);
+        assert!(p.is_empty(), "{p:?}");
+        // a library wrapping SM.send is MIDletPascal's own WMA send
+        let p = needs(vec![site(
+            Category::Sms,
+            "Lib_m2.f (library: SM.send (smsStartSend))",
+            &["1234"],
+            SMS,
+        )]);
+        assert_eq!(
+            p,
+            [
+                "javax.microedition.io.Connector.sms",
+                "javax.wireless.messaging.sms.send"
+            ]
+        );
+    }
+
+    /// The location asked through a MIDletPascal library needs its permission.
+    #[test]
+    fn a_library_wrapping_the_location_needs_its_permission() {
+        let p = needs(vec![site(
+            Category::Personal,
+            "Lib_geo.loc (library: Location)",
+            &[],
+            Kind::Fixed(Category::Personal),
+        )]);
+        assert_eq!(p, ["javax.microedition.location.Location"]);
+        assert_eq!(base_api("Lib_geo.loc (library: Location)"), "Location");
+        assert_eq!(base_api("MessageConnection.send"), "MessageConnection.send");
     }
 }
