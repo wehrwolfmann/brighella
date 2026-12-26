@@ -13,6 +13,8 @@
 //!   `count_from = { … }`. Years, versions, sizes, times and numbers with a
 //!   unit (`2026`, `0.1.5`, `1920×1080`, `12:30`, `30 s`, `50%`) are not
 //!   counts and are left alone ([`count_like`]).
+//!   The same command reports the scenarios that do not parse and the
+//!   lookups that should be in sight ([`crate::in_sight::lint`]).
 //! * `count_from = { file = "…", lines = "…", pattern = "…", plus = 7 }`
 //!   ([`CountFrom`]): the expected number is computed before the step from
 //!   the source the window reads itself — the matches of a regular
@@ -914,9 +916,13 @@ const USAGE: &str = "usage: scenario-lint [--json] [--strict] [FILE_OR_DIR…]
   The numbers in the expected texts of scenario steps that look like counts
   of live data (\"…: 9\", \"9 items\", \"Found 12\"). Mark a constant one
   number_source = \"fixed\", compute a live one with count_from = { … }.
+  Also the scenarios that do not parse (errors) and the tree lookups right
+  after a press that folds or switches the page that should be in sight
+  (visible = true; see \"In sight\" in docs/robot.md).
   Default folder: tools/robot-scenarios of the tree you are in.
-  Exit: 0 — checked (findings are warnings); 3 — findings with --strict;
-  2 — bad arguments or a file that does not read as TOML.";
+  Exit: 0 — checked (findings are warnings); 1 — a scenario does not parse;
+  3 — findings with --strict; 2 — bad arguments or a file that does not
+  read as TOML.";
 
 /// `scenario-lint`: see the module documentation and `docs/robot.md`.
 pub fn main(args: &[String]) -> i32 {
@@ -959,6 +965,9 @@ pub fn main(args: &[String]) -> i32 {
         }
     }
     let (mut all, mut broken) = (Vec::new(), 0usize);
+    // The other two looks of the lint: scenarios that do not parse, and
+    // tree lookups that should be in sight (`crate::in_sight::lint`).
+    let (mut errors, mut sight) = (Vec::new(), Vec::new());
     for f in &files {
         let text = match std::fs::read_to_string(f) {
             Ok(t) => t,
@@ -973,7 +982,16 @@ pub fn main(args: &[String]) -> i32 {
             Err(e) => {
                 eprintln!("scenario-lint: {}: not TOML: {e}", f.display());
                 broken += 1;
+                continue;
             }
+        }
+        match crate::scenario::parse(&text) {
+            Ok(s) => sight.extend(
+                crate::in_sight::lint(&s)
+                    .into_iter()
+                    .map(|w| (f.clone(), w)),
+            ),
+            Err(e) => errors.push((f.clone(), e)),
         }
     }
     let with = {
@@ -1001,9 +1019,23 @@ pub fn main(args: &[String]) -> i32 {
             "scenarios": files.len(),
             "unreadable": broken,
             "live_numbers": list,
+            "errors": errors
+                .iter()
+                .map(|(f, e)| serde_json::json!({"file": f.display().to_string(), "error": e}))
+                .collect::<Vec<_>>(),
+            "in_sight": sight
+                .iter()
+                .map(|(f, w)| serde_json::json!({"file": f.display().to_string(), "warning": w}))
+                .collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
     } else {
+        for (f, e) in &errors {
+            println!("{}: error: {e}", f.display());
+        }
+        for (f, w) in &sight {
+            println!("{}: warning: {w}", f.display());
+        }
         for (f, x) in &all {
             println!(
                 "{}:{}: step {} ({}) {} {:?}: {} — {}: a number from live data? Check it against its source (count_from = {{ … }}, {{count}} in the text) or mark the step number_source = \"fixed\"",
@@ -1027,10 +1059,17 @@ pub fn main(args: &[String]) -> i32 {
                 String::new()
             }
         );
+        println!(
+            "scenario-lint: {} error(s), {} lookup(s) that should be in sight",
+            errors.len(),
+            sight.len()
+        );
     }
     if broken > 0 {
         2
-    } else if strict && !all.is_empty() {
+    } else if !errors.is_empty() {
+        1
+    } else if strict && !(all.is_empty() && sight.is_empty()) {
         3
     } else {
         0

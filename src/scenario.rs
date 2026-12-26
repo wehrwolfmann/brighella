@@ -565,6 +565,11 @@ struct RawScenario {
     /// A screenshot after every step (default: yes).
     #[serde(default)]
     shots: Option<bool>,
+    /// Every step that looks for an element in the tree (press, choose,
+    /// type, wait, assert) finds it only IN SIGHT, as `visible = true` does;
+    /// a step that means to scroll there says `scroll = true`.
+    #[serde(default)]
+    require_visible: bool,
     #[serde(default)]
     stand: StandConfig,
     #[serde(default, rename = "step")]
@@ -1636,6 +1641,16 @@ struct RawStep {
     /// Read the screen with OCR instead of the accessibility tree.
     #[serde(default)]
     ocr: bool,
+    /// press, choose, type, wait, assert: the element counts as found only
+    /// in sight — SHOWING and VISIBLE, a real rectangle inside the window and
+    /// inside the visible part of its scrolled area — and nothing scrolls to
+    /// it. See [`crate::in_sight`].
+    #[serde(default)]
+    visible: bool,
+    /// Under `require_visible`: this step may scroll to its element (a long
+    /// list read to its end), as every step does without the flag.
+    #[serde(default)]
+    scroll: bool,
     /// `scroll`: mouse wheel notches, down (negative: up); `no_text`: the
     /// notches down after each screen read.
     #[serde(default)]
@@ -2846,6 +2861,22 @@ pub struct Step {
     /// The expected number of `{count}` in the step's texts, computed
     /// before it runs ([`Step::with_count`]).
     pub count_from: Vec<crate::live_numbers::CountFrom>,
+    /// How the element of a tree lookup must be seen (`visible`, `scroll`,
+    /// the scenario's `require_visible`).
+    pub sight: Sight,
+}
+
+/// How a step that looks for an element in the tree takes what it finds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sight {
+    /// As found: on screen by the toolkit's states, or scrolled to.
+    #[default]
+    Any,
+    /// Only in sight, and never scrolled to (`visible = true`, or the
+    /// scenario's `require_visible`): see [`crate::in_sight::out_of_sight`].
+    InSight,
+    /// Scrolling to it is meant (`scroll = true` under `require_visible`).
+    MayScroll,
 }
 
 impl Step {
@@ -2882,6 +2913,8 @@ pub struct Scenario {
     /// Live: the texts an OCR step may click (see [`Policy::live_allow`]).
     pub live_allow: Vec<String>,
     pub settle: Duration,
+    /// Every tree lookup finds its element only in sight (see [`Sight`]).
+    pub require_visible: bool,
     pub stand: StandConfig,
     pub steps: Vec<Step>,
 }
@@ -4611,6 +4644,43 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
+        // A tree lookup that may be bound to what is in sight: not a
+        // screen read (in sight already) and not a `gone` (away from sight
+        // is away).
+        let finds = !r.ocr
+            && matches!(
+                action,
+                Action::Press(_)
+                    | Action::Choose(_)
+                    | Action::Type { .. }
+                    | Action::Wait { gone: false, .. }
+                    | Action::Assert { gone: false, .. }
+            );
+        if r.visible && r.scroll {
+            return Err(format!(
+                "step {n} ({}): visible = true or scroll = true, not both",
+                r.kind
+            ));
+        }
+        if (r.visible || r.scroll) && !finds {
+            return Err(format!(
+                "step {n} ({}): visible and scroll are for press, choose, type, wait and assert that look for an element in the tree (not gone; an ocr step reads what is in sight already)",
+                r.kind
+            ));
+        }
+        if r.scroll && !raw.require_visible {
+            return Err(format!(
+                "step {n} ({}): scroll = true undoes the scenario's require_visible, which is not set (every step scrolls without it)",
+                r.kind
+            ));
+        }
+        let sight = if r.scroll {
+            Sight::MayScroll
+        } else if finds && (r.visible || raw.require_visible) {
+            Sight::InSight
+        } else {
+            Sight::Any
+        };
         let label = r.label.clone().unwrap_or_else(|| default_label(&action));
         let timeout = match r.timeout {
             Some(t) => secs(t, &format!("step {n}: timeout"))?,
@@ -4641,6 +4711,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             only,
             ocr: r.ocr,
             count_from,
+            sight,
         });
     }
     for l in &raw.stand.hold_locks {
@@ -4661,6 +4732,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         allow: raw.allow,
         live_allow: raw.live_allow,
         settle: secs(raw.settle.unwrap_or(1.5), "settle")?,
+        require_visible: raw.require_visible,
         stand: raw.stand,
         steps,
     })

@@ -112,6 +112,30 @@ fn window_clips_flat_item(rect: (i32, i32, i32, i32), window: (i32, i32, i32, i3
     !wholly && cx >= wx && cx < wx + ww && w > 0 && h > 0
 }
 
+/// The visible horizontal span `(left, right)` that the ancestors which clip
+/// `rect` across leave of it: those whose rectangle does not hold it from
+/// left to right (a strip of cards that scrolls sideways, without a bar),
+/// every one of them intersected and cut to the window `(x, width)`. An
+/// empty span (`left >= right`) is nothing seen. `ancestors`: the rectangles
+/// of the element's ancestors on screen. `None`: no ancestor clips it across.
+fn clip_across(
+    rect: (i32, i32, i32, i32),
+    ancestors: &[(i32, i32, i32, i32)],
+    window: (i32, i32),
+) -> Option<(i32, i32)> {
+    let (x, _, w, _) = rect;
+    let (wx, ww) = window;
+    let mut span: Option<(i32, i32)> = None;
+    for &(ax, _, aw, ah) in ancestors {
+        if aw <= 0 || ah <= 0 || (x >= ax && x + w <= ax + aw) {
+            continue;
+        }
+        let (l, r) = span.unwrap_or((wx, wx + ww));
+        span = Some((l.max(ax), r.min(ax + aw)));
+    }
+    span
+}
+
 /// The part of a scroll bar's vertical span `(top, bottom)` inside the window
 /// `(y, height)`: the visible span of the area it scrolls.
 fn span_in_window(span: (i32, i32), window: (i32, i32)) -> (i32, i32) {
@@ -786,6 +810,13 @@ impl Atspi {
     /// Screen rectangle of an element (x, y, width, height).
     fn extents(&self, node: &Node) -> Option<(i32, i32, i32, i32)> {
         self.extents_of(node.obj.as_ref()?)
+    }
+
+    /// The rectangle as the toolkit gives it, an empty one too (a hidden
+    /// item's 0x0): `visible = true` tells "no rectangle" from "zero size".
+    fn extents_raw(&self, obj: &ObjRef) -> Option<(i32, i32, i32, i32)> {
+        self.call::<_, (i32, i32, i32, i32)>(obj, IFACE_COMPONENT, "GetExtents", &(0u32,))
+            .ok()
     }
 
     fn extents_of(&self, obj: &ObjRef) -> Option<(i32, i32, i32, i32)> {
@@ -3891,6 +3922,9 @@ struct Placement {
     window: (i32, i32, i32, i32),
     /// The visible vertical span of the scrolled area, when there is a bar.
     port: Option<(i32, i32)>,
+    /// The visible horizontal span of that area (the bar's container, or
+    /// the clipping ancestor without a bar), cut to the window.
+    port_x: Option<(i32, i32)>,
     visible: bool,
     /// The scroll bar of the area that holds the element.
     bar: Option<String>,
@@ -4303,6 +4337,7 @@ impl Session {
                 .unwrap_or(nodes.len())
         };
         let mut port: Option<(usize, (i32, i32), usize)> = None;
+        let mut bar_area: Option<usize> = None;
         if let Some(me) = me {
             for (bi, b) in nodes.iter().enumerate() {
                 if b.role != "scroll bar" || !b.on_screen() {
@@ -4319,10 +4354,16 @@ impl Session {
                 };
                 if me > pi && me < end(pi) && port.is_none_or(|(d, _, _)| nodes[pi].depth > d) {
                     port = Some((nodes[pi].depth, (by, by + bh), bi));
+                    bar_area = Some(pi);
                 }
             }
         }
         let bar_node = port.map(|(_, _, bi)| nodes[bi].clone());
+        // Its width: the bar's container, cut to the window.
+        let mut port_x = bar_area
+            .and_then(|pi| self.at.extents(&nodes[pi]))
+            .filter(|&(_, _, aw, _)| aw > 0)
+            .map(|(ax, _, aw, _)| span_in_window((ax, ax + aw), (wx, ww)));
         // A bar may report more than the window shows (a page's bar reaching
         // under the bottom of a small window): what is beyond is not seen.
         let mut port = port.map(|(_, span, _)| span_in_window(span, (wy, wh)));
@@ -4359,11 +4400,39 @@ impl Session {
                     if bottom - top > 0 && right - left > 0 {
                         if !had_bar {
                             port = Some((top, bottom));
+                            port_x = Some((left, right));
                         }
                         area = Some((nodes[j].clone(), (left, top, right - left, bottom - top)));
                     }
                     break;
                 }
+            }
+        }
+        // The loop above decides by the height only: a strip of cards that
+        // scrolls sideways without a bar holds its cards' height and clips
+        // them across. Every ancestor that does narrows the width.
+        if let Some(me) = me {
+            let mut ancestors = Vec::new();
+            let mut depth = nodes[me].depth;
+            for j in (0..me).rev() {
+                if nodes[j].depth >= depth {
+                    continue;
+                }
+                depth = nodes[j].depth;
+                if depth == 0 {
+                    break;
+                }
+                if nodes[j].on_screen() {
+                    if let Some(r) = self.at.extents(&nodes[j]) {
+                        ancestors.push(r);
+                    }
+                }
+            }
+            if let Some((l, r)) = clip_across((x, y, w, h), &ancestors, (wx, ww)) {
+                port_x = Some(match port_x {
+                    Some((pl, pr)) => (pl.max(l), pr.min(r)),
+                    None => (l, r),
+                });
             }
         }
         // No bar and no clipping ancestor, yet outside the window: a flat tree
@@ -4372,6 +4441,7 @@ impl Session {
         // element's own column.
         if area.is_none() && !had_bar && window_clips_flat_item((x, y, w, h), (wx, wy, ww, wh)) {
             port = Some((wy, wy + wh));
+            port_x = Some((wx, wx + ww));
             area = Some((
                 Node {
                     obj: Some(win.obj.clone()),
@@ -4393,6 +4463,7 @@ impl Session {
             rect: (x, y, w, h),
             window: (wx, wy, ww, wh),
             port,
+            port_x,
             visible: in_window && in_port,
             bar: bar_node
                 .as_ref()
@@ -4400,6 +4471,70 @@ impl Session {
             bar_node,
             area,
         })
+    }
+
+    /// Elements matching `t` that a person sees now (see
+    /// [`crate::in_sight::out_of_sight`]), with the title of their window,
+    /// dialogs first; and, when none is, why the first match of the tree is
+    /// not in sight. Nothing is scrolled.
+    fn find_in_sight(&self, t: &Target) -> (Vec<(Node, String)>, Option<String>) {
+        let mut any = t.clone();
+        any.window = WindowSel::Any;
+        let (mut seen, mut why) = (Vec::new(), None);
+        for w in self.windows() {
+            let wanted = match t.window {
+                WindowSel::Any => !w.child,
+                WindowSel::Main => w.main,
+                WindowSel::Dialog => !w.main && !w.child,
+                WindowSel::Child => w.child,
+            };
+            if !wanted {
+                continue;
+            }
+            let nodes = self.at.walk(&w.obj, true);
+            let mut views: Vec<NodeView> = nodes.iter().map(Node::view).collect();
+            if let Some(v) = views.first_mut() {
+                v.showing = true;
+            }
+            // A match the toolkit hides is taken here too: it is judged, and
+            // its judgement is the message when nothing is in sight.
+            for (i, n) in nodes.iter().enumerate() {
+                if !views[i].showing && t.matches(&n.role, &n.name, &n.description, "") {
+                    views[i].showing = true;
+                }
+            }
+            let window = self.at.extents_of(&w.obj);
+            let title = if w.main {
+                String::new()
+            } else {
+                w.title.clone()
+            };
+            let mut here = Vec::new();
+            for i in sc::pick(&views, &any) {
+                let n = &nodes[i];
+                let rect = n.obj.as_ref().and_then(|o| self.at.extents_raw(o));
+                let real = rect.is_some_and(|r| r.2 > 0 && r.3 > 0);
+                let placed = if real { self.placed(n, &w) } else { None };
+                let facts = crate::in_sight::SightFacts {
+                    showing: n.has(STATE_SHOWING),
+                    showing_inherited: n.shown,
+                    visible: n.has(STATE_VISIBLE),
+                    rect,
+                    window,
+                    port: placed.as_ref().and_then(|p| p.port),
+                    port_x: placed.as_ref().and_then(|p| p.port_x),
+                };
+                match crate::in_sight::out_of_sight(&facts) {
+                    None => here.push((n.clone(), title.clone())),
+                    Some(reason) if why.is_none() => {
+                        why = Some(format!("{} {}: {reason}", n.short(), ctx(&title)));
+                    }
+                    Some(_) => {}
+                }
+            }
+            seen.extend(here);
+        }
+        (seen, why)
     }
 
     fn find_offscreen(&self, t: &Target) -> Option<(Node, Win, Placement)> {
@@ -5424,6 +5559,9 @@ struct Run<'a> {
     /// The stand screen's free area `(x, y, width, height)` (`on_screen`);
     /// `None` live: the robot does not know a desktop's panels.
     work_area: Option<(i32, i32, i32, i32)>,
+    /// The step being run finds its element only in sight and never scrolls
+    /// to it (`Sight::InSight`, see `crate::in_sight`).
+    in_sight: bool,
 }
 
 impl Drop for Run<'_> {
@@ -6263,12 +6401,46 @@ impl Run<'_> {
         self.scroll_to(target, &n, &w, &p)
     }
 
+    /// `wait_for` of a step in sight: the target as a person sees it now,
+    /// never scrolled to. Failing, the message says why the tree's match
+    /// is not in sight (the last look).
+    fn wait_in_sight(
+        &mut self,
+        target: &Target,
+        timeout: Duration,
+    ) -> Result<Option<(Node, String)>, Outcome> {
+        let t = Instant::now();
+        loop {
+            if let Some(p) = self.password_prompt() {
+                return Err(Outcome::Password(p));
+            }
+            self.keep_desktop_below();
+            let (seen, why) = self.s.find_in_sight(target);
+            if let Some(f) = seen.into_iter().next() {
+                return Ok(Some(f));
+            }
+            if t.elapsed() >= timeout {
+                let secs = timeout.as_secs_f64();
+                return Err(Outcome::Fail(match why {
+                    Some(why) => format!(
+                        "in the tree, but not on screen for {secs:.0} s (visible = true): {why}"
+                    ),
+                    None => format!("not found in {secs:.0} s: {}", target.describe()),
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+
     fn wait_for(
         &mut self,
         target: &Target,
         gone: bool,
         timeout: Duration,
     ) -> Result<Option<(Node, String)>, Outcome> {
+        if self.in_sight && !gone {
+            return self.wait_in_sight(target, timeout);
+        }
         let t = Instant::now();
         let mut scrolled_at: Option<Instant> = None;
         // The target's place at the previous poll: scrolling starts only for a
@@ -7391,6 +7563,7 @@ impl Run<'_> {
 
     fn step(&mut self, s: &Step) -> Outcome {
         let settle = s.settle.unwrap_or(self.settle);
+        self.in_sight = s.sight == sc::Sight::InSight;
         if s.ocr {
             return self.ocr_step(s, settle);
         }
@@ -7615,20 +7788,33 @@ impl Run<'_> {
                 if let Some(want) = *min_count {
                     // Counted on screen, every window the target allows; the
                     // first match is then judged by the states and size below.
+                    // A step in sight counts only what a person sees.
+                    let count = |me: &Self| {
+                        crate::in_sight::counted(
+                            me.in_sight,
+                            || me.s.find(target).len(),
+                            || me.s.find_in_sight(target).0.len(),
+                        )
+                    };
+                    let place = if self.in_sight {
+                        "in sight"
+                    } else {
+                        "on screen"
+                    };
                     let t0 = Instant::now();
-                    let mut have = self.s.find(target).len();
+                    let mut have = count(self);
                     while have < want && t0.elapsed() < grace {
                         std::thread::sleep(Duration::from_millis(250));
-                        have = self.s.find(target).len();
+                        have = count(self);
                     }
                     if have < want {
                         return Outcome::Fail(format!(
-                            "{have} on screen, at least {want} wanted: {}",
+                            "{have} {place}, at least {want} wanted: {}",
                             target.describe()
                         ));
                     }
                     self.drv.log(format!(
-                        "{have} on screen (at least {want}): {}",
+                        "{have} {place} (at least {want}): {}",
                         target.describe()
                     ));
                 }
@@ -11178,6 +11364,9 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     if let Some(b) = &scen.branch {
         journal.line(&format!("written for: {b}"));
     }
+    for w in crate::in_sight::lint(&scen) {
+        journal.line(&format!("lint: {w}"));
+    }
 
     // A session stand (`[stand] session`): no window, a compositor session
     // of its own (crate::session_stand).
@@ -11547,6 +11736,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
         marks: BTreeMap::new(),
         step_started: None,
         prev_step_started: None,
+        in_sight: false,
         lock_releases: stand.as_ref().map(|s| s.released.clone()),
         started_epoch: window_epoch,
         procs: stand
@@ -12164,6 +12354,48 @@ mod tests {
         assert!(!window_clips_flat_item((900, 900, 200, 40), win));
         // No place at all (an item hidden with visible: false).
         assert!(!window_clips_flat_item((100, 900, 0, 0), win));
+    }
+
+    #[test]
+    fn a_strip_without_a_bar_clips_its_cards_across() {
+        let win = (0, 1280);
+        // Window ⊃ page 0…1280 ⊃ strip 200…900 (holds the cards' height).
+        let ancestors = [(200, 300, 700, 120), (0, 0, 1280, 800)];
+        // A card scrolled past the strip's left edge: the strip's span.
+        assert_eq!(
+            clip_across((60, 320, 120, 80), &ancestors, win),
+            Some((200, 900))
+        );
+        assert_eq!(
+            clip_across((950, 320, 120, 80), &ancestors, win),
+            Some((200, 900))
+        );
+        // A card inside the strip: nothing clips it across.
+        assert_eq!(clip_across((300, 320, 120, 80), &ancestors, win), None);
+        // The strip reaches past the window: its span is cut to it.
+        let wide = [(-400, 300, 2000, 120)];
+        assert_eq!(
+            clip_across((-600, 320, 120, 80), &wide, win),
+            Some((0, 1280))
+        );
+        // Nested strips without a bar: every clip counts. The card overlaps
+        // the inner strip (200…900) but the outer one ends at 800.
+        let nested = [(200, 300, 700, 120), (0, 290, 800, 140)];
+        let span = clip_across((850, 320, 100, 80), &nested, win).unwrap();
+        assert_eq!(span, (200, 800));
+        let mut f = crate::in_sight::SightFacts {
+            showing: true,
+            visible: true,
+            rect: Some((850, 320, 100, 80)),
+            window: Some((0, 0, 1280, 800)),
+            port_x: Some(span),
+            ..Default::default()
+        };
+        assert!(crate::in_sight::out_of_sight(&f).is_some());
+        f.rect = Some((700, 320, 100, 80));
+        assert_eq!(crate::in_sight::out_of_sight(&f), None);
+        // An ancestor of no size says nothing.
+        assert_eq!(clip_across((60, 320, 120, 80), &[(0, 0, 0, 0)], win), None);
     }
 
     #[test]
