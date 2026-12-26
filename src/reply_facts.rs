@@ -689,10 +689,17 @@ pub fn read_suite_summary(path: &Path) -> Result<BTreeMap<String, (String, Strin
     }
     let base = path.parent().unwrap_or(Path::new("."));
     for t in tables {
+        // A relative link is written relative to the working folder of the
+        // run that made it, which may be the summary's folder or any folder
+        // above it (`--out out` gives `out/suite/engine-order.md` in
+        // `out/summary.md`): the first ancestor that has it wins.
         let tp = if Path::new(&t).is_absolute() {
             PathBuf::from(&t)
         } else {
-            base.join(&t)
+            base.ancestors()
+                .map(|a| a.join(&t))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| base.join(&t))
         };
         let md = std::fs::read_to_string(&tp).map_err(|e| {
             format!(
@@ -2238,6 +2245,20 @@ mod tests {
         .unwrap();
         let e = read_suite_summary(&gone).unwrap_err();
         assert!(e.contains("can't be read"), "{e}");
+        // `--out out`: the summary sits in `out/`, its link names
+        // `out/…` relative to the run's folder, one level up.
+        let out = d.join("out");
+        std::fs::create_dir_all(out.join("sf")).unwrap();
+        std::fs::copy(&eo, out.join("sf/engine-order.md")).unwrap();
+        let up = out.join("summary.md");
+        std::fs::write(
+            &up,
+            "| suite | what | verdict | detail |\n|---|---|---|---|\n\
+             | sf | variant c-sf-only | OK | mixed 12/0/3/70 vs 12/4/3/56 (a-current); differs: none; out/sf/engine-order.md |\n",
+        )
+        .unwrap();
+        let v = read_suite_summary(&up).unwrap();
+        assert_eq!(v["c-sf-only · Allods"].0, "0/0/0/16");
         // A run whose summary is not there yet is named, not filled in.
         let missing = do_run(
             &RunConfig {
