@@ -344,6 +344,16 @@ fn roll_back(done: &[Replaced]) -> Vec<(PathBuf, String)> {
     errs
 }
 
+/// Rolls `done` back after a failure half-way through the installs and says
+/// which copies are still the new build (a roll back that fails is named, not
+/// swallowed).
+fn say_roll_back(done: &[Replaced], say: &mut dyn FnMut(String)) {
+    for (dest, e) in roll_back(done) {
+        say(format!("FAILED  roll back: {e}"));
+        say(format!("        still the new build: {}", dest.display()));
+    }
+}
+
 /// One refresh by `cfg`; `say` gets the report line by line. Returns the
 /// exit code.
 pub fn refresh(cfg: &Config, dry_run: bool, date: &str, say: &mut dyn FnMut(String)) -> i32 {
@@ -510,9 +520,7 @@ pub fn refresh(cfg: &Config, dry_run: bool, date: &str, say: &mut dyn FnMut(Stri
                     dest.display(),
                     b.display()
                 ));
-                for (_, e) in roll_back(&done) {
-                    say(format!("FAILED  roll back: {e}"));
-                }
+                say_roll_back(&done, say);
                 return 1;
             }
             Some(b)
@@ -521,9 +529,7 @@ pub fn refresh(cfg: &Config, dry_run: bool, date: &str, say: &mut dyn FnMut(Stri
         };
         if let Err(e) = install(built, dest, &mode) {
             say(format!("FAILED  {e}"));
-            for (_, e) in roll_back(&done) {
-                say(format!("FAILED  roll back: {e}"));
-            }
+            say_roll_back(&done, say);
             return 1;
         }
         say(format!(
@@ -876,6 +882,34 @@ mod tests {
             "{out}"
         );
         assert_eq!(read(&f.dest), "v2\n");
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    /// The second copy fails to install and the first cannot be put back:
+    /// the report names the first as still the new build.
+    #[test]
+    fn a_failed_roll_back_after_a_broken_install_names_the_file() {
+        let f = fixture("install-then-rollback-fails");
+        let dest2 = f.root.join("bin/tool2");
+        std::fs::write(&dest2, "v1\n").unwrap();
+        let mut cfg = config(&f);
+        cfg.tools[0].install.push(dest2.display().to_string());
+        let fake = f.root.join("install");
+        write_script(
+            &fake,
+            "#!/bin/sh\ncase \"$3 $4\" in *.before-*|*tool2*) echo 'install: Read-only file system' >&2; exit 1;; esac\nexec install \"$@\"\n",
+        );
+        INSTALL.with(|c| *c.borrow_mut() = Some(fake));
+        let (code, out) = go(&cfg, false);
+        INSTALL.with(|c| *c.borrow_mut() = None);
+        assert_eq!(code, 1, "{out}");
+        assert_eq!(read(&f.dest), "v2\n");
+        assert_eq!(read(&dest2), "v1\n");
+        assert!(
+            out.contains(&format!("still the new build: {}", f.dest.display())),
+            "{out}"
+        );
+        assert!(!read(&f.calls).contains("brighella"));
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
