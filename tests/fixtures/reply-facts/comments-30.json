@@ -1,0 +1,20 @@
+[
+  {
+    "html_url": "https://github.com/wehrwolfmann/arlecchino/issues/30#issuecomment-8049459975",
+    "created_at": "2026-12-24T23:25:57Z",
+    "body": "Thanks for the suggestion — we measured it. Our test tool Brighella (https://github.com/wehrwolfmann/brighella) decompiled 11 real J2ME jars with each variant (decompile --semdiff). Totals are isolated errors / whole-tree errors / classes still failing / semdiff-flagged methods:\n\n- current order (Sporeflower 2026.11.08 last): 12 / 4 / 3 / 56\n- Sporeflower 2026.12.11 first in ties: 12 / 0 / 3 / 55, better, so we're switching to it and bumping the pin\n- Sporeflower 2026.12.11 alone: 12 / 0 / 3 / 70, as good as all engines combined on compile errors and better on the whole tree, but more semantic drift\n- without the Java edition: 12 / 4 / 3 / 64\n\nSo Sporeflower goes first. The Java edition stays for now: on two of the games it still gives the least drift.",
+    "user": {
+      "login": "wehrwolfmann",
+      "type": "User"
+    }
+  },
+  {
+    "html_url": "https://github.com/wehrwolfmann/arlecchino/issues/30#issuecomment-8070128616",
+    "created_at": "2026-12-25T15:39:51Z",
+    "body": "@wehrwolfmann can you explain how you measured semantic drift? Sporeflower in my testing gives the least semantic drift. Could it be perhaps that you're not detecting when Sporeflower fails for specific methods (when it exits with code 2), and replaces the body with an error? Source that doesn't compile but behaves right is better than source that does compile but behaves the wrong way.",
+    "user": {
+      "login": "hourianto",
+      "type": "User"
+    }
+  }
+]
