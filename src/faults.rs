@@ -871,9 +871,8 @@ thread_local! {
 
 fn fail_chmod_at(_i: usize) -> bool {
     #[cfg(test)]
-    if FAIL_CHMOD_AT.with(|c| c.get()) == Some(_i) {
-        return true;
-    }
+    return FAIL_CHMOD_AT.with(|c| c.get()) == Some(_i);
+    #[cfg(not(test))]
     false
 }
 

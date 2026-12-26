@@ -704,7 +704,13 @@ fn a_long_last_line_with_the_error_at_its_end_is_honest() {
     let long = format!("{} error: the disk is full", "x".repeat(150));
     let mut f = fault("long", "read-only", "true", &d, "target_dir = \"ro\"");
     fs::create_dir_all(d.join("ro")).unwrap();
-    f.cmd = vec!["sh".into(), "-c".into(), format!("echo '{long}'")];
+    f.cmd = vec![
+        "sh".into(),
+        "-c".into(),
+        r#"echo "$1""#.into(),
+        "sh".into(),
+        long,
+    ];
     let o = run_one(&f, &d);
     if o.verdict == Verdict::Skip {
         return;
