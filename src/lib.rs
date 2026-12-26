@@ -28,6 +28,7 @@
 
 pub mod agents;
 pub mod app;
+pub mod arc;
 pub mod autoplay;
 pub mod ci_lint;
 pub mod codex_review;

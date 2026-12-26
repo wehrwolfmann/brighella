@@ -198,6 +198,7 @@ dependencies = [
 name = "brighella"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "image",
  "libc",
  "regex",

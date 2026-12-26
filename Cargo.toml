@@ -21,6 +21,8 @@ name = "brighella"
 path = "src/bin/brighella.rs"
 
 [dependencies]
+# `arc`: zlib streams inside game archives (already in the tree through zip).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde = { version = "1", features = ["derive"] }
 # Playthrough files of game runtimes are JSON.
 serde_json = "1"
