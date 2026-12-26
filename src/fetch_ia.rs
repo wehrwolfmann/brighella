@@ -1424,6 +1424,17 @@ fn lock(dest: &Path) -> Result<File, Fail> {
 fn run(o: &Opts, report: &mut Report) -> Result<(), Fail> {
     std::fs::create_dir_all(&o.dest).map_err(|e| Fail(1, format!("{}: {e}", o.dest.display())))?;
     let _lock = lock(&o.dest)?;
+    // Header dumps a killed run left behind (the lock says none is running).
+    if let Ok(rd) = std::fs::read_dir(&o.dest) {
+        for e in rd.flatten() {
+            if e.file_name()
+                .to_string_lossy()
+                .starts_with(".fetch-ia.headers")
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     let net = Net {
         o,
         headers: o.dest.join(".fetch-ia.headers"),
