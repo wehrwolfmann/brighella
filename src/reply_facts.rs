@@ -593,11 +593,11 @@ pub fn numbers_in(line: &str) -> Vec<String> {
 }
 
 /// A bare file name of source or data (`semdiff.rs`, `corpus.toml`), told
-/// by its extension; with a `/` it is a path and checked as one.
+/// by its extension; with a `/` it is a path and checked as one. Java and
+/// text files are left out: a draft about a decompiled game names the
+/// game's files (`Tools.java`), which are not ours.
 fn is_file_name(s: &str) -> bool {
-    const EXT: &[&str] = &[
-        "rs", "java", "toml", "md", "kt", "c", "h", "cpp", "sh", "json", "yml", "yaml", "txt",
-    ];
+    const EXT: &[&str] = &["rs", "toml", "md", "sh", "json", "yml", "yaml"];
     !s.contains('/')
         && s.rsplit_once('.').is_some_and(|(stem, ext)| {
             !stem.is_empty()
@@ -2293,7 +2293,7 @@ mod tests {
             terms: vec!["giving_up_stubs".into()],
             ..Config::default()
         };
-        let draft = "Fixed in branch `fix/sporeflower-stubs`, file `src/core.rs` and `src/nowhere.rs`. See `semdiff.rs` and `gone.rs`. I'll teach semdiff about the `$sf$` helpers. We will add a test for `throws` headers.\n";
+        let draft = "Fixed in branch `fix/sporeflower-stubs`, file `src/core.rs` and `src/nowhere.rs`. See `semdiff.rs`, `gone.rs` and the game's `Tools.java`. I'll teach semdiff about the `$sf$` helpers. We will add a test for `throws` headers.\n";
         let inp = Inputs {
             target: &target,
             config: &config,
