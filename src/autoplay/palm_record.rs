@@ -797,14 +797,21 @@ impl Machine {
             .stdin(Stdio::null())
             .stdout(f.try_clone().map(Stdio::from).unwrap_or(Stdio::null()))
             .stderr(f)
+            // the emulator runs --headless; the display variables go so SDL
+            // never reaches the owner's session (no file of SDL sets them back)
+            // pre-review: allow env-vs-config — on purpose, see above
             .env_remove("WAYLAND_DISPLAY")
+            // pre-review: allow env-vs-config — as above
             .env_remove("DISPLAY")
             .env("SDL_VIDEODRIVER", "x11")
             .env("SDL_AUDIODRIVER", "dummy");
         match cmd.status() {
             Ok(s) => s.code().unwrap_or_else(|| -s.signal().unwrap_or(1)),
             Err(e) => {
-                let _ = std::fs::write(log, format!("{}: {e}\n", argv[0]));
+                eprintln!("{}: {e}", argv[0]);
+                if let Err(w) = std::fs::write(log, format!("{}: {e}\n", argv[0])) {
+                    eprintln!("{}: {w}", log.display());
+                }
                 -1
             }
         }
