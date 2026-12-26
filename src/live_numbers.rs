@@ -203,6 +203,13 @@ pub fn glob_paths(pattern: &str, home: &str) -> Vec<PathBuf> {
 
 /// Runs `argv` without a shell, at most [`COMMAND_TIMEOUT`]; its output.
 fn command_output(argv: &[String]) -> Result<String, String> {
+    command_output_within(argv, COMMAND_TIMEOUT)
+}
+
+/// [`command_output`] with its own time limit. The output is read while
+/// the command runs: a pipe holds some 64 KiB, and a command that prints
+/// more would block on its write until the time ran out.
+fn command_output_within(argv: &[String], timeout: Duration) -> Result<String, String> {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
     let mut child = Command::new(&argv[0])
@@ -212,33 +219,45 @@ fn command_output(argv: &[String]) -> Result<String, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("{}: {e}", argv[0]))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut so) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = so.read_to_end(&mut bytes);
+            let _ = tx.send(bytes);
+        });
+    } else {
+        let _ = tx.send(Vec::new());
+    }
     let start = Instant::now();
+    let too_long = |argv: &[String]| {
+        format!(
+            "{}: still running after {} s",
+            argv[0],
+            timeout.as_secs_f32()
+        )
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if start.elapsed() > COMMAND_TIMEOUT => {
+            Ok(None) if start.elapsed() > timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "{}: still running after {} s",
-                    argv[0],
-                    COMMAND_TIMEOUT.as_secs()
-                ));
+                return Err(too_long(argv));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(format!("{}: {e}", argv[0])),
         }
     };
-    let mut out = String::new();
-    if let Some(mut so) = child.stdout.take() {
-        let mut bytes = Vec::new();
-        let _ = so.read_to_end(&mut bytes);
-        out = String::from_utf8_lossy(&bytes).into_owned();
-    }
     if !status.success() {
         return Err(format!("{}: exited with {status}", argv[0]));
     }
-    Ok(out)
+    // A child the command left behind may hold the pipe open: the output
+    // ends with it, within the same time limit.
+    let bytes = rx
+        .recv_timeout(timeout.saturating_sub(start.elapsed()))
+        .map_err(|_| too_long(argv))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 impl CountFrom {
@@ -1249,5 +1268,22 @@ startup movie: something else in 99 s
         assert!(over_limit(log, &p, 200.0).is_empty());
         assert!(limit_pattern(r"in \d+ s").unwrap_err().contains("group"));
         assert!(limit_pattern("(").is_err());
+    }
+
+    #[test]
+    fn command_output_drains_big_output_while_running() {
+        // A pipe holds ~64 KiB: a command printing 2 MB blocks on write
+        // unless its output is read while it runs.
+        let argv: Vec<String> = vec![
+            "sh".into(),
+            "-c".into(),
+            "head -c 2000000 /dev/zero | tr '\\0' 'x'; echo; echo total 7".into(),
+        ];
+        let out = command_output_within(&argv, Duration::from_secs(5)).unwrap();
+        assert!(out.len() > 2_000_000, "{}", out.len());
+        assert!(out.ends_with("total 7\n"));
+        let slow: Vec<String> = vec!["sleep".into(), "10".into()];
+        let err = command_output_within(&slow, Duration::from_millis(300)).unwrap_err();
+        assert!(err.contains("still running"), "{err}");
     }
 }
