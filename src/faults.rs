@@ -597,16 +597,19 @@ pub fn trigger_there(p: &Path) -> bool {
 }
 
 /// Runs `argv` in `dir` in a process group of its own, output (both streams)
-/// into `log`; kills the group at `kill` or at `limit`.
+/// into `out`, the opened `log` (opened by the caller: before read-only, its
+/// folder may be in the read-only tree); kills the group at `kill` or at
+/// `limit`, and stops `unit` (systemd-run) then too.
 fn run_cmd(
     argv: &[String],
     dir: &Path,
     env: &BTreeMap<String, String>,
     log: &Path,
+    out: fs::File,
     limit: Duration,
     kill: &KillAt,
+    unit: Option<&str>,
 ) -> Result<Ran, String> {
-    let out = fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..])
@@ -637,6 +640,9 @@ fn run_cmd(
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
+            if let Some(u) = unit {
+                stop_unit(u);
+            }
             break child.wait().map_err(|e| e.to_string())?;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -666,6 +672,85 @@ fn quiet_ok(argv: &[&str]) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+/// A unit name of our own for one run under systemd-run.
+fn unit_name(check: &str) -> String {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    format!(
+        "brighella-faults-{}-{}-{}",
+        slug(check),
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+/// `systemd-run --user` without network, in `dir`, under the unit `unit`,
+/// with the environment of the caller and `env` over it (a transient unit
+/// starts with the user manager's environment, not ours: PATH and the rest
+/// would be lost).
+fn systemd_run_argv(unit: &str, dir: &Path, env: &BTreeMap<String, String>) -> Vec<String> {
+    let mut all: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    all.extend(env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let mut argv: Vec<String> = [
+        "systemd-run",
+        "--user",
+        "--quiet",
+        "--wait",
+        "--collect",
+        "--pipe",
+        "-p",
+        "PrivateNetwork=yes",
+    ]
+    .map(String::from)
+    .to_vec();
+    argv.push(format!("--unit={unit}"));
+    argv.push(format!("--working-directory={}", dir.display()));
+    for (k, v) in &all {
+        argv.push(format!("--setenv={k}={v}"));
+    }
+    argv.push("--".into());
+    argv
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The `systemctl` a test puts in instead.
+    static SYSTEMCTL: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn systemctl_program() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = SYSTEMCTL.with(|c| c.borrow().clone()) {
+        return p;
+    }
+    PathBuf::from("systemctl")
+}
+
+/// Stops a transient unit of systemd-run and waits (up to 10 s) until it is
+/// no longer active: killing the `systemd-run` client leaves the service
+/// itself running, writing into the targets.
+fn stop_unit(unit: &str) {
+    let sc = systemctl_program();
+    let quiet = |args: &[&str]| {
+        Command::new(&sc)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    quiet(&["--user", "kill", "--signal=SIGKILL", unit]);
+    quiet(&["--user", "stop", unit]);
+    let start = Instant::now();
+    while quiet(&["--user", "is-active", "--quiet", unit])
+        && start.elapsed() < Duration::from_secs(10)
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// How the network is cut on this machine.
@@ -898,7 +983,12 @@ fn fail_chmod_at(_i: usize) -> bool {
 
 /// Read-only: the modes of `dir` and everything in it, write taken away;
 /// [`restore_modes`] gives them back.
-fn take_write(dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
+/// Every entry of the folder `dir` (itself included) with its mode, for a
+/// fault made over it (`what`: read-only, disk-full). A symlink inside is
+/// refused: it may point anywhere outside, where writes through it would
+/// pass the fault and stay out of the snapshot (the snapshot sees only the
+/// link's text). So is a folder that cannot be listed.
+fn walk_target(dir: &Path, what: &str) -> Result<Vec<(PathBuf, u32)>, String> {
     let mut saved = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(p) = stack.pop() {
@@ -907,7 +997,7 @@ fn take_write(dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
             // A link inside may point anywhere writable: writes through it
             // would pass the fault and stay out of the snapshot.
             return Err(format!(
-                "read-only cannot be made: {} is a symlink (writes through it would not be stopped or seen)",
+                "{what} cannot be made: {} is a symlink (writes through it would not be stopped or seen)",
                 p.display()
             ));
         }
@@ -916,14 +1006,14 @@ fn take_write(dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
             // would keep its files writable and the fault would not be real.
             let rd = fs::read_dir(&p).map_err(|e| {
                 format!(
-                    "read-only cannot be made: cannot read the folder {}: {e}",
+                    "{what} cannot be made: cannot read the folder {}: {e}",
                     p.display()
                 )
             })?;
             for e in rd {
                 let e = e.map_err(|e| {
                     format!(
-                        "read-only cannot be made: cannot read the folder {}: {e}",
+                        "{what} cannot be made: cannot read the folder {}: {e}",
                         p.display()
                     )
                 })?;
@@ -932,6 +1022,11 @@ fn take_write(dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
         }
         saved.push((p, m.permissions().mode()));
     }
+    Ok(saved)
+}
+
+fn take_write(dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
+    let mut saved = walk_target(dir, "read-only")?;
     // The folder above too: with it writable the command could rename
     // target_dir away or put another folder in its place, and the modes would
     // be given back to the wrong paths.
@@ -1028,13 +1123,19 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
     if !f.setup.is_empty() {
         let argv: Vec<String> = f.setup.iter().map(|a| subst(a, &vars)).collect();
         let slog = cx.work.join("setup.log");
+        let sfile = match fs::File::create(&slog) {
+            Ok(f) => f,
+            Err(e) => return o.error(format!("{}: {e}", slog.display())),
+        };
         match run_cmd(
             &argv,
             &dir,
             &env,
             &slog,
+            sfile,
             Duration::from_secs(600),
             &KillAt::default(),
+            None,
         ) {
             Ok(r) if r.code == Some(0) => {}
             Ok(r) => {
@@ -1058,6 +1159,8 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
     let mut untouched: Vec<PathBuf> = f.untouched.iter().map(|p| resolve(p, &dir)).collect();
     let mut argv_prefix: Vec<String> = Vec::new();
     let mut kill = KillAt::default();
+    // systemd-run: the transient unit, stopped by name on a timeout or kill.
+    let mut unit: Option<String> = None;
     let mut ro_dir: Option<PathBuf> = None;
     // disk-full: (the folder, where its files are after the run)
     let mut full: Option<(PathBuf, PathBuf)> = None;
@@ -1069,23 +1172,9 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
                     .to_vec();
             }
             Some(NetCut::SystemdRun) => {
-                argv_prefix = [
-                    "systemd-run",
-                    "--user",
-                    "--quiet",
-                    "--wait",
-                    "--collect",
-                    "--pipe",
-                    "-p",
-                    "PrivateNetwork=yes",
-                ]
-                .map(String::from)
-                .to_vec();
-                argv_prefix.push(format!("--working-directory={}", dir.display()));
-                for (k, v) in &env {
-                    argv_prefix.push(format!("--setenv={k}={v}"));
-                }
-                argv_prefix.push("--".into());
+                let u = unit_name(&f.name);
+                argv_prefix = systemd_run_argv(&u, &dir, &env);
+                unit = Some(u);
             }
             None => {
                 return o.skip(
@@ -1097,7 +1186,7 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
         },
         Kind::DiskFull => {
             let t = resolve(f.target_dir.as_deref().unwrap_or_default(), &dir);
-            if let Err(e) = real_dir(&t) {
+            if let Err(e) = real_dir(&t).and_then(|()| walk_target(&t, "disk-full").map(drop)) {
                 return o.error(e);
             }
             if !tmpfs_works(&cx.work.join("probe")) {
@@ -1204,9 +1293,10 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
     argv.extend(f.cmd.iter().map(|a| subst(a, &vars)));
     // The log is opened before the folders become read-only (its folder may
     // be the one above target_dir).
-    if let Err(e) = fs::write(&log, "") {
-        return o.error(format!("{}: {e}", log.display()));
-    }
+    let log_file = match fs::File::create(&log) {
+        Ok(f) => f,
+        Err(e) => return o.error(format!("{}: {e}", log.display())),
+    };
     let ro_ino = ro_dir.as_ref().and_then(|t| inode(t));
     let saved = match &ro_dir {
         Some(t) => match take_write(t) {
@@ -1216,7 +1306,16 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
         None => Vec::new(),
     };
     let limit = Duration::from_secs_f64(f.timeout.unwrap_or(60.0));
-    let ran = run_cmd(&argv, &dir, &env, &log, limit, &kill);
+    let ran = run_cmd(
+        &argv,
+        &dir,
+        &env,
+        &log,
+        log_file,
+        limit,
+        &kill,
+        unit.as_deref(),
+    );
     let replaced = ro_dir.as_ref().is_some_and(|t| inode(t) != ro_ino);
     let not_back = restore_modes(&saved);
     if replaced {

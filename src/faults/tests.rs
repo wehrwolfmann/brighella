@@ -863,3 +863,117 @@ fn a_git_state_that_cannot_be_read_is_an_error() {
     let e = tree_state(&d).unwrap_err();
     assert!(e.contains("git -C"), "{e}");
 }
+
+#[test]
+fn disk_full_refuses_a_symlink_that_leads_out_of_target_dir() {
+    let d = scratch("full-link");
+    fs::create_dir_all(d.join("out")).unwrap();
+    fs::write(d.join("outside.txt"), "outside").unwrap();
+    std::os::unix::fs::symlink("../outside.txt", d.join("out/data")).unwrap();
+    let f = fault(
+        "link out",
+        "disk-full",
+        "echo new > out/data; echo 'error: full' >&2; exit 1",
+        &d,
+        "target_dir = \"out\"\ntargets = [\"out\"]",
+    );
+    let o = run_one(&f, &d);
+    assert_eq!(o.verdict, Verdict::Error, "{o:#?}");
+    assert!(o.reason.unwrap().contains("disk-full cannot be made"));
+    assert_eq!(
+        fs::read_to_string(d.join("outside.txt")).unwrap(),
+        "outside"
+    );
+}
+
+#[test]
+fn a_timeout_under_systemd_run_stops_the_unit_itself() {
+    let d = scratch("unit-stop");
+    let calls = d.join("systemctl.log");
+    let fake = d.join("systemctl");
+    crate::test_support::write_script(
+        &fake,
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> {}\ncase \"$*\" in *is-active*) exit 3;; esac\nexit 0\n",
+            crate::util::shell_quote(&calls.display().to_string())
+        ),
+    );
+    SYSTEMCTL.with(|c| *c.borrow_mut() = Some(fake));
+    let log = d.join("run.log");
+    let r = run_cmd(
+        &["sleep".to_string(), "30".to_string()],
+        &d,
+        &BTreeMap::new(),
+        &log,
+        fs::File::create(&log).unwrap(),
+        Duration::from_millis(300),
+        &KillAt::default(),
+        Some("brighella-faults-test-unit"),
+    )
+    .unwrap();
+    SYSTEMCTL.with(|c| *c.borrow_mut() = None);
+    assert!(r.timed_out);
+    let got = fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        got.contains("--user kill --signal=SIGKILL brighella-faults-test-unit"),
+        "{got}"
+    );
+    assert!(
+        got.contains("--user stop brighella-faults-test-unit"),
+        "{got}"
+    );
+    assert!(
+        got.contains("--user is-active --quiet brighella-faults-test-unit"),
+        "{got}"
+    );
+}
+
+#[test]
+fn the_log_may_live_inside_the_read_only_tree() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let d = scratch("log-inside");
+    fs::create_dir_all(d.join("out")).unwrap();
+    fs::write(d.join("out/x"), "x").unwrap();
+    let f = fault(
+        "log inside",
+        "read-only",
+        "echo new > out/x",
+        &d,
+        "target_dir = \"out\"\ntargets = [\"out\"]",
+    );
+    let p = pattern();
+    let cx = Ctx {
+        base: &d,
+        work: d.join("out/.work"),
+        pattern: &p,
+    };
+    let o = run_fault(&f, &cx);
+    assert_eq!(o.verdict, Verdict::Honest, "{o:#?}");
+    assert!(fs::read_to_string(d.join("out/.work/run.log"))
+        .unwrap()
+        .contains("out/x"));
+}
+
+#[test]
+fn systemd_run_gets_the_callers_environment_with_env_over_it() {
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), "/over/home".to_string());
+    env.insert("BRIGHELLA_FAULTS_ONLY_HERE".to_string(), "1".to_string());
+    let argv = systemd_run_argv("u-1", Path::new("/w d"), &env);
+    let path = std::env::var("PATH").unwrap();
+    assert!(argv.contains(&format!("--setenv=PATH={path}")), "{argv:?}");
+    assert!(argv.contains(&"--setenv=HOME=/over/home".to_string()));
+    assert_eq!(
+        argv.iter()
+            .filter(|a| a.starts_with("--setenv=HOME="))
+            .count(),
+        1
+    );
+    assert!(argv.contains(&"--setenv=BRIGHELLA_FAULTS_ONLY_HERE=1".to_string()));
+    assert!(argv.contains(&"--unit=u-1".to_string()));
+    assert!(argv.contains(&"--working-directory=/w d".to_string()));
+    assert_eq!(argv.last().map(String::as_str), Some("--"));
+    assert!(unit_name("a b") != unit_name("a b"), "unit names repeat");
+}
