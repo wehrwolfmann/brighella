@@ -106,7 +106,7 @@ constants: the SMS number and text, the URL). Numbers are shown in full.
     calls/links   Lib_m2.platform_request → MIDlet.platformRequest [MIDletPascal library]
     in strings    http://hottabych.net/ (M.myexit)
     manifest      Short-Number: 0
-    permissions   needs, does not ask for javax.wireless.messaging.sms.send
+    permissions   needs, does not ask for javax.microedition.io.Connector.sms, javax.wireless.messaging.sms.send
 ```
 
 The APIs:
@@ -155,16 +155,21 @@ How the lines are found:
   their number with `getAppProperty`.
 * **in a loop** — a call between a backward jump of its method and the
   jump's target (a `for`, a `while`, a conditional jump back) is marked
-  `[in a loop]`: it may run many times in a row. An SMS sent in a loop adds
-  "in a loop" to the summary (`sends SMS to 1 number (1234) in a loop`) —
-  the pattern of the old paid-SMS trojans that send the same message again
+  `[in a loop]`: it may run many times in a row. When the send itself
+  (`MessageConnection.send`, `SM.send`, a vendor's `SMS.send`) is in a loop
+  — not only the composing of the message — the summary adds "in a loop"
+  (`sends SMS to 1 number (1234) in a loop`) — the pattern of the old paid-SMS trojans that send the same message again
   and again. Whether the loop runs twice or a thousand times is not read;
 * **permissions** — what the manifest asks for (`MIDlet-Permissions` and
   `MIDlet-Permissions-Opt`), and the MIDP 2.0 permissions the program's
-  calls need that it does not ask for: `javax.wireless.messaging.sms.send`
-  (or `mms.send`) for sending a message through `javax.wireless.messaging`,
+  calls need that it does not ask for (the WMA and GCF tables):
+  `javax.microedition.io.Connector.sms` (`.mms`, `.cbs`) for a message
+  connection of a constant address, `javax.wireless.messaging.cbs.receive`
+  for a `cbs://` one; `javax.wireless.messaging.sms.send` (or `mms.send`)
+  only for a real send, not for composing a message;
   `javax.microedition.io.Connector.http` (`https`, `socket`, `ssl`,
-  `datagram`) for a constant address of that scheme,
+  `datagram`) for a connection opened with a constant address of that
+  scheme (a URL given to `platformRequest` opens the browser and needs none),
   `javax.microedition.location.Location` for the location. A program that
   sends SMS and says nothing of it in its manifest is a warning sign. Not
   judged for a MIDP 1.0 suite (it has no permissions to ask for) or a jar

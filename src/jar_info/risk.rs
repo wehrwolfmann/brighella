@@ -32,7 +32,7 @@
 //! "unlocks" read their number with `getAppProperty`.
 //!
 //! A call inside a loop of its method (between a backward jump and its
-//! target) is marked: an SMS sent in a loop is sent again and again. The
+//! target) is marked: a send in a loop sends again and again. The
 //! manifest's `MIDlet-Permissions` are set against what the calls need: a
 //! MIDP 2.0 suite that sends SMS without asking for
 //! `javax.wireless.messaging.sms.send` says nothing of what it does.
@@ -504,10 +504,41 @@ pub fn declared_permissions(m: &BTreeMap<String, String>) -> Vec<String> {
     out
 }
 
+/// A site that sends the message, not one that only composes it
+/// (`newMessage`, `setPayloadText`, `setAddress`): `MessageConnection.send`,
+/// MIDletPascal's `SM.send`, the vendors' `SMS.send`, and a MIDletPascal
+/// library function wrapping one of them.
+pub fn is_send(s: &Site) -> bool {
+    let base = s
+        .api
+        .rsplit_once("(library: ")
+        .map_or(s.api.as_str(), |(_, b)| b.trim_end_matches(')'));
+    s.category == Category::Sms
+        && (base == "MessageConnection.send"
+            || base.starts_with("SM.send")
+            || base == "Siemens SMS.send"
+            || base == "Samsung SMS.send")
+}
+
 /// The MIDP 2.0 permissions the program's sites need, as far as their API
-/// and constant addresses tell: sending SMS or MMS, opening a connection of
-/// a known scheme, asking for the location. The vendors' own SMS and call
-/// classes (Siemens, Samsung) have no MIDP permission and need none here.
+/// and constant addresses tell (the WMA and GCF permission tables):
+///
+/// * a message connection (`sms://`, `mms://`, `cbs://` in a constant of an
+///   SMS site, or of the program when it sends) needs
+///   `javax.microedition.io.Connector.sms` (`.mms`, `.cbs`); a `cbs://` one
+///   only receives: `javax.wireless.messaging.cbs.receive`;
+/// * only a real send needs `javax.wireless.messaging.sms.send` (or
+///   `mms.send` on an `mms://` connection or with a multipart message);
+///   composing a message needs nothing more; MIDletPascal's `SM.send` opens
+///   `sms://` itself;
+/// * a connection opened through `Connector` (or a MIDletPascal call that
+///   opens one) with a constant `http://`, `https://`, `socket://`, `ssl://`
+///   or `datagram://` address needs that `Connector` permission; a URL given
+///   to `platformRequest` opens the browser, no connection of the program;
+/// * the location API needs `javax.microedition.location.Location`.
+///
+/// The vendors' own SMS and call classes (Siemens, Samsung) have no MIDP
+/// permission and need none here.
 pub fn needed_permissions(r: &Risk) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |p: &str| {
@@ -515,23 +546,61 @@ pub fn needed_permissions(r: &Risk) -> Vec<String> {
             out.push(p.to_string());
         }
     };
-    for s in r.sites.iter().filter(|s| !s.runtime) {
-        let addrs = || s.addresses.iter().chain(&s.prefixes);
-        match s.category {
-            Category::Sms => {
-                if s.api.starts_with("Siemens ") || s.api.starts_with("Samsung ") {
-                    continue;
-                }
-                let mms = s.api.contains("MMS")
-                    || addrs().any(|a| a.trim().to_ascii_lowercase().starts_with("mms://"));
-                add(if mms {
-                    "javax.wireless.messaging.mms.send"
-                } else {
-                    "javax.wireless.messaging.sms.send"
-                });
+    let program: Vec<&Site> = r.sites.iter().filter(|s| !s.runtime).collect();
+    let vendor = |s: &Site| s.api.starts_with("Siemens ") || s.api.starts_with("Samsung ");
+    let sends: Vec<&&Site> = program
+        .iter()
+        .filter(|s| is_send(s) && !vendor(s))
+        .collect();
+    // the message schemes written: in SMS sites, and (when it sends) anywhere
+    let mut schemes: BTreeSet<&str> = BTreeSet::new();
+    let mut note = |a: &str| {
+        let l = a.trim().to_ascii_lowercase();
+        for s in ["sms", "mms", "cbs"] {
+            if l.starts_with(&format!("{s}://")) {
+                schemes.insert(s);
             }
-            Category::Network => {
-                for a in addrs() {
+        }
+    };
+    for s in program
+        .iter()
+        .filter(|s| s.category == Category::Sms && !vendor(s))
+    {
+        s.addresses.iter().chain(&s.prefixes).for_each(|a| note(a));
+    }
+    if !sends.is_empty() {
+        r.loose.iter().for_each(|l| note(&l.address));
+    }
+    let pascal_send = sends
+        .iter()
+        .any(|s| s.api.starts_with("SM.send") || s.api.contains("(library: SM.send"));
+    if pascal_send {
+        schemes.insert("sms");
+    }
+    for s in &schemes {
+        add(&format!("javax.microedition.io.Connector.{s}"));
+    }
+    if schemes.contains("cbs") {
+        add("javax.wireless.messaging.cbs.receive");
+    }
+    if !sends.is_empty() {
+        let multipart = program
+            .iter()
+            .any(|s| s.api.starts_with("MultipartMessage"));
+        if schemes.contains("mms") || multipart {
+            add("javax.wireless.messaging.mms.send");
+        }
+        // a send on sms://, or on an address the constants do not tell
+        if schemes.contains("sms")
+            || !(schemes.contains("mms") || multipart || schemes.contains("cbs"))
+        {
+            add("javax.wireless.messaging.sms.send");
+        }
+    }
+    for s in &program {
+        match s.category {
+            Category::Network if s.kind != Kind::Request && !s.api.contains("platformRequest") => {
+                for a in s.addresses.iter().chain(&s.prefixes) {
                     let l = a.trim().to_ascii_lowercase();
                     for scheme in ["http", "https", "socket", "ssl", "datagram"] {
                         if l.starts_with(&format!("{scheme}://")) {
@@ -845,10 +914,7 @@ pub fn summary(r: &Risk) -> String {
                 r.sms_numbers.join(", ")
             )
         };
-        if program
-            .iter()
-            .any(|s| s.category == Category::Sms && s.in_loop)
-        {
+        if program.iter().any(|s| is_send(s) && s.in_loop) {
             sms.push_str(" in a loop");
         }
         parts.push(sms);
@@ -1612,14 +1678,23 @@ mod tests {
              MIDlet-Permissions: javax.microedition.io.Connector.http\n",
         );
         assert_eq!(r.permissions, ["javax.microedition.io.Connector.http"]);
-        assert_eq!(r.undeclared, ["javax.wireless.messaging.sms.send"]);
+        assert_eq!(
+            r.undeclared,
+            [
+                "javax.microedition.io.Connector.sms",
+                "javax.wireless.messaging.sms.send"
+            ]
+        );
         let out = render(&r);
         assert!(
             out.contains("asks for javax.microedition.io.Connector.http"),
             "{out}"
         );
         assert!(
-            out.contains("needs, does not ask for javax.wireless.messaging.sms.send"),
+            out.contains(
+                "needs, does not ask for javax.microedition.io.Connector.sms, \
+                 javax.wireless.messaging.sms.send"
+            ),
             "{out}"
         );
         // asked for (optionally): nothing missing
@@ -1645,9 +1720,9 @@ mod tests {
         assert!(bare.permissions.is_empty());
     }
 
-    #[test]
-    fn needed_permissions_follow_the_api_and_the_scheme() {
-        let site = |category, api: &str, addresses: &[&str]| Site {
+    /// A site of the program, for the permission table.
+    fn site(category: Category, api: &str, addresses: &[&str], kind: Kind) -> Site {
+        Site {
             category,
             at: "M.m".into(),
             api: api.into(),
@@ -1657,33 +1732,178 @@ mod tests {
             texts: vec![],
             in_loop: false,
             key: Default::default(),
-            kind: Kind::Fixed(category),
-        };
-        let r = Risk {
-            sites: vec![
-                site(Category::Sms, "Siemens SMS.send", &["1234"]),
-                site(Category::Sms, "Connector.open", &["mms://+79161234567"]),
+            kind,
+        }
+    }
+
+    fn needs(sites: Vec<Site>) -> Vec<String> {
+        needed_permissions(&Risk {
+            sites,
+            ..Risk::default()
+        })
+    }
+
+    const SMS: Kind = Kind::Fixed(Category::Sms);
+
+    #[test]
+    fn needed_permissions_follow_the_api_and_the_scheme() {
+        assert_eq!(
+            needs(vec![
+                site(Category::Sms, "Siemens SMS.send", &["1234"], SMS),
+                site(
+                    Category::Sms,
+                    "Connector.open",
+                    &["mms://+79161234567"],
+                    Kind::Open
+                ),
+                site(Category::Sms, "MessageConnection.send", &[], SMS),
                 site(
                     Category::Network,
                     "Connector.open",
                     &["https://a.example/", "socket://1.2.3.4:5"],
+                    Kind::Open
                 ),
-                site(Category::Personal, "Location", &[]),
+                site(
+                    Category::Personal,
+                    "Location",
+                    &[],
+                    Kind::Fixed(Category::Personal)
+                ),
                 Site {
                     runtime: true,
-                    ..site(Category::Network, "Connector.open", &["http://x.example/"])
+                    ..site(
+                        Category::Network,
+                        "Connector.open",
+                        &["http://x.example/"],
+                        Kind::Open
+                    )
                 },
-            ],
-            ..Risk::default()
-        };
-        assert_eq!(
-            needed_permissions(&r),
+            ]),
             [
+                "javax.microedition.io.Connector.mms",
                 "javax.wireless.messaging.mms.send",
                 "javax.microedition.io.Connector.https",
                 "javax.microedition.io.Connector.socket",
                 "javax.microedition.location.Location",
             ]
         );
+    }
+
+    /// WMA: opening `sms://` needs `Connector.sms` besides the send permission.
+    #[test]
+    fn an_sms_connection_needs_its_connector_permission() {
+        let p = needs(vec![
+            site(Category::Sms, "Connector.open", &["sms://1234"], Kind::Open),
+            site(Category::Sms, "MessageConnection.send", &[], SMS),
+        ]);
+        assert_eq!(
+            p,
+            [
+                "javax.microedition.io.Connector.sms",
+                "javax.wireless.messaging.sms.send"
+            ]
+        );
+        // MIDletPascal's SM.send opens sms:// itself
+        let p = needs(vec![site(
+            Category::Sms,
+            "SM.send (smsStartSend)",
+            &["1234"],
+            SMS,
+        )]);
+        assert_eq!(
+            p,
+            [
+                "javax.microedition.io.Connector.sms",
+                "javax.wireless.messaging.sms.send"
+            ]
+        );
+    }
+
+    /// Composing a message is no send; a cbs:// connection only receives.
+    #[test]
+    fn composing_or_a_broadcast_connection_needs_no_send_permission() {
+        let p = needs(vec![
+            site(Category::Sms, "Connector.open", &["sms://1234"], Kind::Open),
+            site(Category::Sms, "MessageConnection.newMessage", &[], SMS),
+            site(Category::Sms, "TextMessage.setPayloadText", &[], SMS),
+            site(
+                Category::Sms,
+                "TextMessage.setAddress",
+                &["sms://1234"],
+                SMS,
+            ),
+        ]);
+        assert_eq!(p, ["javax.microedition.io.Connector.sms"]);
+        let p = needs(vec![site(
+            Category::Sms,
+            "Connector.open",
+            &["cbs://:50"],
+            Kind::Open,
+        )]);
+        assert_eq!(
+            p,
+            [
+                "javax.microedition.io.Connector.cbs",
+                "javax.wireless.messaging.cbs.receive"
+            ]
+        );
+    }
+
+    /// A URL given to platformRequest opens the browser: no GCF connection.
+    #[test]
+    fn a_url_for_the_browser_needs_no_connector_permission() {
+        let p = needs(vec![
+            site(
+                Category::Network,
+                "MIDlet.platformRequest",
+                &["http://shop.example/"],
+                Kind::Request,
+            ),
+            site(
+                Category::Network,
+                "M.R (library: MIDlet.platformRequest)",
+                &["http://shop.example/2"],
+                Kind::Fixed(Category::Network),
+            ),
+        ]);
+        assert!(p.is_empty(), "{p:?}");
+        let p = needs(vec![site(
+            Category::Network,
+            "H.L (openHttp)",
+            &["http://score.example/"],
+            Kind::Fixed(Category::Network),
+        )]);
+        assert_eq!(p, ["javax.microedition.io.Connector.http"]);
+    }
+
+    /// A message composed in a loop and sent once is no SMS sent in a loop.
+    #[test]
+    fn only_a_send_in_a_loop_makes_the_summary_say_so() {
+        // ldc 3 + invokevirtual 3 + ldc 3 + invokeinterface 5 = 14: the loop
+        // is ldc "HELLO" (14), setPayloadText (17), goto -8 (22); send at 25
+        let body = vec![
+            Op::Ldc("sms://1234"),
+            Op::Call(CONNECTOR, "open", OPEN),
+            Op::Ldc("text"),
+            Op::ICall(
+                MC,
+                "newMessage",
+                "(Ljava/lang/String;)Ljavax/wireless/messaging/Message;",
+            ),
+            Op::Ldc("HELLO"),
+            Op::ICall(TM, "setPayloadText", "(Ljava/lang/String;)V"),
+            Op::Raw(vec![0xa7, 0xff, 0xf8]),
+            Op::ICall(MC, "send", "(Ljavax/wireless/messaging/Message;)V"),
+        ];
+        let j = jar(&[("Once.class", class("Once", MIDLET, &[("run", "()V", body)]))]);
+        let r = analyse(&j, false);
+        let text = r
+            .sites
+            .iter()
+            .find(|s| s.api == "TextMessage.setPayloadText")
+            .unwrap();
+        assert!(text.in_loop, "{:?}", r.sites);
+        assert!(!send_site(&r).in_loop, "{:?}", r.sites);
+        assert_eq!(r.summary, "sends SMS to 1 number (1234)");
     }
 }
