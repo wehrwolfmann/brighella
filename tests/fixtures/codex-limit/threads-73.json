@@ -1,0 +1,86 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "reviewThreads": {
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": "Y3Vyc29yOnYyOpK0MjAyNi0xMi0yNlQwMzo0NTo1MFrOyQgI0w=="
+          },
+          "nodes": [
+            {
+              "isResolved": true,
+              "isOutdated": true,
+              "path": "src/name_grade.rs",
+              "comments": {
+                "nodes": [
+                  {
+                    "author": {
+                      "login": "chatgpt-codex-connector"
+                    },
+                    "createdAt": "2026-12-26T03:18:04Z",
+                    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Preserve package identity when resolving type descriptors**\n\nWhen the names map contains classes with the same simple name in different packages, this key overwrites one class's mapping. Later, `tdesc` also reduces a type to its simple name, so a field or method using the other class can get the wrong JVM descriptor and be reported as unpaired (or matched against the wrong overload). Resolve qualified types without collapsing distinct classes into one key.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+                    "commit": {
+                      "oid": "82a3b9eecea9a170e5ecb05d7e5babd7c8c9cf76"
+                    },
+                    "originalCommit": {
+                      "oid": "82a3b9eecea9a170e5ecb05d7e5babd7c8c9cf76"
+                    }
+                  },
+                  {
+                    "author": {
+                      "login": "wehrwolfmann"
+                    },
+                    "createdAt": "2026-12-26T22:08:12Z",
+                    "body": "Fixed in 37ea312: a type resolves to its jar class by its full name (the jar name's package when the class line gives none); a bare simple name maps to every mapped class that has it, so two `Item`s of two packages no longer overwrite each other (`ref_rows_keep_two_classes_of_one_simple_name_apart`, red before the fix).",
+                    "commit": {
+                      "oid": "82a3b9eecea9a170e5ecb05d7e5babd7c8c9cf76"
+                    },
+                    "originalCommit": {
+                      "oid": "82a3b9eecea9a170e5ecb05d7e5babd7c8c9cf76"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "isResolved": true,
+              "isOutdated": false,
+              "path": "src/name_grade.rs",
+              "comments": {
+                "nodes": [
+                  {
+                    "author": {
+                      "login": "chatgpt-codex-connector"
+                    },
+                    "createdAt": "2026-12-26T03:45:50Z",
+                    "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Keep ambiguous user types out of the java.lang fallback**\n\nWhen mapped classes in different packages share the simple name `String`, the new ambiguity handling makes `simple2was` return no mapping, but this fallback then resolves the type as `java/lang/String`. A declaration that actually refers to either user class can therefore get the wrong descriptor and be left unpaired or paired with the Java `String` overload. Fresh evidence in this commit is the added duplicate-name handling and `Item` test; the ambiguous `String` case still falls through to `JL`.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+                    "commit": {
+                      "oid": "f0cc50748c104897bd1bf8faa1595e5c37b5293e"
+                    },
+                    "originalCommit": {
+                      "oid": "37ea312997d6f44ce12a0942f287abe48f09fb0c"
+                    }
+                  },
+                  {
+                    "author": {
+                      "login": "wehrwolfmann"
+                    },
+                    "createdAt": "2026-12-26T22:08:14Z",
+                    "body": "Fixed in 69d7ca9 and f0cc507: a bare simple name that several mapped classes share becomes `L<one>|<other>;` and pairs with a descriptor naming one of them, never with `java/lang/String` (`an_ambiguous_simple_name_pairs_with_one_of_its_classes`; on the code you reviewed it paired `label:Ljava/lang/String;` and left the three user-class members unpaired). 69d7ca9 alone was not enough: its `?String` still matched `java.lang.String` by simple name, which f0cc507 closes.",
+                    "commit": {
+                      "oid": "f0cc50748c104897bd1bf8faa1595e5c37b5293e"
+                    },
+                    "originalCommit": {
+                      "oid": "37ea312997d6f44ce12a0942f287abe48f09fb0c"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

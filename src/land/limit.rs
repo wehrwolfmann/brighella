@@ -11,10 +11,17 @@
 //! `@codex review` into every open PR of ours whose last review attempt
 //! failed on the limit — once per head (the state file keeps the head it
 //! asked for, and an ask of ours newer than the last limit notice counts as
-//! asked too). It asks the first PR, waits for Codex's answer, and when
+//! asked too). It asks as well where Codex's last review (finished or
+//! failed) is of an older commit than the head — commits pushed after it,
+//! or a force-push/rebase that replaced it ([`Since`], by history, not by
+//! "another SHA") — once per head too; there an ask of ours newer than both
+//! Codex's last finished review and the last commit counts as asked. Where
+//! the findings stand comes from the review threads ([`Findings`]), not
+//! from Codex's summary flag. It asks the first PR, waits for Codex's answer, and when
 //! Codex is still on its limit it stops there: the other PRs are not asked.
 //! Without the network it is an error, not an empty list.
 
+use super::findings::Findings;
 use super::review::{self, Review};
 use super::{issue_comments, load_pr, log, short, Opts};
 use serde::{Deserialize, Serialize};
@@ -153,7 +160,8 @@ pub fn remember(o: &Opts, seen: &Seen) -> LimitState {
 /// What `--rerequest-reviews` does with one PR.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ask {
-    /// To be asked: its last review failed on the limit.
+    /// To be asked: its last review failed on the limit, or is of an older
+    /// commit than the head.
     Ask { head: String, why: String },
     /// Left alone, and why.
     Skip(String),
@@ -211,47 +219,194 @@ fn asked_since(comments: &[Value], login: &str, after: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// What to do with one PR, from its review and comments.
+/// How the head of a PR stands to the commit Codex reviewed — by history,
+/// not by "another SHA".
+#[derive(Debug, Clone, PartialEq)]
+pub enum Since {
+    /// The head is the reviewed commit.
+    Same,
+    /// The head descends from it, this many commits after it.
+    Ahead(u64),
+    /// The reviewed commit is no longer in the branch (force-push, rebase);
+    /// this many commits of the head are not in it.
+    Replaced(u64),
+    /// The head is an ancestor of the reviewed commit (the branch was set
+    /// back): Codex saw this code and more.
+    Behind(u64),
+}
+
+/// Whether two commit ids name the same commit (one may be abbreviated).
+fn same_oid(a: &str, b: &str) -> bool {
+    a.len().min(b.len()) >= 7 && (a.starts_with(b) || b.starts_with(a))
+}
+
+/// How the head of `pr` stands to `reviewed`: from the PR's commit list
+/// when the reviewed commit is in it, else from GitHub's compare (a
+/// force-push or a rebase). A compare that fails is an error, not "same".
+pub fn head_since(o: &Opts, repo: &str, pr: &super::Pr, reviewed: &str) -> Result<Since, String> {
+    if same_oid(reviewed, &pr.head_oid) {
+        return Ok(Since::Same);
+    }
+    if let Some(i) = pr.commits.iter().position(|c| same_oid(&c.oid, reviewed)) {
+        let after = (pr.commits.len() - 1 - i) as u64;
+        // The list may lag behind the head: the head itself is after it.
+        let head_listed = pr
+            .commits
+            .last()
+            .is_some_and(|c| same_oid(&c.oid, &pr.head_oid));
+        return Ok(Since::Ahead(after + u64::from(!head_listed)));
+    }
+    let path = format!("repos/{repo}/compare/{reviewed}...{}", pr.head_oid);
+    let v = o
+        .gh_json(&["api", &path, "--jq", "{status, ahead_by, behind_by}"])
+        .map_err(|e| format!("#{}: compare {}: {e}", pr.number, short7(reviewed)))?;
+    let n = |k: &str| v.get(k).and_then(Value::as_u64);
+    let bad = || {
+        format!(
+            "#{}: compare {}...{}: an incomplete answer ({v})",
+            pr.number,
+            short7(reviewed),
+            short7(&pr.head_oid)
+        )
+    };
+    let (ahead, behind) = (
+        n("ahead_by").ok_or_else(bad)?,
+        n("behind_by").ok_or_else(bad)?,
+    );
+    match v.get("status").and_then(Value::as_str) {
+        Some("identical") => Ok(Since::Same),
+        Some("ahead") => Ok(Since::Ahead(ahead)),
+        Some("behind") => Ok(Since::Behind(behind)),
+        Some("diverged") => Ok(Since::Replaced(ahead)),
+        _ => Err(bad()),
+    }
+}
+
+fn short7(s: &str) -> String {
+    s.chars().take(7).collect()
+}
+
+/// What was looked up for one PR besides its comments.
+#[derive(Debug, Clone, Default)]
+pub struct Look {
+    /// How the head stands to the commit of Codex's last finished or failed
+    /// review (when that is another commit).
+    pub since: Option<Since>,
+    /// Where Codex's findings stand by the review threads (a finished
+    /// review with findings).
+    pub findings: Option<Findings>,
+}
+
+/// Whether `pr` is one `--rerequest-reviews` may ask in at all; why not.
+fn not_ours(pr: &super::Pr, me: &str) -> Option<String> {
+    if pr.state != "OPEN" {
+        return Some(format!("it is {}", pr.state.to_lowercase()));
+    }
+    if pr.fork {
+        return Some("from a fork".into());
+    }
+    if pr.author != me {
+        return Some(format!("not ours ({})", pr.author));
+    }
+    None
+}
+
+/// What to look up for `pr` before [`decide`]: the head against the
+/// reviewed commit, and the review threads for findings.
+pub fn look(o: &Opts, repo: &str, pr: &super::Pr, me: &str, r: &Review) -> Result<Look, String> {
+    let mut l = Look::default();
+    if not_ours(pr, me).is_some() {
+        return Ok(l);
+    }
+    if let Review::Done { commit, .. } | Review::Failed { commit } = r {
+        if !commit.is_empty() && !same_oid(commit, &pr.head_oid) {
+            l.since = Some(head_since(o, repo, pr, commit)?);
+        }
+    }
+    if let Review::Done { findings: true, .. } = r {
+        let threads = super::review_threads(o, repo, pr.number)?;
+        l.findings = Some(Findings::of(&threads, &pr.head_oid, &pr.last_commit_at));
+    }
+    Ok(l)
+}
+
+/// What to do with one PR, from its review, comments and what [`look`]
+/// found.
 pub fn decide(
     repo: &str,
     pr: &super::Pr,
     me: &str,
     comments: &[Value],
     st: &LimitState,
+    look: &Look,
 ) -> (Ask, Review) {
     let r = review::review_of(comments, &pr.last_commit_at);
     let skip = |s: String| (Ask::Skip(s), r.clone());
-    if pr.state != "OPEN" {
-        return skip(format!("it is {}", pr.state.to_lowercase()));
-    }
-    if pr.fork {
-        return skip("from a fork".into());
-    }
-    if pr.author != me {
-        return skip(format!("not ours ({})", pr.author));
-    }
-    if !matches!(r, Review::Limit { .. }) {
-        return skip(format!("not on the limit: {}", r.word()));
+    if let Some(why) = not_ours(pr, me) {
+        return skip(why);
     }
     let head = pr.head_oid.clone();
+    let word = r.word_with(look.findings.as_ref());
+    // Why to ask, and since when an ask of ours counts for this head.
+    let (why, after) = match (&r, &look.since) {
+        (Review::Limit { since, .. }, _) => (
+            format!(
+                "its last review failed on the limit (since {}), head {}",
+                review::local_hm(since),
+                short(&head)
+            ),
+            review::last_limit(comments).unwrap_or_default(),
+        ),
+        (
+            Review::Done { commit, .. } | Review::Failed { commit },
+            Some(s @ (Since::Ahead(_) | Since::Replaced(_))),
+        ) => {
+            let how = match s {
+                Since::Ahead(n) => format!(
+                    "head {} is newer than the reviewed {} ({n} commit{} since)",
+                    short7(&head),
+                    short7(commit),
+                    if *n == 1 { "" } else { "s" }
+                ),
+                _ => format!(
+                    "head {} replaces the reviewed {} (force-push or rebase)",
+                    short7(&head),
+                    short7(commit)
+                ),
+            };
+            let what = match &r {
+                Review::Failed { .. } => "its review failed".to_string(),
+                _ => word.clone(),
+            };
+            let after = review::last_done(comments)
+                .unwrap_or_default()
+                .max(pr.last_commit_at.clone());
+            (format!("{how}; Codex: {what}"), after)
+        }
+        (Review::Done { commit, .. } | Review::Failed { commit }, Some(Since::Behind(n))) => {
+            return skip(format!(
+                "head {} is {n} commit(s) behind the reviewed {} (set back): {word}",
+                short7(&head),
+                short7(commit)
+            ))
+        }
+        (Review::Done { .. }, _) => return skip(format!("the head is reviewed: {word}")),
+        _ => return skip(format!("not on the limit: {word}")),
+    };
     if st.asked.get(&key(repo, pr.number)) == Some(&head) {
         return skip(format!("asked for {} already", short(&head)));
     }
-    let last = review::last_limit(comments).unwrap_or_default();
-    if let Some(t) = asked_since(comments, me, &last) {
+    if let Some(t) = asked_since(comments, me, &after) {
+        let since = if matches!(r, Review::Limit { .. }) {
+            "after the last limit notice"
+        } else {
+            "for this head"
+        };
         return skip(format!(
-            "asked already at {} after the last limit notice, no answer yet",
+            "asked already at {} {since}, no answer yet",
             review::local_hm(&t)
         ));
     }
-    let since = match &r {
-        Review::Limit { since, .. } => review::local_hm(since),
-        _ => String::new(),
-    };
-    let why = format!(
-        "its last review failed on the limit (since {since}), head {}",
-        short(&head)
-    );
     (Ask::Ask { head, why }, r)
 }
 
@@ -308,7 +463,14 @@ pub fn rerequest(
     for n in &numbers {
         let pr = load_pr(o, &repo, *n)?;
         let comments = issue_comments(o, &repo, *n)?;
-        let (ask, r) = decide(&repo, &pr, &me, &comments, &st);
+        let l = look(
+            o,
+            &repo,
+            &pr,
+            &me,
+            &review::review_of(&comments, &pr.last_commit_at),
+        )?;
+        let (ask, r) = decide(&repo, &pr, &me, &comments, &st, &l);
         seen.add(&r, &comments);
         rows.push(Row {
             number: *n,
@@ -430,7 +592,7 @@ pub fn render(r: &Rerequest) -> String {
             .join(", ")
     };
     s += &match &r.end {
-        End::Nothing => "Nothing to ask: no open PR of ours failed on the limit.\n".to_string(),
+        End::Nothing => "Nothing to ask: no open PR of ours failed on the limit or has a head Codex did not review.\n".to_string(),
         End::DryRun => "Dry run: nothing written.\n".to_string(),
         End::Asked(v) => format!("Asked `@codex review` in {} (once per head).\n", list(v)),
         End::StillLimit { pr, at } => format!(
