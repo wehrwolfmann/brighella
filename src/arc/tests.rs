@@ -361,7 +361,7 @@ fn name_table_of_a_built_archive() {
         &data,
         &a,
         &names::Options {
-            extra_ids: vec![b"\0spell_Firebolt\0Q1_TITLE\0".to_vec()],
+            extra_ids: vec![b"\0spell_Firebolt\0Q1_TITLE\0wpn_onlyelsewhere\0".to_vec()],
             ..Default::default()
         },
     );
@@ -374,6 +374,8 @@ fn name_table_of_a_built_archive() {
             .kind,
         NameKind::Spell
     );
+    // A string only in an --ids file finds text ids but is no name here.
+    assert!(!extra.rows.iter().any(|r| r.id == "wpn_onlyelsewhere"));
     assert_eq!(
         extra.rows.iter().find(|r| r.id == "Q1_TITLE").unwrap().name,
         "The Lost Ring"

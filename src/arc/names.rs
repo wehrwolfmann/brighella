@@ -334,6 +334,9 @@ pub fn name_from_id(id: &str) -> String {
 /// Every printable string an entry holds, as candidate ids, plus counts.
 struct Gathered {
     ids: BTreeSet<String>,
+    /// Strings of the `--ids` files: used to find text ids only, never
+    /// listed as names of this archive.
+    extra: BTreeSet<String>,
     assets: usize,
     entities: usize,
     zlib: usize,
@@ -344,6 +347,7 @@ struct Gathered {
 fn gather(archive: &[u8], table: &Archive, opts: &Options) -> Gathered {
     let mut g = Gathered {
         ids: BTreeSet::new(),
+        extra: BTreeSet::new(),
         assets: 0,
         entities: 0,
         zlib: 0,
@@ -390,7 +394,7 @@ fn gather(archive: &[u8], table: &Archive, opts: &Options) -> Gathered {
         add_strings(&mut g.ids, bytes);
     }
     for extra in &opts.extra_ids {
-        add_strings(&mut g.ids, extra);
+        add_strings(&mut g.extra, extra);
     }
     g
 }
@@ -420,7 +424,7 @@ pub fn build(archive: &[u8], table: &Archive, opts: &Options) -> NameTable {
 
     let index = |hash: format::TextHash| -> HashMap<u32, &str> {
         let mut m = HashMap::new();
-        for id in &g.ids {
+        for id in g.ids.iter().chain(&g.extra) {
             m.entry(hash.of(id)).or_insert(id.as_str());
         }
         m

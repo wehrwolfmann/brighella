@@ -47,7 +47,9 @@ message says at which byte and why); **2** bad arguments.
 * **`names`** — the name table (below). `--lang` picks the string database
   by a part of its entry name (default: US English, else English, else the
   first). `--ids FILE` adds the strings of other files as candidate text
-  ids (the game's executable holds ids the archive does not). `--kind`
+  ids (the game's executable holds ids the archive does not; the tables of
+  other builds of the same game hold ids a build lost); they only name
+  texts, they never become rows of their own. `--kind`
   keeps only rows of those kinds. `-o` writes to a file and prints the
   counts on stderr.
 * **`diff`** — two tables (TSV or JSON) compared on (kind, id), or (kind,
