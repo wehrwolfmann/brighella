@@ -113,6 +113,16 @@ fn key<'a>(h: &'a yaml_rust2::yaml::Hash, k: &str) -> Option<&'a Yaml> {
     h.get(&Yaml::String(k.to_string()))
 }
 
+/// A `run` or `uses` value that says something: a non-blank string. `- uses:`
+/// with nothing after it reads as null, which GitHub refuses.
+fn filled(y: &Yaml) -> bool {
+    match y {
+        Yaml::String(s) => !s.trim().is_empty(),
+        Yaml::Integer(_) | Yaml::Real(_) | Yaml::Boolean(_) => true,
+        _ => false,
+    }
+}
+
 fn name_of(y: &Yaml) -> String {
     match y {
         Yaml::String(s) => s.clone(),
@@ -186,8 +196,11 @@ pub fn check_text(text: &str) -> Vec<String> {
             }
             _ => {}
         }
-        if key(j, "uses").is_some() {
+        if let Some(u) = key(j, "uses") {
             // a call of a reusable workflow: no runs-on, no steps
+            if !filled(u) {
+                out.push(format!("job {job}: has an empty `uses`"));
+            }
             if key(j, "steps").is_some() {
                 out.push(format!("job {job}: has both `uses` and `steps`"));
             }
@@ -209,6 +222,11 @@ pub fn check_text(text: &str) -> Vec<String> {
                         out.push(format!("job {job}: {label} is not a mapping"));
                         continue;
                     };
+                    for k in ["run", "uses"] {
+                        if key(h, k).is_some_and(|v| !filled(v)) {
+                            out.push(format!("job {job}: {label} has an empty `{k}`"));
+                        }
+                    }
                     match (key(h, "run").is_some(), key(h, "uses").is_some()) {
                         (false, false) => {
                             out.push(format!("job {job}: {label} has neither `run` nor `uses`"))
@@ -445,6 +463,35 @@ jobs:
         assert_eq!(check_text("name: x\non: push\n"), ["no `jobs`"]);
         let no_steps = "on: push\njobs:\n  a:\n    runs-on: x\n";
         assert_eq!(check_text(no_steps), ["job a: no `steps`"]);
+    }
+
+    #[test]
+    fn an_empty_run_or_uses_is_caught() {
+        let empty_uses = GOOD.replace("      - uses: actions/checkout@v4\n", "      - uses:\n");
+        assert_eq!(
+            check_text(&empty_uses),
+            ["job fmt: step 1 has an empty `uses`"]
+        );
+        let blank_run = GOOD.replace("        run: cargo fmt --check\n", "        run: \"  \"\n");
+        assert_eq!(
+            check_text(&blank_run),
+            ["job fmt: step 2 (fmt) has an empty `run`"]
+        );
+        let null_run = GOOD.replace("        run: cargo fmt --check\n", "        run:\n");
+        assert_eq!(
+            check_text(&null_run),
+            ["job fmt: step 2 (fmt) has an empty `run`"]
+        );
+        let empty_call = GOOD.replace(
+            "    uses: ./.github/workflows/other.yml\n",
+            "    uses: \"\"\n",
+        );
+        assert_eq!(check_text(&empty_call), ["job call: has an empty `uses`"]);
+        // a number or a word YAML reads as such is still something to run
+        let number = GOOD.replace("run: cargo fmt --check", "run: 42");
+        assert_eq!(check_text(&number), Vec::<String>::new());
+        let word = GOOD.replace("run: cargo fmt --check", "run: true");
+        assert_eq!(check_text(&word), Vec::<String>::new());
     }
 
     fn repo(name: &str) -> PathBuf {

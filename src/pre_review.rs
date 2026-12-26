@@ -337,8 +337,11 @@ pub fn near(src: Option<&Source>, f: &Finding, file: &str, start: usize, line: u
         return true;
     }
     let Some(s) = src else { return false };
-    let span = s.fn_of(line.saturating_sub(1));
-    span != (0, s.lx.raw.len().saturating_sub(1)) && s.fn_of(f.line - 1) == span
+    // a real function, even one that is the whole file; no function: no match
+    let Some(span) = s.fn_span(line.saturating_sub(1)) else {
+        return false;
+    };
+    s.fn_span(f.line.saturating_sub(1)) == Some(span)
 }
 
 fn ensure_commit(repo: &Path, sha: &str) -> Result<(), String> {

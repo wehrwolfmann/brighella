@@ -28,6 +28,7 @@ G() { git --git-dir="$D/origin.git" "$@"; }
 echo "$*" >> "$D/gh.log"
 arg_after() { k=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$k" ] && { echo "$2"; return; }; shift; done; }
 num() { for a in "$@"; do case "$a" in number=*) echo "${a#number=}";; esac; done; }
+val() { k=$1; shift; for a in "$@"; do case "$a" in "$k"=*) echo "${a#"$k"=}";; esac; done; }
 pr_json() {
   n=$1; P="$D/pr/$n"
   head=$(cat "$P/head"); base=$(cat "$P/base"); state=$(cat "$P/state")
@@ -96,6 +97,22 @@ case "$1 $2" in
     [ -f "$P/merge_says_no" ] && { echo "connection reset" >&2; exit 1; }
     : ;;
   "api graphql")
+    case "$*" in *pullRequests\(states:*)
+      first=$(val first "$@"); want_head=$(val head "$@"); want_base=$(val base "$@"); got=0; more=false
+      printf '{"data":{"repository":{"pullRequests":{"nodes":['; sep=''
+      for n in $(ls "$D/pr" | sort -rn); do
+        p="$D/pr/$n"
+        [ "$(cat "$p/state")" = MERGED ] || continue
+        [ -z "$want_head" ] || [ "$(cat "$p/head")" = "$want_head" ] || continue
+        [ -z "$want_base" ] || [ "$(cat "$p/base")" = "$want_base" ] || continue
+        [ "$got" -lt "$first" ] || { more=true; break; }
+        printf '%s' "$sep"; pr_json "$n" | sed -e 's/"commits":\[\([^]]*\)\]/"commits":{"nodes":[\1]}/' \
+          -e 's/{"oid"/{"commit":{"oid"/g' -e 's/\("committedDate":"[^"]*"\)}/\1}}/g'; sep=','
+        got=$((got + 1))
+      done
+      printf '],"pageInfo":{"hasNextPage":%s,"endCursor":"next"}}}}}\n' "$more"
+      exit 0 ;;
+    esac
     f="$D/pr/$(num "$@")/threads.json"
     case " $* " in *" after=c1 "*) f="$D/pr/$(num "$@")/threads2.json" ;; esac
     if [ -f "$f" ]; then cat "$f"; else echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}'; fi ;;
@@ -1588,4 +1605,170 @@ fn an_own_commit_before_the_merged_pr_s_copies_stops_and_nothing_is_dropped() {
     }
     assert_eq!(lab.head_of("o"), before, "nothing pushed");
     assert!(!lab.gh_log().contains("pr merge 3"));
+}
+
+/// `land --plan` on a real repository: `gh pr list --json commits` asked
+/// every commit for its authors and GitHub refused the query ("requesting
+/// up to 1,000,000 possible nodes … exceeds the maximum limit of 500,000").
+/// The own query asks no authors and stays far below the limit.
+#[test]
+fn the_merged_pr_query_stays_under_githubs_node_limit() {
+    let args = merged_query_args("o", "r", "--base", "main", MERGED_PAGE, None);
+    let query = args.iter().find_map(|a| a.strip_prefix("query=")).unwrap();
+    assert!(!query.contains("authors"), "{query}");
+    assert!(args.contains(&"base=main".to_string()), "{args:?}");
+    assert!(!args.iter().any(|a| a.starts_with("head=")), "{args:?}");
+    // Possible nodes: every `first: N` multiplies what is inside it.
+    let mut nodes = 0usize;
+    let mut scale = 1usize;
+    let mut depth_scale = vec![1usize];
+    let mut pending: Option<usize> = None;
+    let mut rest = query;
+    while let Some(i) = rest.find(['(', '{', '}']) {
+        let c = rest.as_bytes()[i];
+        if c == b'(' {
+            let close = rest[i..].find(')').unwrap() + i;
+            let inner = &rest[i..close];
+            pending = inner.find(" first: ").map(|k| {
+                let n = &inner[k + 8..];
+                let end = n
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '$')
+                    .unwrap_or(n.len());
+                match &n[..end] {
+                    "$first" => MERGED_PAGE,
+                    x => x.parse().unwrap(),
+                }
+            });
+            rest = &rest[close + 1..];
+            continue;
+        }
+        if c == b'{' {
+            if let Some(n) = pending.take() {
+                scale *= n;
+                nodes += scale;
+            }
+            depth_scale.push(scale);
+        } else {
+            depth_scale.pop();
+            scale = *depth_scale.last().unwrap();
+        }
+        rest = &rest[i + 1..];
+    }
+    assert!(nodes > 0 && nodes <= 500_000, "{nodes} possible nodes");
+    // the next page names its cursor; `--head` asks by head
+    let next = merged_query_args("o", "r", "--head", "feat", 7, Some("c2"));
+    assert!(next.contains(&"head=feat".to_string()));
+    assert!(next.contains(&"first=7".to_string()));
+    assert!(next.contains(&"after=c2".to_string()));
+}
+
+// ---------------------------------------------------------------- what `brighella mutate` found blind
+
+/// Mutant `no_codex_ok: false → true` in `Opts::default()` survived: merging
+/// without Codex's review is the owner's word, never the default.
+#[test]
+fn merging_without_codex_is_not_the_default() {
+    let o = Opts::default();
+    assert!(!o.no_codex_ok);
+    assert_eq!(o.merged_limit, 1000);
+}
+
+/// Mutant "not ours → ask anyway" survived: in someone else's PR a stale
+/// review is a stop, and Codex is not asked there.
+#[test]
+fn a_stale_review_in_someone_else_s_pr_does_not_ask_codex() {
+    let lab = simple_pr("codex-stale-theirs");
+    lab.put(1, "author", "bob");
+    lab.put(
+        1,
+        "comments.json",
+        &codex_state_for(OLD, "completed", false, false),
+    );
+    let out = apply(&lab.opts(), &[1]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => assert!(why.contains("not asking Codex there"), "{why}"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(asks(&lab, 1), 0, "{}", lab.gh_log());
+    assert!(!lab.gh_log().contains("pr merge"));
+}
+
+/// Mutant "the same id → not the merged PR's" survived: commits carried with
+/// their very ids (no rebase) before the cut are the merged PR's.
+#[test]
+fn stack_on_takes_commits_carried_with_their_own_ids() {
+    let c = |oid: &str, h: &str, at: &str| CommitInfo {
+        oid: oid.into(),
+        headline: h.into(),
+        authored: at.into(),
+    };
+    let mut pr = pr_with(9, "n", "main", &[]);
+    pr.commits = vec![
+        c("o1", "base one", "t1"),
+        c("o2", "base two", "t2"),
+        c("n1", "mine", "t3"),
+    ];
+    let merged = serde_json::json!([{"number": 8, "state": "MERGED", "baseRefName": "main",
+        "headRefOid": "o2", "commits": [
+            {"oid": "o1", "messageHeadline": "base one", "authoredDate": "t1"},
+            {"oid": "o2", "messageHeadline": "base two", "authoredDate": "t2"}]}]);
+    // the same ids need no patch check: one that fails shows it is not asked
+    let mut never = |_: &str, _: &str| Err("not to be asked".to_string());
+    let s = stack_on(&pr, merged.as_array().unwrap(), &mut never)
+        .unwrap()
+        .unwrap();
+    assert_eq!((s.on, s.old_base.as_str(), s.own), (8, "o2", 1));
+}
+
+/// Mutant `own > 0 → own <= 0` survived: the plan's words for a stack.
+#[test]
+fn a_stack_says_how_many_commits_are_its_own() {
+    let mut s = Stack {
+        on: 8,
+        old_base: "0123456789abcdef".into(),
+        onto: "main".into(),
+        own: 2,
+    };
+    assert_eq!(
+        s.word(),
+        "stacked on merged #8: its 2 commit(s) go onto main without #8's (after 0123456789)"
+    );
+    s.own = 0;
+    assert_eq!(
+        s.word(),
+        "stacked on merged #8: its own commits go onto main without #8's (after 0123456789)"
+    );
+}
+
+/// A page of merged PRs: flattened commits, the next cursor, the last page
+/// when `hasNextPage` is false or missing, and a stop on a stuck cursor.
+#[test]
+fn a_page_of_merged_prs_reads() {
+    let node = serde_json::json!({"number": 8, "state": "MERGED", "headRefOid": "h",
+        "commits": {"nodes": [{"commit": {"oid": "a", "messageHeadline": "x", "authoredDate": "t"}}]}});
+    let page = |info: serde_json::Value| serde_json::json!({"data": {"repository": {"pullRequests": {"nodes": [node.clone()], "pageInfo": info}}}});
+    let (prs, next) = merged_page(
+        &page(serde_json::json!({"hasNextPage": true, "endCursor": "c2"})),
+        None,
+    )
+    .unwrap();
+    assert_eq!(next.as_deref(), Some("c2"));
+    assert_eq!(prs[0]["commits"][0]["oid"], "a");
+    assert_eq!(commits_of(&prs[0]).len(), 1);
+    let (_, next) = merged_page(
+        &page(serde_json::json!({"hasNextPage": false, "endCursor": "c3"})),
+        None,
+    )
+    .unwrap();
+    assert_eq!(next, None);
+    // no pageInfo at all: the last page, not an endless read
+    let (_, next) = merged_page(&page(serde_json::json!(null)), None).unwrap();
+    assert_eq!(next, None);
+    let e = merged_page(
+        &page(serde_json::json!({"hasNextPage": true, "endCursor": "c2"})),
+        Some("c2"),
+    )
+    .unwrap_err();
+    assert!(e.contains("without a new cursor"), "{e}");
+    assert!(merged_page(&serde_json::json!({"data": {}}), None).is_err());
 }

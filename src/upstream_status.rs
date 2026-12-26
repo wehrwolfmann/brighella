@@ -3503,6 +3503,7 @@ mod tests {
         let gh = f.script(
             "gh",
             &format!(
+                // pre-review: allow shell-quote — every path goes through `q`, which is shell_quote
                 "case \"$*\" in\n  'api user'*) echo me ;;\n  *is:open*) cat {open} ;;\n  *pulls/1524/files*) cat {files} ;;\n  *contents/src/plan.zig?ref=master*) cat {plan} ;;\n  *contents/*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;\n  *) exit 1 ;;\nesac",
                 open = q(&open),
                 files = q(&files),

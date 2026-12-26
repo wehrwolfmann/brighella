@@ -74,13 +74,18 @@ impl Source {
         }
     }
 
-    /// The innermost function around 0-based line `l`, or the whole file.
-    pub fn fn_of(&self, l: usize) -> (usize, usize) {
+    /// The innermost function around 0-based line `l`, if there is one.
+    pub fn fn_span(&self, l: usize) -> Option<(usize, usize)> {
         self.fns
             .iter()
             .filter(|(a, b)| *a <= l && l <= *b)
             .min_by_key(|(a, b)| b - a)
             .copied()
+    }
+
+    /// The innermost function around 0-based line `l`, or the whole file.
+    pub fn fn_of(&self, l: usize) -> (usize, usize) {
+        self.fn_span(l)
             .unwrap_or((0, self.lx.raw.len().saturating_sub(1)))
     }
 
@@ -472,11 +477,19 @@ fn is_map(src: &Source, f: (usize, usize), name: &str) -> bool {
 
 fn shell_quote(src: &Source, l: usize) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
-    for lit in src.lx.lits.iter().filter(|x| x.line == l) {
-        let code = &src.lx.code[l];
+    // Every literal that line `l` is part of: a multi-line shell template
+    // gets an added line in its middle too. The literal is judged as a whole
+    // (opened by format!, a shell script), its placeholders on line `l` only.
+    for lit in src.lx.lits.iter() {
+        let last = lit.line + lit.text.matches('\n').count();
+        if !(lit.line..=last).contains(&l) {
+            continue;
+        }
+        let first = lit.line;
+        let code = &src.lx.code[first];
         let before: String = code.chars().take(lit.col).collect();
-        let before = if before.trim().is_empty() && l > 0 {
-            src.lx.code[l - 1].clone()
+        let before = if before.trim().is_empty() && first > 0 {
+            src.lx.code[first - 1].clone()
         } else {
             before
         };
@@ -485,14 +498,16 @@ fn shell_quote(src: &Source, l: usize) -> Vec<(&'static str, String)> {
         if !FMT_OPEN.is_match(b) || !SHELLISH.is_match(&text) {
             continue;
         }
-        let call = src.clean(src.near(l, 3));
+        let call = src.clean((first.saturating_sub(3), last + 3));
         if call.contains("shell_quote")
             || call.contains("sh_quote")
             || call.contains("replace('\\''")
         {
             continue;
         }
-        let t = &text;
+        let own = lit.text.split('\n').nth(l - first).unwrap_or("");
+        let own = unescape(own.strip_suffix('\\').unwrap_or(own));
+        let t = &own;
         for m in PLACEHOLDER.captures_iter(t) {
             let all = m.get(0).map(|x| (x.start(), x.end())).unwrap_or((0, 0));
             let name = &m[1];
@@ -656,8 +671,28 @@ fn one_call(src: &Source, l: usize) -> bool {
         ""
     };
     let call = |s: &str| s.contains(".api(") || s.contains(" api(");
-    (call(here) || call(before) || (before.trim().starts_with("format!(") && call(before2)))
-        && !here.contains("api_pages")
+    ((call(here) || call(before) || (before.trim().starts_with("format!(") && call(before2)))
+        && !here.contains("api_pages"))
+        || bound_then_called(src, l)
+}
+
+/// Whether the endpoint on line `l` is bound to a variable (`let path =
+/// format!(…)`, on it or up to two lines before) that a single `api(` call
+/// later in the same function reads.
+fn bound_then_called(src: &Source, l: usize) -> bool {
+    static LET: LazyLock<Regex> =
+        LazyLock::new(|| re(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=]*)?=\s*"));
+    let Some(name) = (l.saturating_sub(2)..=l)
+        .rev()
+        .filter_map(|k| src.lx.code.get(k))
+        .find_map(|c| LET.captures(c).map(|m| m[1].to_string()))
+    else {
+        return false;
+    };
+    let (_, end) = src.fn_of(l);
+    Regex::new(&format!(r"\bapi\(\s*&?{}\b", regex::escape(&name))).is_ok_and(|use_| {
+        ((l + 1)..=end).any(|k| src.lx.code.get(k).is_some_and(|c| use_.is_match(c)))
+    })
 }
 
 /// A string literal's text with its common escapes decoded.

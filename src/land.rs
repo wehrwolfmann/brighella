@@ -313,7 +313,9 @@ impl CommitInfo {
     fn same(&self, other: &CommitInfo) -> bool {
         (!self.oid.is_empty() && self.oid == other.oid)
             || (!self.authored.is_empty()
+                // pre-review: allow look-alike — only a hint: stack_on confirms it with `git patch-id --verbatim`
                 && self.authored == other.authored
+                // pre-review: allow look-alike — only a hint, confirmed by patch-id in stack_on
                 && self.headline == other.headline)
     }
 }
@@ -850,9 +852,66 @@ pub struct Stack {
     pub own: usize,
 }
 
-const STACK_FIELDS: &str = "number,state,headRefName,baseRefName,headRefOid,commits";
+/// Merged PRs of one branch, newest first, with only what [`stack_on`] reads:
+/// no commit authors (those made `gh pr list --json commits` ask for a
+/// million possible nodes).
+const MERGED_QUERY: &str = "query($owner: String!, $name: String!, $first: Int!, $after: String, $head: String, $base: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: MERGED, headRefName: $head, baseRefName: $base, first: $first, after: $after,
+                 orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number state headRefName baseRefName headRefOid
+        commits(first: 100) { nodes { commit { oid messageHeadline authoredDate } } } } } } }";
 
-/// The merged PR among `candidates` (`gh pr list --json` of [`STACK_FIELDS`])
+/// PRs a page of [`MERGED_QUERY`]: 50 + 50 × 100 commits possible nodes.
+const MERGED_PAGE: usize = 50;
+
+/// The `gh api graphql` arguments of one page of merged PRs with `key`
+/// (`--head` or `--base`) `branch`.
+pub fn merged_query_args(
+    owner: &str,
+    name: &str,
+    key: &str,
+    branch: &str,
+    first: usize,
+    after: Option<&str>,
+) -> Vec<String> {
+    let var = if key == "--head" { "head" } else { "base" };
+    let mut args = vec![
+        "api".to_string(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={MERGED_QUERY}"),
+        "-F".into(),
+        format!("owner={owner}"),
+        "-F".into(),
+        format!("name={name}"),
+        "-F".into(),
+        format!("first={first}"),
+        "-f".into(),
+        format!("{var}={branch}"),
+    ];
+    if let Some(c) = after {
+        args.push("-f".into());
+        args.push(format!("after={c}"));
+    }
+    args
+}
+
+/// A PR node of [`MERGED_QUERY`] in the shape `gh pr list --json` gives
+/// (`commits` a flat list), as [`stack_on`] reads it.
+fn flat_pr(node: &Value) -> Value {
+    let mut v = node.clone();
+    let commits: Vec<Value> = node
+        .pointer("/commits/nodes")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(|c| c["commit"].clone()).collect())
+        .unwrap_or_default();
+    v["commits"] = Value::Array(commits);
+    v
+}
+
+/// The merged PR among `candidates` (merged PRs read by [`merged_prs`])
 /// whose commits `pr` carries — the same commit, or the same commit rebased —
 /// and where they end in `pr`'s list. Of several, the one ending last. A PR
 /// made only of such commits is an error.
@@ -1028,29 +1087,59 @@ fn is_ancestor(o: &Opts, a: &str, b: &str) -> bool {
         .is_ok_and(|r| r.code == 0)
 }
 
+/// One page of [`MERGED_QUERY`]: its PRs (as [`flat_pr`]) and the cursor of
+/// the next page — None when this is the last (`hasNextPage` false or not
+/// there). A list that goes on without a new cursor is an error.
+pub fn merged_page(v: &Value, after: Option<&str>) -> Result<(Vec<Value>, Option<String>), String> {
+    let prs = v
+        .pointer("/data/repository/pullRequests")
+        .ok_or("no pullRequests in the answer")?;
+    let nodes = prs
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or("no nodes")?;
+    let got = nodes.iter().map(flat_pr).collect();
+    let more = prs
+        .pointer("/pageInfo/hasNextPage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !more {
+        return Ok((got, None));
+    }
+    let cursor = prs
+        .pointer("/pageInfo/endCursor")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty() && after != Some(*c))
+        .ok_or("the list goes on, but without a new cursor")?;
+    Ok((got, Some(cursor.to_string())))
+}
+
 /// Our merged PRs with `key branch` (`--head` or `--base`), all of them: `gh`
 /// pages up to `merged_limit`; a list that long may be cut, and a parent
 /// past the cut would pass for none — so that is an error, not a guess.
+///
+/// Read with an own GraphQL query, not `gh pr list --json commits`: that one
+/// asks every commit for its authors (100 × 100 × 100 possible nodes a page)
+/// and GitHub refuses it past 500,000 nodes.
 fn merged_prs(o: &Opts, repo: &str, key: &str, branch: &str) -> Result<Vec<Value>, String> {
-    let limit = o.merged_limit.to_string();
-    let v = o.gh_json(&[
-        "pr",
-        "list",
-        "--repo",
-        repo,
-        key,
-        branch,
-        "--state",
-        "merged",
-        "--json",
-        STACK_FIELDS,
-        "--limit",
-        &limit,
-    ])?;
-    let all = v
-        .as_array()
-        .cloned()
-        .ok_or_else(|| "gh pr list: not a list".to_string())?;
+    let (owner, name) = repo
+        .split_once('/')
+        .ok_or_else(|| format!("--repo {repo}: not OWNER/REPO"))?;
+    let mut all: Vec<Value> = Vec::new();
+    let mut after: Option<String> = None;
+    while all.len() < o.merged_limit {
+        let first = MERGED_PAGE.min(o.merged_limit - all.len());
+        let args = merged_query_args(owner, name, key, branch, first, after.as_deref());
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        let v = o.gh_json(&a)?;
+        let (nodes, next) = merged_page(&v, after.as_deref())
+            .map_err(|e| format!("merged PRs with {key} {branch}: {e}"))?;
+        all.extend(nodes);
+        match next {
+            Some(c) => after = Some(c),
+            None => break,
+        }
+    }
     if all.len() >= o.merged_limit {
         return Err(format!(
             "{} or more merged PRs with {key} {branch}: the list may be cut, a merged parent past it would be missed",

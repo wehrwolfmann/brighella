@@ -3155,6 +3155,7 @@ and the file is one of these lists:
 | `CHANGELOG.md`, `docs/*.md` | any lines | the base branch's lines, then the PR's |
 | `src/lib.rs` | `pub mod NAME;` lines only | the run of `pub mod` lines sorted by name, no repeats |
 | `src/commands.rs` | rows `Command { name: "…", … },` only | the run of rows sorted by name, no repeats; one name with two different rows stops |
+| `README.md`, `README.*.md` | whole paragraphs or list items, at a block boundary | the base branch's block first; two runs of list items (or table rows) become one list, paragraphs stay one blank line apart; the same block on both sides once; lines inside a paragraph, other blank lines on the two sides or an open code fence stop |
 
 Anything else — another file, a changed line, code among the `pub mod`
 lines or the table rows, a side that deleted the file — aborts the rebase

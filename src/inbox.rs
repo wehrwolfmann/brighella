@@ -33,6 +33,7 @@ use crate::gh::{gist, is_bot_login, now_secs, short, ts, Gh};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::time::Duration;
 
 const PER_PAGE: usize = 100;
 const MAX_PAGES: usize = 30;
@@ -116,6 +117,10 @@ pub struct Opts {
     pub max_pages: usize,
     pub quiet_days: u64,
     pub now: u64,
+    /// Reads of a PR whose `mergeable` is still null (GitHub computes it in
+    /// the background after the first read), and the pause between them.
+    pub merge_tries: usize,
+    pub merge_wait: Duration,
 }
 
 impl Default for Opts {
@@ -125,6 +130,8 @@ impl Default for Opts {
             max_pages: MAX_PAGES,
             quiet_days: QUIET_DAYS,
             now: now_secs(),
+            merge_tries: 3,
+            merge_wait: Duration::from_secs(2),
         }
     }
 }
@@ -331,8 +338,17 @@ pub fn help_of(pull: &Value, checks: &Value, status: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut red = Vec::new();
     let mut approval = false;
+    let mut running = Vec::new();
     for c in checks["check_runs"].as_array().into_iter().flatten() {
         let name = c["name"].as_str().unwrap_or("?");
+        // A run not finished yet has no conclusion: it is still going, not green.
+        if matches!(
+            c["status"].as_str(),
+            Some("queued" | "in_progress" | "waiting" | "requested" | "pending")
+        ) {
+            running.push(name.to_string());
+            continue;
+        }
         match c["conclusion"].as_str() {
             Some("failure" | "timed_out" | "cancelled" | "startup_failure") => {
                 red.push(name.to_string())
@@ -362,8 +378,13 @@ pub fn help_of(pull: &Value, checks: &Value, status: &Value) -> Vec<String> {
     if !red.is_empty() {
         out.push(format!("CI red: {}", red.join(", ")));
     }
-    if pending && red.is_empty() {
-        out.push("CI still running (status pending)".to_string());
+    running.sort();
+    running.dedup();
+    if pending {
+        running.push("status pending".to_string());
+    }
+    if !running.is_empty() && red.is_empty() {
+        out.push(format!("CI still running ({})", running.join(", ")));
     }
     if approval {
         out.push("CI waits for our approval to run".to_string());
@@ -465,6 +486,25 @@ fn paged_object(g: &Gh, path: &str, key: &str, o: &Opts) -> Result<Value, String
     ))
 }
 
+/// A PR object read again (up to `tries` reads) while its `mergeable` is
+/// null: GitHub starts computing it on the first read. Still null after the
+/// last read — `help_of` says "unknown", never clean.
+fn settled_pull(
+    mut read: impl FnMut() -> Result<Value, String>,
+    tries: usize,
+    wait: Duration,
+) -> Result<Value, String> {
+    let mut pull = read()?;
+    for _ in 1..tries {
+        if !pull["mergeable"].is_null() {
+            break;
+        }
+        std::thread::sleep(wait);
+        pull = read()?;
+    }
+    Ok(pull)
+}
+
 /// The items of one repository; an error means the repository could not be
 /// read whole (what was read is not reported as its whole).
 fn read_repo(
@@ -508,8 +548,8 @@ fn read_repo(
         let words = words_of(issue, &comments, &review_comments, &reviews, people);
         let mut it = classify(repo, issue, words, people, o);
         if pr && !it.by_us {
-            let pull = g
-                .api(&format!("repos/{repo}/pulls/{n}"))
+            let path = format!("repos/{repo}/pulls/{n}");
+            let pull = settled_pull(|| g.api(&path), o.merge_tries, o.merge_wait)
                 .map_err(|e| format!("#{n}: {e}"))?;
             let sha = pull["head"]["sha"].as_str().unwrap_or("");
             let commit = format!("repos/{repo}/commits/{sha}");
@@ -779,6 +819,8 @@ mod tests {
             max_pages: 10,
             quiet_days: 7,
             now: NOW,
+            merge_tries: 2,
+            merge_wait: Duration::ZERO,
         }
     }
 
@@ -1026,6 +1068,78 @@ mod tests {
         );
         let state = json!({"mergeable": true, "mergeable_state": "unknown"});
         assert_eq!(help_of(&state, &green, &json!({})), unknown);
+    }
+
+    /// Codex on #59: `mergeable: null` is read again; a conflict GitHub
+    /// computes meanwhile is reported, and a state still null stays unknown.
+    #[test]
+    fn a_null_merge_state_is_read_again() {
+        let mut answers = vec![json!({"mergeable": null}), json!({"mergeable": false})].into_iter();
+        let mut reads = 0;
+        let pull = settled_pull(
+            || {
+                reads += 1;
+                Ok(answers.next().unwrap())
+            },
+            3,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(pull["mergeable"], json!(false));
+        let mut reads = 0;
+        let pull = settled_pull(
+            || {
+                reads += 1;
+                Ok(json!({"mergeable": null}))
+            },
+            3,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(reads, 3);
+        let green = json!({"check_runs": []});
+        assert_eq!(
+            help_of(&pull, &green, &json!({})),
+            ["merge state unknown (GitHub is still computing it): check"]
+        );
+        // a settled answer is not read twice
+        let mut reads = 0;
+        settled_pull(
+            || {
+                reads += 1;
+                Ok(json!({"mergeable": true}))
+            },
+            3,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(reads, 1);
+    }
+
+    /// Codex on #59: Actions runs that are queued or in progress have no
+    /// conclusion yet; they are CI still running, not a clean bill.
+    #[test]
+    fn queued_and_running_check_runs_wait() {
+        let ok = json!({"mergeable": true});
+        let checks = json!({"check_runs": [
+            {"name": "test", "status": "in_progress", "conclusion": null},
+            {"name": "fmt", "status": "completed", "conclusion": "success"},
+            {"name": "clippy", "status": "queued", "conclusion": null}]});
+        assert_eq!(
+            help_of(&ok, &checks, &json!({"state": "success", "statuses": []})),
+            ["CI still running (clippy, test)"]
+        );
+        let s = json!({"state": "pending", "total_count": 1, "statuses": [{"context": "ci", "state": "pending"}]});
+        assert_eq!(
+            help_of(&ok, &checks, &s),
+            ["CI still running (clippy, test, status pending)"]
+        );
+        // a red run outweighs the ones still going
+        let mixed = json!({"check_runs": [
+            {"name": "test", "status": "in_progress"},
+            {"name": "fmt", "status": "completed", "conclusion": "failure"}]});
+        assert_eq!(help_of(&ok, &mixed, &json!({})), ["CI red: fmt"]);
     }
 
     // ------------------------------------------------ against a fake gh

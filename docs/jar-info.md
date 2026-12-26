@@ -10,7 +10,10 @@ brighella jar-info [--reindex] [--json] [--arlecchino BIN | --no-arlecchino] --s
 attribute names are matched in any case too. `PATH` is a
 jar file, a bare `foo.jar` of the current folder too; one outside the index
 is analysed all the same. The exit code is 0
-when every query found a jar, 1 when one did not, 2 on a usage error.
+when every query found a jar and every jar found could be read; 1 when a
+query found none or a jar found is not readable (cut short, not a zip: its
+`error` line, «not a readable jar …») — no answer is no "fine" for a script;
+2 on a usage error.
 
 For every jar found it prints:
 
