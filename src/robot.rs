@@ -146,7 +146,7 @@ fn visible_middle(
         top = top.max(ay);
         bottom = bottom.min(ay + ah);
     }
-    (right > left && bottom > top).then(|| ((left + right) / 2, (top + bottom) / 2))
+    (right > left && bottom > top).then_some(((left + right) / 2, (top + bottom) / 2))
 }
 
 /// The most reads of the screen `no_overlap` with `ink` makes while the

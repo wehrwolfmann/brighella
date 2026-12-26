@@ -645,3 +645,37 @@ fn a_file_with_a_non_ascii_name_is_checked() {
     assert_eq!(r.findings.len(), 2, "{:?}", r.findings);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn header_like_lines_inside_a_hunk_are_content() {
+    let d = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -2 +2,3 @@\n--- a\n+++ b/foo.rs\n+++ x\n+tail\ndiff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -0,0 +1 @@\n+b\n";
+    let a = added_lines(d).unwrap();
+    assert_eq!(a.keys().collect::<Vec<_>>(), ["src/a.rs", "src/b.rs"]);
+    assert_eq!(a["src/a.rs"], BTreeSet::from([2, 3, 4]));
+    assert_eq!(a["src/b.rs"], BTreeSet::from([1]));
+    // a hunk cut short, or a line that does not fit it, is an error
+    assert!(added_lines("--- a/x.rs\n+++ b/x.rs\n@@ -0,0 +1,2 @@\n+x\n").is_err());
+    assert!(added_lines("--- a/x.rs\n+++ b/x.rs\n@@ -0,0 +1 @@\n-x\n").is_err());
+}
+
+#[test]
+fn a_raw_string_with_diff_headers_in_it_does_not_move_the_findings() {
+    let d = scratch("rawhdr");
+    sh_git(&d, &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    let before = "pub const T: &str = r\"\n-- a\nmiddle\n\";\n";
+    std::fs::write(d.join("src/lib.rs"), before).unwrap();
+    sh_git(&d, &["add", "."]);
+    sh_git(&d, &["commit", "-q", "-m", "base"]);
+    let after = "pub const T: &str = r\"\n++ b/foo.rs\nmiddle\n\";\nfn s(p: &std::path::Path) {\n    let _ = std::fs::write(p, \"x\");\n}\n";
+    std::fs::write(d.join("src/lib.rs"), after).unwrap();
+    sh_git(&d, &["commit", "-q", "-am", "raw"]);
+    let r = review(&d, "HEAD~1", Some("HEAD"));
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.findings.len(), 1, "{:?}", r.findings);
+    assert_eq!(
+        (r.findings[0].file.as_str(), r.findings[0].line),
+        ("src/lib.rs", 6)
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

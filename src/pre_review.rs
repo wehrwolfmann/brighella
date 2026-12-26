@@ -34,11 +34,41 @@ pub fn added_lines(diff: &str) -> Result<BTreeMap<String, BTreeSet<usize>>, Stri
     let mut out: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut file: Option<String> = None;
     let mut next = 0usize;
+    // lines still to come in the current hunk (old side, new side): while
+    // either is above zero every line is content, whatever it looks like
+    let (mut old_left, mut new_left) = (0usize, 0usize);
     let mut prev = "";
     for l in diff.lines() {
-        // `+++ ` is a header only right after `--- `; inside a hunk it is
-        // an added line that begins with `++`
-        if let (Some(p), true) = (l.strip_prefix("+++ "), prev.starts_with("--- ")) {
+        if old_left > 0 || new_left > 0 {
+            match l.as_bytes().first() {
+                Some(b'+') if new_left > 0 => {
+                    if let Some(f) = &file {
+                        out.entry(f.clone()).or_default().insert(next);
+                    }
+                    next += 1;
+                    new_left -= 1;
+                }
+                Some(b'-') if old_left > 0 => old_left -= 1,
+                Some(b' ') if old_left > 0 && new_left > 0 => {
+                    next += 1;
+                    old_left -= 1;
+                    new_left -= 1;
+                }
+                // `\ No newline at end of file`
+                Some(b'\\') => {}
+                _ => {
+                    return Err(format!(
+                        "git diff: a line that does not fit its hunk: {l:?}"
+                    ))
+                }
+            }
+            prev = l;
+            continue;
+        }
+        if let Some(p) = l.strip_prefix("+++ ") {
+            if !prev.starts_with("--- ") {
+                return Err(format!("git diff: `+++` without `---` before it: {l:?}"));
+            }
             file = if p == "/dev/null" {
                 None
             } else {
@@ -55,22 +85,30 @@ pub fn added_lines(diff: &str) -> Result<BTreeMap<String, BTreeSet<usize>>, Stri
                 )
             };
         } else if let Some(h) = l.strip_prefix("@@ ") {
-            // @@ -a,b +c,d @@
-            next = h
-                .split_whitespace()
-                .find_map(|w| w.strip_prefix('+'))
-                .and_then(|w| w.split(',').next())
-                .and_then(|n| n.parse().ok())
-                .ok_or_else(|| format!("git diff: cannot read the hunk header {l:?}"))?;
+            // @@ -a,b +c,d @@ (a count left out is 1)
+            let range = |sign: char| -> Option<(usize, usize)> {
+                let w = h.split_whitespace().find_map(|w| w.strip_prefix(sign))?;
+                let mut it = w.split(',');
+                let start = it.next()?.parse().ok()?;
+                let count = match it.next() {
+                    Some(c) => c.parse().ok()?,
+                    None => 1,
+                };
+                Some((start, count))
+            };
+            let bad = || format!("git diff: cannot read the hunk header {l:?}");
+            let (_, old) = range('-').ok_or_else(bad)?;
+            let (start, new) = range('+').ok_or_else(bad)?;
+            next = start;
+            old_left = old;
+            new_left = new;
         } else if l.starts_with('+') {
-            if let Some(f) = &file {
-                out.entry(f.clone()).or_default().insert(next);
-            }
-            next += 1;
-        } else if l.starts_with(' ') {
-            next += 1;
+            return Err(format!("git diff: an added line outside a hunk: {l:?}"));
         }
         prev = l;
+    }
+    if old_left > 0 || new_left > 0 {
+        return Err("git diff: the last hunk is cut short".into());
     }
     Ok(out)
 }
