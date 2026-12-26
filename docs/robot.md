@@ -2732,9 +2732,13 @@ samples = ["~/…/a.mp3", "~/…/b.amr"]
   and equal — byte for byte, or with `compare = "numbers"` the text
   between numbers equal and every number within `tolerance` (default 0);
   a file in `{out}` that the golden has not is a difference too. Its
-  built-in control spoils each matching case's golden (one byte of its
-  first non-empty file, or its first number moved past the tolerance) and
-  requires the comparison to reject it, else `BLIND`.
+  built-in control spoils each matching case's golden — every non-empty
+  golden file on its own, the others left as they are (one byte, or its
+  first number moved past the tolerance) — and requires the comparison to
+  reject each change, else `BLIND` naming the files that still match.
+  `spoil = ["names.tsv"]` spoils only the files named (each must be in the
+  golden and not empty). A case whose only file with content is `exit.txt`
+  says that it compares the exit code and empty output, nothing more.
 
   ```toml
   [[suite]]

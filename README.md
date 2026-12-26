@@ -113,6 +113,8 @@ Everything to check before a release, one command for every project
 (`brighella release-check`), is in [docs/release-check.md](docs/release-check.md);
 the state of the translations of a gettext catalog and the suspicious ones
 (`brighella po-status`) in [docs/po-status.md](docs/po-status.md).
+Files of an Internet Archive record taken and proved against its checksums
+(`brighella fetch-ia`): [docs/fetch-ia.md](docs/fetch-ia.md).
 
 Tests that depend on the name of their folder: [docs/path-robust.md](docs/path-robust.md);
 bringing the installed Arlecchino tools up to its main:
