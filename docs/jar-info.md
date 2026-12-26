@@ -169,7 +169,10 @@ How the lines are found:
   for a `cbs://` one; `javax.wireless.messaging.sms.send` (or `mms.send`)
   only for a real send, not for composing a message, by the connection of
   that send (the scheme written in its method; an unknown one needs
-  `sms.send`);
+  `sms.send`), and a send also needs its connection's permission
+  (`Connector.sms` with `sms.send`, `Connector.mms` with `mms.send`) even
+  when its address is built at run time: WMA sends only through a
+  connection `Connector.open` gave for `sms://` or `mms://`;
   `javax.microedition.io.Connector.http` (`https`, `socket`, `ssl`,
   `datagram`) for a connection opened with a constant address of that
   scheme (a URL given to `platformRequest` opens the browser and needs none),

@@ -11,10 +11,12 @@
   (and `-Opt`) and the MIDP 2.0 permissions the calls need that the manifest
   does not ask for (the WMA table: `Connector.sms`/`.mms`/`.cbs` for a message
   connection, `cbs.receive` for a broadcast one, `sms.send`/`mms.send` only
-  for a real send; the `Connector` permission of a connection opened with a
-  constant `http://`, `socket://` ... address, not of a URL given to
-  `platformRequest`; the location; a MIDletPascal library wrapping one of
-  these APIs counts as the API itself); not judged for MIDP 1.0 or a jar
+  for a real send, together with `Connector.sms`/`.mms` of its connection
+  even when the address is built at run time; the `Connector` permission
+  of a connection opened with a constant `http://`, `socket://` ...
+  address, not of a URL given to `platformRequest`; the location; a
+  MIDletPascal library wrapping one of these APIs counts as the API
+  itself); not judged for MIDP 1.0 or a jar
   without a manifest. JSON: `in_loop`, `permissions`, `undeclared`. Tests
   on synthetic class files.
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its

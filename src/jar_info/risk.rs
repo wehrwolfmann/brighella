@@ -535,7 +535,11 @@ pub fn is_send(s: &Site) -> bool {
 /// * only a real send needs `javax.wireless.messaging.sms.send` (or
 ///   `mms.send` on an `mms://` connection or with a multipart message);
 ///   composing a message needs nothing more; MIDletPascal's `SM.send` opens
-///   `sms://` itself;
+///   `sms://` itself; a send also needs its connection's permission
+///   (`Connector.sms` with `sms.send`, `Connector.mms` with `mms.send`),
+///   even when its address is built at run time: WMA's
+///   `MessageConnection.send` only exists on a connection `Connector.open`
+///   gave for `sms://` or `mms://`;
 /// * a connection opened through `Connector` (or a MIDletPascal call that
 ///   opens one) with a constant `http://`, `https://`, `socket://`, `ssl://`
 ///   or `datagram://` address needs that `Connector` permission; a URL given
@@ -594,10 +598,20 @@ pub fn needed_permissions(r: &Risk) -> Vec<String> {
     // the send permission goes by the connection of each send: the message
     // schemes written in its own method (its Connector.open, setAddress) or
     // a multipart message there; a send whose address the constants do not
-    // tell needs sms.send (and mms.send when the program writes mms://)
+    // tell needs sms.send (and mms.send when the program writes mms://).
+    // Each send permission comes with its connection's: WMA hands out a
+    // MessageConnection only from Connector.open on sms:// or mms:// (a
+    // cbs:// one cannot send), so a send on an address built at run time
+    // still opened sms:// (or mms://, only told apart by a multipart
+    // message or an mms:// constant in the send's method; a program that
+    // writes mms:// elsewhere gets both, as for the send permission).
+    let mut add_send = |k: &str| {
+        add(&format!("javax.microedition.io.Connector.{k}"));
+        add(&format!("javax.wireless.messaging.{k}.send"));
+    };
     for s in &sends {
         if base_api(&s.api).starts_with("SM.send") {
-            add("javax.wireless.messaging.sms.send");
+            add_send("sms");
             continue;
         }
         let mut own: BTreeSet<&str> = BTreeSet::new();
@@ -617,18 +631,18 @@ pub fn needed_permissions(r: &Risk) -> Vec<String> {
             }
         }
         if own.contains("mms") || multipart {
-            add("javax.wireless.messaging.mms.send");
+            add_send("mms");
         }
         if own.contains("sms") {
-            add("javax.wireless.messaging.sms.send");
+            add_send("sms");
         }
         // A cbs:// connection only receives: it never tells what a send
         // goes through. A send whose own connection is not sms:// or
         // mms:// still needs sms.send.
         if !own.contains("sms") && !own.contains("mms") && !multipart {
-            add("javax.wireless.messaging.sms.send");
+            add_send("sms");
             if schemes.contains("mms") {
-                add("javax.wireless.messaging.mms.send");
+                add_send("mms");
             }
         }
     }
@@ -2097,6 +2111,7 @@ mod tests {
             [
                 "javax.microedition.io.Connector.cbs",
                 "javax.wireless.messaging.cbs.receive",
+                "javax.microedition.io.Connector.sms",
                 "javax.wireless.messaging.sms.send"
             ]
         );
@@ -2110,5 +2125,52 @@ mod tests {
             p.iter().any(|x| x == "javax.wireless.messaging.sms.send"),
             "a cbs:// listener hid the send: {p:?}"
         );
+    }
+
+    /// WMA: `MessageConnection.send` needs a connection `Connector.open`
+    /// gave for `sms://` (or `mms://`): a send on an address built at run
+    /// time still needs the connection's permission with the send one.
+    #[test]
+    fn a_send_on_an_unknown_address_needs_the_connection_permission() {
+        let p = needs(vec![
+            site(Category::Sms, "Connector.open", &[], Kind::Open),
+            site(Category::Sms, "MessageConnection.send", &[], SMS),
+        ]);
+        assert_eq!(
+            p,
+            [
+                "javax.microedition.io.Connector.sms",
+                "javax.wireless.messaging.sms.send"
+            ]
+        );
+        // a MIDletPascal library function wrapping the send
+        let p = needs(vec![site(
+            Category::Sms,
+            "Lib_sms.send (library: MessageConnection.send)",
+            &[],
+            SMS,
+        )]);
+        assert_eq!(
+            p,
+            [
+                "javax.microedition.io.Connector.sms",
+                "javax.wireless.messaging.sms.send"
+            ]
+        );
+        // a multipart message goes only through mms://
+        let p = needs(vec![
+            site(Category::Sms, "MultipartMessage.addMessagePart", &[], SMS),
+            site(Category::Sms, "MessageConnection.send", &[], SMS),
+        ]);
+        assert_eq!(
+            p,
+            [
+                "javax.microedition.io.Connector.mms",
+                "javax.wireless.messaging.mms.send"
+            ]
+        );
+        // the vendors' SMS classes still need no MIDP permission
+        let p = needs(vec![site(Category::Sms, "Siemens SMS.send", &[], SMS)]);
+        assert!(p.is_empty(), "{p:?}");
     }
 }
