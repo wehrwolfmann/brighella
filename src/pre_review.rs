@@ -14,6 +14,7 @@
 //! Reading only (`--replay` fetches the commits it lacks).
 
 pub mod lex;
+pub mod more;
 pub mod rules;
 
 use crate::gh::{codex_title, Gh, CODEX};

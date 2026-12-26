@@ -38,6 +38,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "agents", reach: Brighella, run: crate::agents::main, usage: "agents [--config FILE] [--json] [--all] (see docs/agents.md)" },
     Command { name: "autoplay", reach: Brighella, run: crate::autoplay::main, usage: "autoplay (build|run|export|edge-check|witness|status|service|install-service) [GAME.toml] … (see docs/autoplay.md)" },
     Command { name: "ci-lint", reach: Brighella, run: crate::ci_lint::main, usage: "ci-lint [--repo DIR] [--no-actionlint] [--json] (see docs/ci-lint.md)" },
+    Command { name: "codex-learn", reach: Brighella, run: crate::codex_learn::main, usage: "codex-learn [--repo OWNER/REPO]… [--examples N] [--json] (see docs/codex-learn.md)" },
     Command { name: "codex-review", reach: Brighella, run: crate::codex_review::main, usage: "codex-review [--repo OWNER/REPO]… [--json]" },
     Command { name: "edge-check", reach: AllRobots, run: crate::palm::main, usage: "edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]" },
     Command { name: "grade", reach: Brighella, run: crate::name_grade::main, usage: "grade (metrics|truth|twin|map|corpus-sum|…) … (see brighella grade --help)" },

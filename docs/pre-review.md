@@ -51,6 +51,14 @@ after `—`, `--`, ` - ` or `:`; an allow without a reason silences nothing.
 | `overwrite-key` | `map.insert(key, …);` in a loop, the old value dropped, the key pieced together from text (`format!`, slices, splits, `strip_prefix`), and no `contains_key`/`get`/`entry` | #60 |
 | `shell-quote` | a `format!`/`write!` string that is a shell script (`#!/bin/sh`, `cd`, `cat`, `echo`, `$(`, …) with a placeholder in hand-made `'{…}'` quotes, or a path-like one (`{dir}`, `{path}`, `{}` of a `.display()`) with no quotes at all; `shell_quote` near it makes it right | path-robust on main (tests of j2me_parity, land, notifications, upstream_status, weblate_watch) |
 | `guessed-parse` | `starts_with`/`strip_prefix` of a whole conflict marker (`>>>>>>>` with no space after it); `rfind(" (")`/`split_once('(')` in a function reading `.lines()` of another program's output | #58, #60 |
+| `swallowed-failure` | a read or a process (`fs::…`, `read_dir`, `.output()`, `Command::new`, or a function of the file that starts one) whose failure quietly becomes «nothing»: `let Ok(..) = … else { continue / return }` with no error said in the `else`; `if let Ok(..) = …` with no `else`; `.unwrap_or_default()` / `unwrap_or("")` / `unwrap_or(0)` right on its result | #65 ×3, #68 |
+| `pipe-wait` | `try_wait()` / `wait()` on a child whose stdout or stderr is `Stdio::piped()`, with nothing reading the pipe between `spawn()` and the wait (no `stdout.take()`, reader thread, `wait_with_output`) | #69, #38 |
+| `silent-cap` | `.take(N)` / `.truncate(N)` (a number, a CONSTANT, a `*max*`/`*limit*` name) on a list that is sorted only after the cut, or in a function that never says what was left out (`omitted`, `more than`, `total`, `shown`, `saturating_sub`, `len() >`) — not text (`chars()`), not a loop that keeps nothing (a look-back window) | #68, #61 |
+| `stale-output` | a program run (`Command::new`, `.status()`, `.output()`, `run_in(`) and a file read after it as its result, in a function with no freshness check (`remove_file`, `File::create`, `mtime`, `.modified()`); or a `fresh`/`renewed` flag that only the `Err` arms weigh | #68, #75 |
+| `origin-only` | a `"refs/remotes/origin/…"` or `"origin/{…}"` string (not our own `--base origin/main` default, not in a file that fetches `origin` itself, not in a function that lists the remotes); `splitn(N, '/')` next to `refs/remotes`/`remote` | #68, #74 |
+| `process-per-item` | a process (`Command::new`, or a function of the file that starts one, `git(`, `self.run(`, `gi.pushed(`) inside a loop that fills a list which is truncated, drained, retained or `.iter().take(…)` after the loop | #74 |
+| `symlink-walk` | in a tree walk (`read_dir` with a stack, a queue or recursion): `is_symlink()` followed by a bare `continue`; or `read_dir(` in a walk that never says `symlink`/`file_type()` (`is_dir()` follows links) | #65 ×3 |
+| `one-axis` | in a function that names both axes (x/left/right and y/top/bottom), a condition comparing only one axis: a containment test (`y >= ay && y + h <= ay + ah`) with no comparison of the other axis within three lines, or a block (`if let Some((top, bottom)) = port { … }`) all of whose comparisons are on one axis | #70 ×2 |
 
 ## Holding the rules to Codex's past: `--replay`
 
@@ -90,6 +98,30 @@ swallowed error (82 → 7), our own `--limit` argument is no request, a path in
 an error message is no argument, a message with «exit» in it is no script,
 `::Complete` and not the enum's declaration, an «unknown» 0 only when it is
 compared with 0, a map key only when it is pieced together from text.
+
+### The kinds of #65–#74 on history (26.12.2026)
+
+The eight kinds added after the night of #65–#74 were run on every merged
+pull request #50–#74, on the last 30 commits of two other projects of
+ours, and replayed on #65, #68, #69, #70 and #74:
+
+* replay: 13 of the 15 Codex notes of these kinds caught for the right
+  reason (missed: a one-axis test whose line was older than the PR, and a
+  symlink case where another kind fired in the same function);
+* history: 22 findings — `swallowed-failure` 9 real, 11 false (best-effort
+  scans that skip what they cannot read on purpose: `allow` them with the
+  reason), `silent-cap` 1 and `origin-only` 1, both the very lines Codex
+  named; the other kinds stayed quiet.
+
+First runs were noisy (46 findings, ~30 false) and the rules were narrowed:
+a failure counts only on a read or a process, `unwrap_or_default` only right
+on its result, an `else` that says or explains something is a decision, a
+retry loop retries; a cap only on a list (not a signature's first three
+fields, a window, a history kept); `origin` only in a template and not in a
+file that fetches `origin` itself; a process per item only when the list the
+loop fills is cut; one axis only with core words of both axes in the
+function, closure parameters and sizes left out, and the same area's other
+axis checked anywhere in the function counts.
 
 ## What stays with Codex
 
