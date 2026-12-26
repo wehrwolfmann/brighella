@@ -31,6 +31,11 @@
     its `api(…)` call later in the function; `shell-quote` checks an added
     line inside a multi-line shell template; replaying notes matches
     findings inside a function that is the whole file.
+  - `path-robust`: a run folder with " (" in its name no longer changes the
+    keys of its tests (cargo's `Running TARGET (PATH)` is cut at the first
+    " ("); a failed spawn in `path-robust` and `tools-refresh` says on
+    stderr when its log cannot be written either (found by `pre-review` on
+    main).
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its
   name (found by `path-robust`: 29 tests were red there). The fake tools of
   the tests take paths through `util::shell_quote` or as arguments of their
