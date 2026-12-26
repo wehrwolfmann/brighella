@@ -2079,10 +2079,13 @@ fn remote(
             let more: Vec<(u64, u64)> = short.iter().map(|&b| span(&blocks[b], 0, true)).collect();
             net.fetch(&tgt, &more, &mut state, &state_path, &label)?;
             want.extend(more);
+            // Every member not out whole, not only those of the widened
+            // blocks: a data error may have ended 7z before later blocks.
             let again: Vec<Member> = sel
                 .iter()
-                .filter(|m| m.block.is_some_and(|b| short.contains(&b)))
-                .cloned()
+                .zip(&whole)
+                .filter(|(_, w)| !**w)
+                .map(|(m, _)| m.clone())
                 .collect();
             extract(o, &sparse, &again)?;
         }
