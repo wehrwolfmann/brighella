@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Added — `arc`: opens a game's data archive of a RenderWare-era layout
+  (`A2.0` and the older one without the magic) and takes the texts and names
+  out of it. `ls` lists the entries (with `--chunks` the RenderWare Studio
+  stream chunks, embedded assets and entities), `extract` writes entries and
+  embedded assets, `strings` lists ASCII and UTF-16LE strings (`--zlib` also
+  inside zlib streams) of any file, `names` writes the name table: every text
+  of the string database with the id it was hashed from, and names of
+  characters, places, items, spells, races, classes, skills and quests (TSV
+  or JSON, stable format `brighella-arc-names/1`). `diff` compares two
+  tables, `match` finds the words of a table in the identifiers of other
+  files. The readers are pure code in `src/arc/` with byte-level builders for
+  every format; the tests build their archives themselves. See `docs/arc.md`.
 - Fixed — what was left after the reviews of #58–#63:
   - `inbox`: check runs that are queued or in progress are "CI still
     running", not a clean PR; a PR whose `mergeable` is still null is read

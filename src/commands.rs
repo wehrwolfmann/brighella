@@ -36,6 +36,7 @@ use Reach::{AllRobots, Brighella};
 #[rustfmt::skip]
 pub const COMMANDS: &[Command] = &[
     Command { name: "agents", reach: Brighella, run: crate::agents::main, usage: "agents [--config FILE] [--json] [--all] (see docs/agents.md)" },
+    Command { name: "arc", reach: Brighella, run: crate::arc::main, usage: "arc (ls|extract|strings|names|diff|match) FILE … (see docs/arc.md)" },
     Command { name: "autoplay", reach: Brighella, run: crate::autoplay::main, usage: "autoplay (build|run|export|edge-check|witness|status|service|install-service) [GAME.toml] … (see docs/autoplay.md)" },
     Command { name: "ci-lint", reach: Brighella, run: crate::ci_lint::main, usage: "ci-lint [--repo DIR] [--no-actionlint] [--json] (see docs/ci-lint.md)" },
     Command { name: "codex-review", reach: Brighella, run: crate::codex_review::main, usage: "codex-review [--repo OWNER/REPO]… [--json]" },
