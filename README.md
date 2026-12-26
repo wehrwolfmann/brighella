@@ -117,7 +117,9 @@ the state of the translations of a gettext catalog and the suspicious ones
 Tests that depend on the name of their folder: [docs/path-robust.md](docs/path-robust.md);
 bringing the installed Arlecchino tools up to its main:
 [docs/tools-refresh.md](docs/tools-refresh.md); checking the CI workflow files
-before a push: [docs/ci-lint.md](docs/ci-lint.md).
+before a push: [docs/ci-lint.md](docs/ci-lint.md); how a program behaves with
+no network, a full disk, a cut input, a kill or a read-only folder (a false
+"all good", cut files): [docs/faults.md](docs/faults.md).
 
 ## License
 

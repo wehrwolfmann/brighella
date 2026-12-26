@@ -40,6 +40,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "ci-lint", reach: Brighella, run: crate::ci_lint::main, usage: "ci-lint [--repo DIR] [--no-actionlint] [--json] (see docs/ci-lint.md)" },
     Command { name: "codex-review", reach: Brighella, run: crate::codex_review::main, usage: "codex-review [--repo OWNER/REPO]… [--json]" },
     Command { name: "edge-check", reach: AllRobots, run: crate::palm::main, usage: "edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]" },
+    Command { name: "faults", reach: Brighella, run: crate::faults::main, usage: "faults [--config FILE] [--only NAME]… [--work DIR] [--no-self-check] [--json] (see docs/faults.md)" },
     Command { name: "grade", reach: Brighella, run: crate::name_grade::main, usage: "grade (metrics|truth|twin|map|corpus-sum|…) … (see brighella grade --help)" },
     Command { name: "inbox", reach: Brighella, run: crate::inbox::main, usage: "inbox [--owner LOGIN] [--repo OWNER/REPO]… [--config FILE] [--quiet-days N] [--json] (see docs/inbox.md)" },
     Command { name: "j2me-check", reach: Brighella, run: crate::j2me::main, usage: "j2me-check [--config FILE] [--scout JAR…] (see docs/robot.md)" },
