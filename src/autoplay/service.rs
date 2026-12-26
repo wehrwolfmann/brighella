@@ -56,6 +56,13 @@ fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
 }
 
 pub fn cli(args: &[String]) -> i32 {
+    // the playthrough tools of the Palm original need no queue
+    if let Some(c) = super::palm_record::cli(
+        args.first().map(String::as_str).unwrap_or(""),
+        &args[1.min(args.len())..],
+    ) {
+        return c;
+    }
     let qpath = opt(args, "--queue")
         .map(expand)
         .unwrap_or_else(super::config::default_queue);
@@ -132,7 +139,7 @@ pub fn cli(args: &[String]) -> i32 {
         }
         ("install-service", _) => install_service(&qpath).map(|_| 0),
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("{USAGE}\n{}", super::palm_record::USAGE);
             return 2;
         }
     };

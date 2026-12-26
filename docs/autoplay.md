@@ -121,7 +121,7 @@ jar = "~/Projects/edge-port-autoplay/original/Edge.prc"   # for the report
 cp_uarm = "~/Projects/cloudpilot-emu/src/uarm/cp-uarm"
 nor = "~/Projects/edge-port/rom/TungstenE2.NOR.bin"
 nand = "~/Projects/edge-port/rom/TungstenE2.NAND.bin"
-project = "~/Projects/edge-port-autoplay"       # PRC paths, emulator/playthrough.py
+project = "~/Projects/edge-port-autoplay"       # PRC paths, extracted/maps.json
 boot = "emulator/playthrough/quest_lorne.script"
 actions = [4, 10]          # per branch
 parallel = 2               # emulators at a time
@@ -154,15 +154,35 @@ death (EDGE starts over: the quests are gone) name one quest the root has:
 takes the shortest cell of each milestone (a new map, a quest taken or a new
 stage, a quest done, a new level, the first victory), writes the boot script
 followed by its path as a cp-uarm script (`NAME.script`), records it from a
-cold start with edge-port's `playthrough.py record` (`NAME.json`,
+cold start with `brighella autoplay palm-record` (`NAME.json`,
 `.state.jsonl`, `.traps.tsv`, `.timeline.jsonl`), checks that the end of the
 cold run is the cell (map, tile ±1, every quest) and replays it twice
-(`playthrough.py replay --times 2`: the frames, the trap journal and the
-memory samples the same). `--cell best|finale|KEY` writes one. Each result is
+(`palm-replay --times 2`: the frames, the trap journal and the memory samples
+the same). `--cell best|finale|KEY` writes one. Each result is
 a line in `work/etalons.log` and in the report. `brighella autoplay
 edge-check edge.toml` runs `brighella edge-check` of the port on the etalons
 folder (beyond the first location the port is expected to diverge: the
 report says where).
+
+**Playthrough tools.** What edge-port's `emulator/playthrough.py`
+(`record`, `replay`, `timeline`) did for the player is in Brighella
+(`src/autoplay/palm_record.rs`, the memory layout of `gamestate.py`); the
+player needs no Python and no `emulator/` folder. `[palm] python` is gone: a
+game file that still has it is refused with a message saying so.
+
+```sh
+brighella autoplay palm-record SCRIPT -o PLAY.json --project DIR [--cp-uarm P --nor P --nand P --mips N]
+brighella autoplay palm-replay PLAY.json --times 2 --project DIR [...]   # last line: ИТОГ: совпало | РАСХОЖДЕНИЕ
+brighella autoplay palm-timeline STATE.jsonl --trace TRAPS.tsv [-o OUT] [--project DIR]
+brighella autoplay palm-timeline-check SRC_DIR --golden DIR [--project DIR]
+```
+
+The timelines are the Python tool's byte for byte (`json.dumps` layout, the
+key order of its dicts, a trap journal read as Latin-1). `palm-timeline-check`
+keeps that checkable: for every `NAME.timeline.jsonl` in the golden folder (made
+once by `playthrough.py timeline`) it builds the timeline from
+`SRC_DIR/NAME.state.jsonl[.gz]` + `NAME.traps.tsv[.gz]` and names the first
+line that differs; exit 0 only when all are the same.
 
 Reports: `ХОД.md` as for every game, `вехи.md` (every milestone with its
 round, frame and cell, the maps visited, the etalons), and `work/rounds.log`

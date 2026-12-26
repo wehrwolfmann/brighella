@@ -12,6 +12,7 @@ pub mod exec;
 pub mod explore;
 pub mod lang;
 pub mod palm;
+pub mod palm_record;
 pub mod probe;
 pub mod report;
 pub mod service;
