@@ -112,6 +112,28 @@ fn window_clips_flat_item(rect: (i32, i32, i32, i32), window: (i32, i32, i32, i3
     !wholly && cx >= wx && cx < wx + ww && w > 0 && h > 0
 }
 
+/// The visible horizontal span `(left, right)` of the nearest ancestor that
+/// clips `rect` across: one whose rectangle does not hold it from left to
+/// right (a strip of cards that scrolls sideways, without a bar), cut to the
+/// window `(x, width)`. `ancestors`: the rectangles of the element's
+/// ancestors on screen, nearest first. `None`: no ancestor clips it across.
+fn clip_across(
+    rect: (i32, i32, i32, i32),
+    ancestors: &[(i32, i32, i32, i32)],
+    window: (i32, i32),
+) -> Option<(i32, i32)> {
+    let (x, _, w, _) = rect;
+    let (wx, ww) = window;
+    for &(ax, _, aw, ah) in ancestors {
+        if aw <= 0 || ah <= 0 || (x >= ax && x + w <= ax + aw) {
+            continue;
+        }
+        let (left, right) = (ax.max(wx), (ax + aw).min(wx + ww));
+        return (right > left).then_some((left, right));
+    }
+    None
+}
+
 /// The part of a scroll bar's vertical span `(top, bottom)` inside the window
 /// `(y, height)`: the visible span of the area it scrolls.
 fn span_in_window(span: (i32, i32), window: (i32, i32)) -> (i32, i32) {
@@ -4382,6 +4404,33 @@ impl Session {
                     }
                     break;
                 }
+            }
+        }
+        // The loop above decides by the height only: a strip of cards that
+        // scrolls sideways without a bar holds its cards' height and clips
+        // them across. The nearest ancestor that does narrows the width.
+        if let Some(me) = me {
+            let mut ancestors = Vec::new();
+            let mut depth = nodes[me].depth;
+            for j in (0..me).rev() {
+                if nodes[j].depth >= depth {
+                    continue;
+                }
+                depth = nodes[j].depth;
+                if depth == 0 {
+                    break;
+                }
+                if nodes[j].on_screen() {
+                    if let Some(r) = self.at.extents(&nodes[j]) {
+                        ancestors.push(r);
+                    }
+                }
+            }
+            if let Some((l, r)) = clip_across((x, y, w, h), &ancestors, (wx, ww)) {
+                port_x = Some(match port_x {
+                    Some((pl, pr)) => (pl.max(l), pr.min(r)),
+                    None => (l, r),
+                });
             }
         }
         // No bar and no clipping ancestor, yet outside the window: a flat tree
@@ -12303,6 +12352,32 @@ mod tests {
         assert!(!window_clips_flat_item((900, 900, 200, 40), win));
         // No place at all (an item hidden with visible: false).
         assert!(!window_clips_flat_item((100, 900, 0, 0), win));
+    }
+
+    #[test]
+    fn a_strip_without_a_bar_clips_its_cards_across() {
+        let win = (0, 1280);
+        // Window ⊃ page 0…1280 ⊃ strip 200…900 (holds the cards' height).
+        let ancestors = [(200, 300, 700, 120), (0, 0, 1280, 800)];
+        // A card scrolled past the strip's left edge: the strip's span.
+        assert_eq!(
+            clip_across((60, 320, 120, 80), &ancestors, win),
+            Some((200, 900))
+        );
+        assert_eq!(
+            clip_across((950, 320, 120, 80), &ancestors, win),
+            Some((200, 900))
+        );
+        // A card inside the strip: nothing clips it across.
+        assert_eq!(clip_across((300, 320, 120, 80), &ancestors, win), None);
+        // The strip reaches past the window: its span is cut to it.
+        let wide = [(-400, 300, 2000, 120)];
+        assert_eq!(
+            clip_across((-600, 320, 120, 80), &wide, win),
+            Some((0, 1280))
+        );
+        // An ancestor of no size says nothing.
+        assert_eq!(clip_across((60, 320, 120, 80), &[(0, 0, 0, 0)], win), None);
     }
 
     #[test]
