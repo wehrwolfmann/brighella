@@ -1087,6 +1087,33 @@ fn is_ancestor(o: &Opts, a: &str, b: &str) -> bool {
         .is_ok_and(|r| r.code == 0)
 }
 
+/// One page of [`MERGED_QUERY`]: its PRs (as [`flat_pr`]) and the cursor of
+/// the next page — None when this is the last (`hasNextPage` false or not
+/// there). A list that goes on without a new cursor is an error.
+pub fn merged_page(v: &Value, after: Option<&str>) -> Result<(Vec<Value>, Option<String>), String> {
+    let prs = v
+        .pointer("/data/repository/pullRequests")
+        .ok_or("no pullRequests in the answer")?;
+    let nodes = prs
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or("no nodes")?;
+    let got = nodes.iter().map(flat_pr).collect();
+    let more = prs
+        .pointer("/pageInfo/hasNextPage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !more {
+        return Ok((got, None));
+    }
+    let cursor = prs
+        .pointer("/pageInfo/endCursor")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty() && after != Some(*c))
+        .ok_or("the list goes on, but without a new cursor")?;
+    Ok((got, Some(cursor.to_string())))
+}
+
 /// Our merged PRs with `key branch` (`--head` or `--base`), all of them: `gh`
 /// pages up to `merged_limit`; a list that long may be cut, and a parent
 /// past the cut would pass for none — so that is an error, not a guess.
@@ -1105,31 +1132,13 @@ fn merged_prs(o: &Opts, repo: &str, key: &str, branch: &str) -> Result<Vec<Value
         let args = merged_query_args(owner, name, key, branch, first, after.as_deref());
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         let v = o.gh_json(&a)?;
-        let prs = v.pointer("/data/repository/pullRequests").ok_or_else(|| {
-            format!("merged PRs with {key} {branch}: no pullRequests in the answer")
-        })?;
-        let nodes = prs
-            .get("nodes")
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("merged PRs with {key} {branch}: no nodes"))?;
-        all.extend(nodes.iter().map(flat_pr));
-        let more = prs
-            .pointer("/pageInfo/hasNextPage")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !more {
-            break;
+        let (nodes, next) = merged_page(&v, after.as_deref())
+            .map_err(|e| format!("merged PRs with {key} {branch}: {e}"))?;
+        all.extend(nodes);
+        match next {
+            Some(c) => after = Some(c),
+            None => break,
         }
-        let cursor = prs
-            .pointer("/pageInfo/endCursor")
-            .and_then(Value::as_str)
-            .filter(|c| !c.is_empty() && after.as_deref() != Some(*c))
-            .ok_or_else(|| {
-                format!(
-                    "merged PRs with {key} {branch}: the list goes on, but without a new cursor"
-                )
-            })?;
-        after = Some(cursor.to_string());
     }
     if all.len() >= o.merged_limit {
         return Err(format!(

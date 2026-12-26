@@ -423,6 +423,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn what_is_a_list_item() {
+        for yes in ["- a", "* a", "+ a", "| x |", "1. a", "12) a", "  - nested"] {
+            assert!(item_line(yes), "{yes}");
+        }
+        for no in [
+            "plain", "-dash", "*bold*", "12", "1.5 kg", ") note", ". x", "",
+        ] {
+            assert!(!item_line(no), "{no}");
+        }
+    }
+
     /// Not sure where the blocks end: stop, never spoil the README.
     #[test]
     fn readme_hunks_that_are_not_sure_stop() {

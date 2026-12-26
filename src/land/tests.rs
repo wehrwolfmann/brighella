@@ -1739,3 +1739,36 @@ fn a_stack_says_how_many_commits_are_its_own() {
         "stacked on merged #8: its own commits go onto main without #8's (after 0123456789)"
     );
 }
+
+/// A page of merged PRs: flattened commits, the next cursor, the last page
+/// when `hasNextPage` is false or missing, and a stop on a stuck cursor.
+#[test]
+fn a_page_of_merged_prs_reads() {
+    let node = serde_json::json!({"number": 8, "state": "MERGED", "headRefOid": "h",
+        "commits": {"nodes": [{"commit": {"oid": "a", "messageHeadline": "x", "authoredDate": "t"}}]}});
+    let page = |info: serde_json::Value| serde_json::json!({"data": {"repository": {"pullRequests": {"nodes": [node.clone()], "pageInfo": info}}}});
+    let (prs, next) = merged_page(
+        &page(serde_json::json!({"hasNextPage": true, "endCursor": "c2"})),
+        None,
+    )
+    .unwrap();
+    assert_eq!(next.as_deref(), Some("c2"));
+    assert_eq!(prs[0]["commits"][0]["oid"], "a");
+    assert_eq!(commits_of(&prs[0]).len(), 1);
+    let (_, next) = merged_page(
+        &page(serde_json::json!({"hasNextPage": false, "endCursor": "c3"})),
+        None,
+    )
+    .unwrap();
+    assert_eq!(next, None);
+    // no pageInfo at all: the last page, not an endless read
+    let (_, next) = merged_page(&page(serde_json::json!(null)), None).unwrap();
+    assert_eq!(next, None);
+    let e = merged_page(
+        &page(serde_json::json!({"hasNextPage": true, "endCursor": "c2"})),
+        Some("c2"),
+    )
+    .unwrap_err();
+    assert!(e.contains("without a new cursor"), "{e}");
+    assert!(merged_page(&serde_json::json!({"data": {}}), None).is_err());
+}

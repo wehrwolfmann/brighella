@@ -138,6 +138,27 @@ fn first_page_an_endpoint_bound_then_called() {
     v
 }"#,
     );
+    // the call on the line before the endpoint (found blind by mutate)
+    assert!(kinds(
+        r#"fn status(g: &Gh, repo: &str, sha: &str) -> Value {
+    g.api(
+        &format!("repos/{repo}/commits/{sha}/status"),
+    )
+    .unwrap()
+}"#
+    )
+    .contains(&"first-page"));
+    // a lone `format!(` above the endpoint is no call: paged, not suspected
+    assert!(!kinds(
+        r#"fn status(g: &Gh, repo: &str, sha: &str) -> Vec<Value> {
+    let path =
+        format!(
+            "repos/{repo}/commits/{sha}/status",
+        );
+    g.api_pages(&path, 100, 30).unwrap()
+}"#
+    )
+    .contains(&"first-page"));
     // another variable called: not this endpoint
     assert!(!kinds(
         r#"fn f(g: &Gh, repo: &str, n: u64) -> Value {

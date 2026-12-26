@@ -689,11 +689,10 @@ fn bound_then_called(src: &Source, l: usize) -> bool {
     else {
         return false;
     };
-    let Ok(use_) = Regex::new(&format!(r"\bapi\(\s*&?{}\b", regex::escape(&name))) else {
-        return false;
-    };
     let (_, end) = src.fn_of(l);
-    ((l + 1)..=end).any(|k| src.lx.code.get(k).is_some_and(|c| use_.is_match(c)))
+    Regex::new(&format!(r"\bapi\(\s*&?{}\b", regex::escape(&name))).is_ok_and(|use_| {
+        ((l + 1)..=end).any(|k| src.lx.code.get(k).is_some_and(|c| use_.is_match(c)))
+    })
 }
 
 /// A string literal's text with its common escapes decoded.

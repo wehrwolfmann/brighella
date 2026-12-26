@@ -487,6 +487,11 @@ jobs:
             "    uses: \"\"\n",
         );
         assert_eq!(check_text(&empty_call), ["job call: has an empty `uses`"]);
+        // a number or a word YAML reads as such is still something to run
+        let number = GOOD.replace("run: cargo fmt --check", "run: 42");
+        assert_eq!(check_text(&number), Vec::<String>::new());
+        let word = GOOD.replace("run: cargo fmt --check", "run: true");
+        assert_eq!(check_text(&word), Vec::<String>::new());
     }
 
     fn repo(name: &str) -> PathBuf {
