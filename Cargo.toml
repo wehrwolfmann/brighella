@@ -42,3 +42,6 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 # `ci-lint`: GitHub workflow files read as YAML when actionlint is not there.
 yaml-rust2 = { version = "0.13", default-features = false }
+# `fetch-ia`: Internet Archive lists SHA-1 and MD5 of every file of an item.
+sha1 = "0.10"
+md-5 = "0.10"

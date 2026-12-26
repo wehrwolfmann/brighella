@@ -40,6 +40,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "ci-lint", reach: Brighella, run: crate::ci_lint::main, usage: "ci-lint [--repo DIR] [--no-actionlint] [--json] (see docs/ci-lint.md)" },
     Command { name: "codex-review", reach: Brighella, run: crate::codex_review::main, usage: "codex-review [--repo OWNER/REPO]… [--json]" },
     Command { name: "edge-check", reach: AllRobots, run: crate::palm::main, usage: "edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]" },
+    Command { name: "fetch-ia", reach: Brighella, run: crate::fetch_ia::main, usage: "fetch-ia IDENTIFIER FILE|GLOB… --dest DIR [--connections N] [--limit-rate RATE] [--list] [--extract GLOB|@FILE]… [--match-jad PATH]… [--midlet-class C] [--remote] [--json] (see docs/fetch-ia.md)" },
     Command { name: "grade", reach: Brighella, run: crate::name_grade::main, usage: "grade (metrics|truth|twin|map|corpus-sum|…) … (see brighella grade --help)" },
     Command { name: "inbox", reach: Brighella, run: crate::inbox::main, usage: "inbox [--owner LOGIN] [--repo OWNER/REPO]… [--config FILE] [--quiet-days N] [--json] (see docs/inbox.md)" },
     Command { name: "j2me-check", reach: Brighella, run: crate::j2me::main, usage: "j2me-check [--config FILE] [--scout JAR…] (see docs/robot.md)" },
