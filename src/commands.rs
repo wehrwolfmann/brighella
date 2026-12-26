@@ -57,6 +57,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "pre-review", reach: Brighella, run: crate::pre_review::main, usage: "pre-review [--repo DIR] [--base REV] [--head REV] [--json] | --replay PR… (see docs/pre-review.md)" },
     Command { name: "release-check", reach: Brighella, run: crate::release_check::main, usage: "release-check --config FILE [--version X.Y.Z] [--after] [--only STEP]… [--dry-run] [--json] (see docs/release-check.md)" },
     Command { name: "reply-facts", reach: Brighella, run: crate::reply_facts::main, usage: "reply-facts OWNER/REPO#N [--config FILE] [--repo DIR] [--draft FILE] [--no-run] [--json] (see docs/reply-facts.md)" },
+    Command { name: "thermal-guard", reach: Brighella, run: crate::thermal_guard::main, usage: "thermal-guard [--once] [--slice NAME] [--log FILE] (see docs/robot.md)" },
     Command { name: "tools-refresh", reach: Brighella, run: crate::tools_refresh::main, usage: "tools-refresh [--config FILE] [--dry-run] (see docs/tools-refresh.md)" },
     Command { name: "upstream-dupes", reach: Brighella, run: crate::upstream_dupes::main, usage: "upstream-dupes (--where SPEC)… [--json] \"QUERY\"" },
     Command { name: "upstream-main", reach: Brighella, run: crate::upstream_main::main, usage: "upstream-main --config FILE [--only NAME] [--build] [--json]" },
@@ -77,8 +78,15 @@ pub fn find(args: &[String], reach: Reach) -> Option<&'static Command> {
 
 /// Runs the subcommand `args[0]` names and exits with its code; returns if
 /// there is none (the arguments are the robot's own).
+///
+/// A command of [`crate::thermal_guard::AUTOSTART_COMMANDS`] starts the
+/// thermal guard first (not for `--help`).
 pub fn dispatch(args: &[String], reach: Reach) {
     if let Some(c) = find(args, reach) {
+        let help = args.iter().any(|a| a == "-h" || a == "--help");
+        if !help && crate::thermal_guard::AUTOSTART_COMMANDS.contains(&c.name) {
+            crate::thermal_guard::autostart();
+        }
         std::process::exit((c.run)(&args[1..]));
     }
 }

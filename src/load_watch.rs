@@ -204,16 +204,21 @@ pub fn count_heavy(procs: &[ProcTime]) -> Vec<(String, u32)> {
     v
 }
 
-/// Local `HH:MM` now.
-pub fn local_hm() -> String {
+/// The local time now, broken down (`None` if the libc cannot tell it).
+pub fn local_tm() -> Option<libc::tm> {
     // SAFETY: time(NULL) and localtime_r into a zeroed struct.
     unsafe {
         let t = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            return "??:??".into();
-        }
-        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+        (!libc::localtime_r(&t, &mut tm).is_null()).then_some(tm)
+    }
+}
+
+/// Local `HH:MM` now.
+pub fn local_hm() -> String {
+    match local_tm() {
+        Some(tm) => format!("{:02}:{:02}", tm.tm_hour, tm.tm_min),
+        None => "??:??".into(),
     }
 }
 
@@ -666,7 +671,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
 
 /// Appends a line to the log, if there is one. A failed open or write (a
 /// full disk) is an error: the log and its morning summary would lie.
-fn append(log: &Option<PathBuf>, line: &str) -> Result<(), String> {
+pub(crate) fn append(log: &Option<PathBuf>, line: &str) -> Result<(), String> {
     let Some(path) = log else { return Ok(()) };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);

@@ -23,6 +23,8 @@ fn brighella(args: &[&str]) -> Output {
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_STATE_HOME", home.join(".local/state"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
+        // No thermal guard from a test (heavy commands start one otherwise).
+        .env("NO_THERMAL_GUARD", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
