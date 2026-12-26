@@ -117,7 +117,11 @@ the state of the translations of a gettext catalog and the suspicious ones
 Tests that depend on the name of their folder: [docs/path-robust.md](docs/path-robust.md);
 bringing the installed Arlecchino tools up to its main:
 [docs/tools-refresh.md](docs/tools-refresh.md); checking the CI workflow files
-before a push: [docs/ci-lint.md](docs/ci-lint.md).
+before a push: [docs/ci-lint.md](docs/ci-lint.md); the checks CI would run (fmt,
+clippy, the tests a change can break, pre-review), here before the push, and
+a pre-push hook for them: [docs/push-gate.md](docs/push-gate.md); how long the
+scenarios take and when a full run that is going will end:
+[docs/run-eta.md](docs/run-eta.md).
 
 ## License
 

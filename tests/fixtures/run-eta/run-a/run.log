@@ -1,0 +1,11 @@
+== every scenario: robot --all ==
+[1/4] alpha
+      PASS alpha
+[2/4] delta
+      FAIL delta
+[3/4] gamma
+      SKIPPED (not here) gamma
+[4/4] grp/beta
+      PASS grp/beta
+== All scenarios ==
+  PASS                   alpha  (x)

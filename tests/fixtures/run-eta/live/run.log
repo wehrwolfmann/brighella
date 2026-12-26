@@ -1,0 +1,5 @@
+== cargo build ==
+   Compiling x
+[1/5] alpha
+      PASS alpha
+[2/5] delta

@@ -1,0 +1,4 @@
+[    0.0s] scenario "gamma" (/x/tools/robot-scenarios/gamma.toml) — stand
+[    0.2s] stand: screen 1280×800
+       a line with no stamp of its own
+[    0.3s] SKIPPED: session = "here" is the VM guest's own desktop
