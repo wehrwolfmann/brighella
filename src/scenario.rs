@@ -933,6 +933,20 @@ pub const STAND_SCREEN: (u32, u32) = (1920, 1200);
 /// what its stand needs (a desktop stand without MATE): not a failure.
 pub const SKIPPED_CODE: i32 = 5;
 
+/// The exit code of a guest robot that stopped at a `reboot` step
+/// (`--vm-guest`): the host reboots the machine and starts the robot again
+/// after that step. Only between the guest and its host; a run never ends
+/// with it.
+pub const REBOOT_CODE: i32 = 7;
+
+/// The file of the guest robot's output folder that says after which step
+/// the machine reboots (`3\n`), written with [`REBOOT_CODE`].
+pub const REBOOT_MARK_FILE: &str = "reboot-after";
+
+/// How long a `reboot` step waits for the guest to go down and restart by
+/// default (ostree finalizes a staged deployment on the way down), seconds.
+pub const REBOOT_TIMEOUT_S: f64 = 300.0;
+
 /// Whether a call of a blocked command (a stub on the stand) stops the run.
 ///
 /// The stub only writes the call down and fails: nothing is installed and no
@@ -2443,6 +2457,16 @@ pub enum Action {
         contains: Vec<String>,
         background: bool,
     },
+    /// The VM stand's machine reboots here (`[stand] vm`): the guest robot
+    /// stops after this step (the window is closed as at the end of a run),
+    /// the host asks the guest for `systemctl reboot` (a hard reset when it
+    /// does not restart within the step's `timeout`), waits for the desktop
+    /// again, brings the guest agent back and starts the robot at the next
+    /// step with the window started anew. The report holds every boot. What
+    /// an image-based system staged (an rpm-ostree rebase, a new snapshot)
+    /// is then checked on the system that booted it. Outside a machine
+    /// (`--no-vm`) the step fails: nothing reboots there.
+    Reboot,
     /// A web page without a window (`url`: `https://…`, `http://…` or
     /// `file://…`): it is served (HTTP 200; a file that exists), its HTML
     /// holds every text of `contains` and none of `lacks`, and with
@@ -3904,6 +3928,25 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 }
                 Action::Tray { item: target.name.clone(), menu, names: r.names.clone() }
             }
+            "reboot" => {
+                if raw.stand.vm.is_none() {
+                    return Err(format!(
+                        "step {n} (reboot): reboots the machine of a VM stand; the scenario has no [stand] vm"
+                    ));
+                }
+                if raw.stand.session.is_some() {
+                    return Err(format!(
+                        "step {n} (reboot): a session scenario raises its own session; a reboot is for a window scenario"
+                    ));
+                }
+                if !target.is_empty() || r.window.is_some() {
+                    return Err(format!("step {n} (reboot): reboots the machine; give label and timeout"));
+                }
+                if r.optional {
+                    return Err(format!("step {n} (reboot): a reboot is never optional (the steps after it run on the booted system)"));
+                }
+                Action::Reboot
+            }
             "relaunch" => {
                 if !target.is_empty() || r.window.is_some() {
                     return Err(format!("step {n} (relaunch): starts the window again; give language and keep_profile"));
@@ -4010,7 +4053,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, own_pictures, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run, stand_run, fetch)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, own_pictures, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run, stand_run, fetch, reboot)"
                 ))
             }
         };
@@ -4441,6 +4484,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
         let label = r.label.clone().unwrap_or_else(|| default_label(&action));
         let timeout = match r.timeout {
             Some(t) => secs(t, &format!("step {n}: timeout"))?,
+            None if matches!(action, Action::Reboot) => Duration::from_secs_f64(REBOOT_TIMEOUT_S),
             None => default_timeout,
         };
         let shot = r.shot.unwrap_or(raw.shots.unwrap_or(true))
@@ -4452,6 +4496,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     | Action::Log { .. }
                     | Action::Called { .. }
                     | Action::NoWarnings { .. }
+                    | Action::Reboot
             );
         let settle = r
             .settle
@@ -4736,6 +4781,7 @@ fn default_label(a: &Action) -> String {
                 format!("{which}: activate")
             }
         }
+        Action::Reboot => "reboot the machine".to_string(),
         Action::Relaunch {
             language,
             keep_profile,
@@ -13368,6 +13414,61 @@ mod stand_system_tests {
         assert!(with_steps(vm, stray)
             .unwrap_err()
             .contains("only for guest_run"));
+    }
+
+    #[test]
+    fn reboot_is_a_step_of_a_vm_stand_only() {
+        let vm = "vm = \"bazzite\"\n";
+        let step = "\n[[step]]\ndo = \"reboot\"\n";
+        let s = with_steps(vm, step).unwrap();
+        assert_eq!(s.steps[0].action, Action::Reboot);
+        assert_eq!(s.steps[0].label, "reboot the machine");
+        // ostree finalizes on the way down: minutes, not the 20 s of a wait.
+        assert_eq!(s.steps[0].timeout, Duration::from_secs(300));
+        assert!(!s.steps[0].shot, "nothing to see in a reboot");
+        let timed = "\n[[step]]\ndo = \"reboot\"\ntimeout = 600\nlabel = \"into GNOME\"\n";
+        let s = with_steps(vm, timed).unwrap();
+        assert_eq!(s.steps[0].timeout, Duration::from_secs(600));
+        assert_eq!(s.steps[0].label, "into GNOME");
+        assert!(with_steps("", step).unwrap_err().contains("[stand] vm"));
+        let named = "\n[[step]]\ndo = \"reboot\"\nname = \"Reboot now\"\n";
+        assert!(with_steps(vm, named)
+            .unwrap_err()
+            .contains("reboots the machine"));
+        let optional = "\n[[step]]\ndo = \"reboot\"\noptional = true\n";
+        assert!(with_steps(vm, optional)
+            .unwrap_err()
+            .contains("never optional"));
+        assert!(with_steps(vm, "\n[[step]]\ndo = \"reboot\"\ncommand = \"x\"\n").is_err());
+    }
+
+    #[test]
+    fn a_desktop_switch_and_back_reboots_twice() {
+        // docs/robot.md: Bazzite KDE → GNOME → KDE.
+        let vm = "vm = \"bazzite\"\nvm_only = true\n";
+        let steps = "\n[[step]]\ndo = \"guest_run\"\ncommand = \"rpm-ostree rebase x:gnome\"\ntimeout = 1800\n\
+                     \n[[step]]\ndo = \"reboot\"\ntimeout = 600\n\
+                     \n[[step]]\ndo = \"guest_run\"\ncommand = \"echo $XDG_CURRENT_DESKTOP\"\ncontains = [\"GNOME\"]\n\
+                     \n[[step]]\ndo = \"guest_run\"\ncommand = \"rpm-ostree rebase x:kde\"\ntimeout = 1800\n\
+                     \n[[step]]\ndo = \"reboot\"\n\
+                     \n[[step]]\ndo = \"guest_run\"\ncommand = \"echo $XDG_CURRENT_DESKTOP\"\ncontains = [\"KDE\"]\n";
+        let s = with_steps(vm, steps).unwrap();
+        let reboots: Vec<(usize, Duration)> = s
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, st)| st.action == Action::Reboot)
+            .map(|(i, st)| (i + 1, st.timeout))
+            .collect();
+        assert_eq!(
+            reboots,
+            vec![(2, Duration::from_secs(600)), (5, Duration::from_secs(300))]
+        );
+        // A session scenario raises its own session: no reboot there.
+        let session = "vm = \"bazzite\"\nsession = \"sway-systemd\"\n";
+        assert!(with_steps(session, "\n[[step]]\ndo = \"reboot\"\n")
+            .unwrap_err()
+            .contains("session"));
     }
 
     #[test]

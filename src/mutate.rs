@@ -145,6 +145,7 @@ fn run_sh(
         .args(&argv[1..])
         .current_dir(dir)
         .env("CARGO_TARGET_DIR", target)
+        // pre-review: allow env-vs-config — Cargo sets this one itself; no config file can
         .env_remove("CARGO_MANIFEST_DIR")
         .stdin(Stdio::null())
         .stdout(out)

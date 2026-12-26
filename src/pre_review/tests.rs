@@ -121,6 +121,55 @@ fn first_page_limit_and_capped_loops() {
     );
 }
 
+/// Codex on #63: the endpoint bound to a variable, the single call on a
+/// later line of the function — still one page.
+#[test]
+fn first_page_an_endpoint_bound_then_called() {
+    pair(
+        "first-page",
+        r#"fn status(g: &Gh, repo: &str, sha: &str) -> Value {
+    let path = format!("repos/{repo}/commits/{sha}/status");
+    let v = g.api(&path).unwrap();
+    v
+}"#,
+        r#"fn status(g: &Gh, repo: &str, sha: &str) -> Vec<Value> {
+    let path = format!("repos/{repo}/commits/{sha}/status");
+    let v = g.api_pages(&path, 100, 30).unwrap();
+    v
+}"#,
+    );
+    // the call on the line before the endpoint (found blind by mutate)
+    assert!(kinds(
+        r#"fn status(g: &Gh, repo: &str, sha: &str) -> Value {
+    g.api(
+        &format!("repos/{repo}/commits/{sha}/status"),
+    )
+    .unwrap()
+}"#
+    )
+    .contains(&"first-page"));
+    // a lone `format!(` above the endpoint is no call: paged, not suspected
+    assert!(!kinds(
+        r#"fn status(g: &Gh, repo: &str, sha: &str) -> Vec<Value> {
+    let path =
+        format!(
+            "repos/{repo}/commits/{sha}/status",
+        );
+    g.api_pages(&path, 100, 30).unwrap()
+}"#
+    )
+    .contains(&"first-page"));
+    // another variable called: not this endpoint
+    assert!(!kinds(
+        r#"fn f(g: &Gh, repo: &str, n: u64) -> Value {
+    let path = format!("repos/{repo}/commits/x/status");
+    let other = format!("repos/{repo}/pulls/{n}");
+    g.api(&other).unwrap()
+}"#
+    )
+    .contains(&"first-page"));
+}
+
 #[test]
 fn incomplete_as_complete() {
     let body = |cond: &str| {
@@ -377,6 +426,25 @@ fn overwrite_key() {
     .contains(&"overwrite-key"));
 }
 
+/// Codex on #63: an added line inside a multi-line shell template is
+/// checked too, not only the line that opens the literal.
+#[test]
+fn shell_quote_in_an_added_line_of_a_multiline_template() {
+    let text = "fn s(root: &Path, dir: &str) -> String {\n    format!(\n        \"#!/bin/sh\n         set -e\n         cd {dir} && make\n         echo done\n\"\n    )\n}\n";
+    // only line 5 (`cd {dir} && make`) is added
+    let one: BTreeSet<usize> = [5].into_iter().collect();
+    let f = review_file("src/x.rs", text, &one);
+    assert!(
+        f.iter().any(|f| f.kind == "shell-quote" && f.line == 5),
+        "{f:?}"
+    );
+    // the same line quoted: nothing; another added line of it: nothing
+    let good = text.replace("cd {dir}", "cd \\\"{dir}\\\"");
+    assert!(review_file("src/x.rs", &good, &one).is_empty());
+    let six: BTreeSet<usize> = [6].into_iter().collect();
+    assert!(review_file("src/x.rs", text, &six).is_empty());
+}
+
 #[test]
 fn shell_quote_looks_into_tests_too() {
     let bad = "#[test]\nfn t() {\n    write_script(&p, &format!(\"#!/bin/sh\\ncat '{}'\\n\", f.display()));\n}";
@@ -579,6 +647,31 @@ fn a_finding_is_near_a_note_by_line_or_function() {
         "another function"
     );
     assert!(!near(Some(&s), &f(2), "src/y.rs", 2, 2), "another file");
+}
+
+/// Codex on #63: a file that is one function is not "no function" — a
+/// finding far from the note but in that function is at the note; in a file
+/// with no function at all nothing past 5 lines is.
+#[test]
+fn a_function_that_is_the_whole_file_still_matches() {
+    let text = "fn a() {\n    one();\n    two();\n    three();\n    four();\n    five();\n    six();\n    seven();\n    eight();\n}";
+    let s = Source::new("src/x.rs", text);
+    assert_eq!(s.fn_span(1), Some((0, s.lx.raw.len() - 1)));
+    let f = |line| Finding {
+        file: "src/x.rs".into(),
+        line,
+        kind: "first-page",
+        why: String::new(),
+        example: "",
+        text: String::new(),
+    };
+    assert!(near(Some(&s), &f(2), "src/x.rs", 9, 9), "same function");
+    let flat = Source::new(
+        "src/x.rs",
+        "const A: u8 = 1;\nconst B: u8 = 2;\nconst C: u8 = 3;\nconst D: u8 = 4;\nconst E: u8 = 5;\nconst F: u8 = 6;\nconst G: u8 = 7;\nconst H: u8 = 8;\nconst I: u8 = 9;\nconst J: u8 = 10;",
+    );
+    assert_eq!(flat.fn_span(1), None);
+    assert!(!near(Some(&flat), &f(1), "src/x.rs", 10, 10), "no function");
 }
 
 #[test]

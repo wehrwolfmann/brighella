@@ -27,7 +27,7 @@ tree dirty.
 | `tag` | before (default): the tag (`v{version}`) exists neither here nor on the remote (`git ls-remote`). With `--after` / `stage = "after"`: it exists here and on the remote, is annotated and `git tag -v` accepts its signature (a note when the branch has moved past it) |
 | `merge-sanity` | `brighella merge-sanity --repo REPO [--since REV]` finds nothing; SKIPPED with the reason when this brighella has no such subcommand (until `steps/inbox` is merged) |
 | each `[[step]]` | its command (`sh -c`, through the build queue `heavy-run`, in `dir`, with `env`) exits 0 within its time limit; FAILED names the exit code and the last line of output, the table names the log |
-| `tree-after` | added after the steps when any command ran (a `[[step]]` or merge-sanity): `git status` again, nothing new may be left — FAILED names the files the steps left behind |
+| `tree-after` | added after the steps when any command ran (a `[[step]]` or merge-sanity): `git status` again, nothing new may be left, and a file already dirty before must keep its bytes — FAILED names the files the steps left behind |
 
 The end is one table and the exit code: 0 when nothing FAILED (SKIPPED is not
 a failure), 1 when something did, 2 for a bad config or arguments.

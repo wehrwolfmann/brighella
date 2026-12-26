@@ -23,7 +23,8 @@ brighella ci-lint --json
   * it has `on` and a non-empty `jobs` mapping;
   * every job calls a reusable workflow (`uses`, then no `steps`) or has
     `runs-on` and a non-empty list of `steps`;
-  * every step has `run` or `uses`, not both;
+  * every step has `run` or `uses`, not both, and it is not empty (`- uses:`
+    with nothing after it reads as null); a job's `uses` neither;
   * every `needs` names a job of the same file.
 
 The first line of the report always says which of the two checked, so a green

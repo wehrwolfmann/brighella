@@ -154,6 +154,45 @@ pub fn backup_path(file: &Path, date: &str) -> PathBuf {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A backup copy that breaks off after this many bytes (a full disk), for tests.
+    static BACKUP_BREAKS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `dest` copied to its backup `b`. A copy that breaks off half-way (a full
+/// disk) leaves no short `b` behind: it would look like a real backup, and
+/// the next run would take the name `-2`. Err: why, and what became of `b`.
+fn backup(dest: &Path, b: &Path) -> Result<(), String> {
+    let res = {
+        #[cfg(test)]
+        let broken = BACKUP_BREAKS.with(|c| c.get());
+        #[cfg(not(test))]
+        let broken: Option<usize> = None;
+        match broken {
+            Some(n) => std::fs::read(dest).and_then(|bytes| {
+                std::fs::write(b, &bytes[..n.min(bytes.len())])?;
+                Err(std::io::Error::other("No space left on device"))
+            }),
+            // pre-review: allow non-atomic-replace — `b` is a new name, and a copy cut short is removed below
+            None => std::fs::copy(dest, b).map(|_| ()),
+        }
+    };
+    let Err(e) = res else { return Ok(()) };
+    let what = if !b.exists() {
+        String::new()
+    } else {
+        match std::fs::remove_file(b) {
+            Ok(()) => format!("; the half-written {} is removed", b.display()),
+            Err(r) => format!(
+                "; the half-written {} could NOT be removed: {r}",
+                b.display()
+            ),
+        }
+    };
+    Err(format!("{e}{what}"))
+}
+
 /// How an installed copy stands against a build.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Standing {
@@ -253,7 +292,9 @@ fn run_logged(heavy: &[String], argv: &[String], cwd: &Path, log: &Path) -> Opti
     {
         Ok(s) => s.code(),
         Err(e) => {
-            let _ = std::fs::write(log, format!("{}: {e}\n", all[0]));
+            if let Err(w) = std::fs::write(log, format!("{}: {e}\n", all[0])) {
+                eprintln!("{}: {e} (and the log {}: {w})", all[0], log.display());
+            }
             None
         }
     }
@@ -334,6 +375,7 @@ fn roll_back(done: &[Replaced]) -> Vec<(PathBuf, String)> {
     let mut errs = Vec::new();
     for r in done.iter().rev() {
         let res = match &r.backup {
+            // pre-review: allow non-atomic-replace — `install` writes a temporary file and renames it
             Some(b) => install(b, &r.dest, &r.mode),
             None => std::fs::remove_file(&r.dest).map_err(|e| format!("{}: {e}", r.dest.display())),
         };
@@ -342,6 +384,16 @@ fn roll_back(done: &[Replaced]) -> Vec<(PathBuf, String)> {
         }
     }
     errs
+}
+
+/// Rolls `done` back after a failure half-way through the installs and says
+/// which copies are still the new build (a roll back that fails is named, not
+/// swallowed).
+fn say_roll_back(done: &[Replaced], say: &mut dyn FnMut(String)) {
+    for (dest, e) in roll_back(done) {
+        say(format!("FAILED  roll back: {e}"));
+        say(format!("        still the new build: {}", dest.display()));
+    }
 }
 
 /// One refresh by `cfg`; `say` gets the report line by line. Returns the
@@ -504,15 +556,13 @@ pub fn refresh(cfg: &Config, dry_run: bool, date: &str, say: &mut dyn FnMut(Stri
         let mode = t.mode.clone().unwrap_or_else(|| "755".into());
         let backup = if dest.exists() {
             let b = backup_path(dest, date);
-            if let Err(e) = std::fs::copy(dest, &b) {
+            if let Err(e) = backup(dest, &b) {
                 say(format!(
                     "FAILED  backup {} → {}: {e}",
                     dest.display(),
                     b.display()
                 ));
-                for (_, e) in roll_back(&done) {
-                    say(format!("FAILED  roll back: {e}"));
-                }
+                say_roll_back(&done, say);
                 return 1;
             }
             Some(b)
@@ -521,9 +571,7 @@ pub fn refresh(cfg: &Config, dry_run: bool, date: &str, say: &mut dyn FnMut(Stri
         };
         if let Err(e) = install(built, dest, &mode) {
             say(format!("FAILED  {e}"));
-            for (_, e) in roll_back(&done) {
-                say(format!("FAILED  roll back: {e}"));
-            }
+            say_roll_back(&done, say);
             return 1;
         }
         say(format!(
@@ -876,6 +924,51 @@ mod tests {
             "{out}"
         );
         assert_eq!(read(&f.dest), "v2\n");
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    /// The second copy fails to install and the first cannot be put back:
+    /// the report names the first as still the new build.
+    #[test]
+    fn a_failed_roll_back_after_a_broken_install_names_the_file() {
+        let f = fixture("install-then-rollback-fails");
+        let dest2 = f.root.join("bin/tool2");
+        std::fs::write(&dest2, "v1\n").unwrap();
+        let mut cfg = config(&f);
+        cfg.tools[0].install.push(dest2.display().to_string());
+        let fake = f.root.join("install");
+        write_script(
+            &fake,
+            "#!/bin/sh\ncase \"$3 $4\" in *.before-*|*tool2*) echo 'install: Read-only file system' >&2; exit 1;; esac\nexec install \"$@\"\n",
+        );
+        INSTALL.with(|c| *c.borrow_mut() = Some(fake));
+        let (code, out) = go(&cfg, false);
+        INSTALL.with(|c| *c.borrow_mut() = None);
+        assert_eq!(code, 1, "{out}");
+        assert_eq!(read(&f.dest), "v2\n");
+        assert_eq!(read(&dest2), "v1\n");
+        assert!(
+            out.contains(&format!("still the new build: {}", f.dest.display())),
+            "{out}"
+        );
+        assert!(!read(&f.calls).contains("brighella"));
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    /// `faults` on #65: a backup cut short by a full disk was left as
+    /// `tool.before-DATE` (0 or 64 KiB) and looked real; the next run took `-2`.
+    #[test]
+    fn a_backup_cut_short_is_removed() {
+        let f = fixture("backup-breaks");
+        BACKUP_BREAKS.with(|c| c.set(Some(2)));
+        let (code, out) = go(&config(&f), false);
+        BACKUP_BREAKS.with(|c| c.set(None));
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("No space left on device"), "{out}");
+        assert!(out.contains("half-written"), "{out}");
+        assert_eq!(read(&f.dest), "v1\n");
+        assert!(!f.root.join("bin/tool.before-2026-12-25").exists(), "{out}");
+        assert!(!read(&f.calls).contains("brighella"));
         let _ = std::fs::remove_dir_all(&f.root);
     }
 

@@ -1374,18 +1374,53 @@ pub fn log_dir_problem(p: &Plan) -> Option<String> {
     })
 }
 
-/// `git status --porcelain` of the repository, one entry a line.
-fn porcelain(repo: &Path) -> Result<Vec<String>, String> {
-    git(repo, &["status", "--porcelain=v1", "--untracked-files=all"])
-        .map(|o| o.lines().map(String::from).collect())
+/// One changed path of `git status`: its porcelain row (`XY path`) and a
+/// fingerprint of the file's bytes (None — no file there: deleted, a folder).
+/// The fingerprint tells a step that edits an already changed file again: its
+/// row stays the same, its bytes do not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dirty {
+    pub row: String,
+    pub bytes: Option<u64>,
 }
 
-/// The row `tree-after`: what the steps changed in the tree.
-pub fn tree_after(before: &[String], after: &[String]) -> Row {
+fn fingerprint(file: &Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let b = std::fs::read(file).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    Some(h.finish())
+}
+
+/// `git status --porcelain -z` of the repository: every changed path with
+/// the fingerprint of its bytes.
+fn porcelain(repo: &Path) -> Result<Vec<Dirty>, String> {
+    let out = git(
+        repo,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
+    let mut fields = out.split('\0').filter(|f| !f.is_empty());
+    let mut v = Vec::new();
+    while let Some(f) = fields.next() {
+        let (xy, path) = (f.get(..2).unwrap_or(""), f.get(3..).unwrap_or(""));
+        if xy.contains(['R', 'C']) {
+            fields.next(); // the path it was renamed or copied from
+        }
+        v.push(Dirty {
+            row: f.to_string(),
+            bytes: fingerprint(&repo.join(path)),
+        });
+    }
+    Ok(v)
+}
+
+/// The row `tree-after`: what the steps changed in the tree — a new row, or
+/// a path dirty before whose bytes are no longer those of before.
+pub fn tree_after(before: &[Dirty], after: &[Dirty]) -> Row {
     let new: Vec<String> = after
         .iter()
-        .filter(|l| !before.contains(l))
-        .map(|l| l.get(3..).unwrap_or(l).to_string())
+        .filter(|d| !before.contains(d))
+        .map(|d| d.row.get(3..).unwrap_or(&d.row).to_string())
         .collect();
     if new.is_empty() {
         row(
@@ -1956,7 +1991,7 @@ mod tests {
         sh(&repo, "git add a && git commit -qm a");
         // A log directory inside the repository is refused, even spelled
         // through `..`; the default one next to it is fine.
-        let mut p = plan_for(&repo, "[[step]]\nname = \"junk\"\nrun = \"echo x > junk && echo y >> a\"\n\n[[step]]\nname = \"clean\"\nrun = \"true\"\n");
+        let mut p = plan_for(&repo, "[[step]]\nname = \"junk\"\nrun = \"echo x > junk && echo y >> a\"\n\n[[step]]\nname = \"clean\"\nrun = \"true\"\n\n[[step]]\nname = \"again\"\nrun = \"echo z >> a\"\n");
         assert_eq!(log_dir_problem(&p), None);
         p.log_dir = repo.join("x/../logs/new");
         assert!(log_dir_problem(&p)
@@ -1982,6 +2017,13 @@ mod tests {
         let clean = "clean".to_string();
         let rows = run_all(&p, &[&clean], false);
         assert_eq!(rows.last().unwrap().status, Status::Ok, "{:?}", rows.last());
+        // Codex on #61: a step that edits a file already dirty keeps its
+        // porcelain row (` M a`) but not its bytes: still caught.
+        let again = "again".to_string();
+        let rows = run_all(&p, &[&again], false);
+        let last = rows.last().unwrap();
+        assert_eq!(last.status, Status::Failed, "{last:?}");
+        assert!(last.detail.contains("1 file(s): a"), "{}", last.detail);
         // No command step: no tree-after.
         let tag = "versions".to_string();
         assert!(run_all(&p, &[&tag], false)

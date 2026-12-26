@@ -13,6 +13,10 @@
 //! - `src/commands.rs`: rows of the subcommand table
 //!   (`    Command { name: "…", … },`) only; the run of rows is then sorted
 //!   by name, without repeats. Two different rows with one name stop.
+//! - `README.md`, `README.*.md`: paragraphs or list items. Two runs of list
+//!   items (or table rows) become one list; other blocks stay paragraphs, one
+//!   blank line apart. Only blocks added whole at a block boundary; when that
+//!   is not sure, it stops rather than spoil the text.
 //!
 //! Anything else — another file, a hunk with a base, a line of another kind,
 //! markers that do not parse — is an error: a conflict for a person.
@@ -28,6 +32,8 @@ pub enum Kind {
     Mods,
     /// Rows of the subcommand table in `src/commands.rs`.
     Commands,
+    /// Paragraphs or list items of a README (`README.md`, `README.ru.md`).
+    Paragraphs,
 }
 
 /// The kind of a path, if its conflicts may be resolved at all.
@@ -36,6 +42,9 @@ pub fn kind_of(path: &str) -> Option<Kind> {
         super::CHANGELOG => Some(Kind::Lines),
         "src/lib.rs" => Some(Kind::Mods),
         "src/commands.rs" => Some(Kind::Commands),
+        p if p.starts_with("README") && p.ends_with(".md") && !p.contains('/') => {
+            Some(Kind::Paragraphs)
+        }
         p if p.starts_with("docs/") && p.ends_with(".md") => Some(Kind::Lines),
         _ => None,
     }
@@ -45,7 +54,7 @@ pub fn kind_of(path: &str) -> Option<Kind> {
 fn key(kind: Kind, line: &str) -> Option<String> {
     let l = line.trim_end_matches(['\n', '\r']);
     match kind {
-        Kind::Lines => None,
+        Kind::Lines | Kind::Paragraphs => None,
         Kind::Mods => {
             let name = l.strip_prefix("pub mod ")?.strip_suffix(';')?;
             (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
@@ -128,6 +137,7 @@ pub fn resolve(path: &str, text: &str) -> Result<String, String> {
     for line in text.split_inclusive('\n') {
         let bare = line.trim_end_matches(['\n', '\r']);
         match at {
+            // pre-review: allow guessed-parse — the prefix only opens the check: `delimiter` matches the whole line
             At::Out if bare.starts_with("<<<<<<<") => {
                 let n = bare.chars().take_while(|c| *c == '<').count();
                 let Some(label) = delimiter(bare, '<', n) else {
@@ -148,6 +158,7 @@ pub fn resolve(path: &str, text: &str) -> Result<String, String> {
                 base.clear();
                 theirs.clear();
             }
+            // pre-review: allow guessed-parse — outside a hunk any such line is ambiguous: a stop, no guess
             At::Out if bare.starts_with(">>>>>>>") || bare.starts_with("|||||||") => {
                 return ambiguous("a delimiter outside a hunk (a hunk ended early)")
             }
@@ -178,13 +189,24 @@ pub fn resolve(path: &str, text: &str) -> Result<String, String> {
                     return Err("both sides changed the same lines (not only added)".into());
                 }
                 for l in ours.iter().chain(theirs.iter()) {
-                    if kind != Kind::Lines && !l.trim().is_empty() && key(kind, l).is_none() {
+                    if matches!(kind, Kind::Mods | Kind::Commands)
+                        && !l.trim().is_empty()
+                        && key(kind, l).is_none()
+                    {
                         let what = match kind {
                             Kind::Mods => "a `pub mod NAME;` line",
                             _ => "a row of the subcommand table",
                         };
                         return Err(format!("an added line is not {what}: {}", l.trim()));
                     }
+                }
+                if kind == Kind::Paragraphs {
+                    for l in paragraphs(&ours, &theirs)? {
+                        united.push(out.len());
+                        out.push(l);
+                    }
+                    at = At::Out;
+                    continue;
                 }
                 for l in ours.iter().chain(theirs.iter()) {
                     if kind != Kind::Lines && l.trim().is_empty() {
@@ -207,10 +229,85 @@ pub fn resolve(path: &str, text: &str) -> Result<String, String> {
     if hunks == 0 {
         return Err("no conflict markers in the file".into());
     }
-    if kind == Kind::Lines {
+    if matches!(kind, Kind::Lines | Kind::Paragraphs) {
         return Ok(out.concat());
     }
     sort_runs(kind, out, &united)
+}
+
+fn blank(l: &str) -> bool {
+    l.trim().is_empty()
+}
+
+/// A list item or a table row: lines that stay together without a blank.
+fn item_line(l: &str) -> bool {
+    let t = l.trim_start();
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") || t.starts_with('|') {
+        return true;
+    }
+    let digits = t.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "))
+}
+
+/// Both sides of a README hunk kept, the base branch's first, so that each
+/// stays its own block: two runs of list items (or table rows) are one list;
+/// otherwise the blocks are paragraphs, put apart by one blank line. Only
+/// when that is sure: both added whole blocks at a block boundary (the same
+/// blank lines before and after them on both sides, at least one), no code
+/// fence left open. Anything else is an error — a person decides, the README
+/// is not guessed at. The same block added on both sides is kept once.
+fn paragraphs(ours: &[&str], theirs: &[&str]) -> Result<Vec<String>, String> {
+    let unsure = |why: &str| Err(format!("README hunk not united: {why}"));
+    let edges = |side: &[&str]| -> (usize, usize) {
+        let lead = side.iter().take_while(|l| blank(l)).count();
+        let trail = side[lead..].iter().rev().take_while(|l| blank(l)).count();
+        (lead, trail)
+    };
+    let (ol, ot) = edges(ours);
+    let (tl, tt) = edges(theirs);
+    let o_core = &ours[ol..ours.len() - ot];
+    let t_core = &theirs[tl..theirs.len() - tt];
+    if o_core.is_empty() || t_core.is_empty() {
+        return unsure("one side added only blank lines");
+    }
+    let fenced = |core: &[&str]| {
+        core.iter()
+            .filter(|l| {
+                let t = l.trim_start();
+                t.starts_with("```") || t.starts_with("~~~")
+            })
+            .count()
+            % 2
+            == 1
+    };
+    if fenced(o_core) || fenced(t_core) {
+        return unsure("a code fence opened and not closed");
+    }
+    let lines = |v: &[&str]| v.iter().map(|l| with_newline(l)).collect::<Vec<_>>();
+    if o_core == t_core {
+        return Ok(lines(ours));
+    }
+    let items = |core: &[&str]| core.iter().all(|l| item_line(l));
+    if items(o_core) && items(t_core) && ol == tl && ot == tt {
+        // one list (or table): no blank between the two runs
+        let mut v = lines(&ours[..ol]);
+        v.extend(lines(o_core));
+        v.extend(lines(t_core));
+        v.extend(lines(&theirs[theirs.len() - tt..]));
+        return Ok(v);
+    }
+    if ol != tl || ot != tt {
+        return unsure("the two sides put other blank lines around what they added");
+    }
+    if ol == 0 && ot == 0 {
+        return unsure("lines added inside a paragraph, not as paragraphs of their own");
+    }
+    let mut v = lines(&ours[..ol]);
+    v.extend(lines(o_core));
+    v.push("\n".into());
+    v.extend(lines(t_core));
+    v.extend(lines(&theirs[theirs.len() - tt..]));
+    Ok(v)
 }
 
 /// Sorts by name, without repeats, each run of list lines that holds a
@@ -264,9 +361,104 @@ mod tests {
         assert_eq!(kind_of("docs/sub/x.md"), Some(Kind::Lines));
         assert_eq!(kind_of("src/lib.rs"), Some(Kind::Mods));
         assert_eq!(kind_of("src/commands.rs"), Some(Kind::Commands));
-        assert_eq!(kind_of("README.md"), None);
+        assert_eq!(kind_of("README.md"), Some(Kind::Paragraphs));
+        assert_eq!(kind_of("README.ru.md"), Some(Kind::Paragraphs));
+        assert_eq!(kind_of("docs/README.md"), Some(Kind::Lines));
+        assert_eq!(kind_of("README.txt"), None);
         assert_eq!(kind_of("src/land.rs"), None);
         assert_eq!(kind_of("docs/x.toml"), None);
+    }
+
+    /// Both sides added a paragraph at the same place of the README: both
+    /// kept, each its own paragraph (a blank line between, not glued into
+    /// one).
+    #[test]
+    fn readme_paragraphs_both_kept_apart() {
+        let t = format!(
+            "# R\n\nIntro.\n\n{}## Next\n",
+            hunk(
+                "Main's new paragraph,\non two lines.\n\n",
+                "",
+                "The PR's paragraph.\n\n"
+            )
+        );
+        assert_eq!(
+            resolve("README.md", &t).unwrap(),
+            "# R\n\nIntro.\n\nMain's new paragraph,\non two lines.\n\nThe PR's paragraph.\n\n## Next\n"
+        );
+        // blank lines before instead of after: the same
+        let t = format!("Intro.\n{}\nEnd.\n", hunk("\nA.\n", "", "\nB.\n"));
+        assert_eq!(
+            resolve("README.ru.md", &t).unwrap(),
+            "Intro.\n\nA.\n\nB.\n\nEnd.\n"
+        );
+        // the same paragraph on both sides: once
+        let t = format!("Intro.\n\n{}End.\n", hunk("Same.\n\n", "", "Same.\n\n"));
+        assert_eq!(
+            resolve("README.md", &t).unwrap(),
+            "Intro.\n\nSame.\n\nEnd.\n"
+        );
+    }
+
+    #[test]
+    fn readme_list_items_stay_one_list() {
+        let t = format!(
+            "Tools:\n\n- a\n{}- z\n",
+            hunk("- main tool\n", "", "- pr tool\n  more of it\n")
+        );
+        // a continuation line of an item is no item: not one list, refused
+        assert!(resolve("README.md", &t).is_err());
+        let t = format!(
+            "Tools:\n\n- a\n{}- z\n",
+            hunk("- main tool\n", "", "- pr tool\n")
+        );
+        assert_eq!(
+            resolve("README.md", &t).unwrap(),
+            "Tools:\n\n- a\n- main tool\n- pr tool\n- z\n"
+        );
+        let t = format!("| a | b |\n{}", hunk("| 1 | 2 |\n", "", "| 3 | 4 |\n"));
+        assert_eq!(
+            resolve("README.md", &t).unwrap(),
+            "| a | b |\n| 1 | 2 |\n| 3 | 4 |\n"
+        );
+    }
+
+    #[test]
+    fn what_is_a_list_item() {
+        for yes in ["- a", "* a", "+ a", "| x |", "1. a", "12) a", "  - nested"] {
+            assert!(item_line(yes), "{yes}");
+        }
+        for no in [
+            "plain", "-dash", "*bold*", "12", "1.5 kg", ") note", ". x", "",
+        ] {
+            assert!(!item_line(no), "{no}");
+        }
+    }
+
+    /// Not sure where the blocks end: stop, never spoil the README.
+    #[test]
+    fn readme_hunks_that_are_not_sure_stop() {
+        // lines added inside a paragraph
+        let t = format!(
+            "Start of a\n{}sentence.\n",
+            hunk("main words\n", "", "pr words\n")
+        );
+        let e = resolve("README.md", &t).unwrap_err();
+        assert!(e.contains("inside a paragraph"), "{e}");
+        // other blank lines on the two sides
+        let t = format!("Intro.\n\n{}End.\n", hunk("A.\n\n", "", "B.\n"));
+        assert!(resolve("README.md", &t)
+            .unwrap_err()
+            .contains("other blank lines"));
+        // a code fence left open
+        let t = format!("Intro.\n\n{}End.\n", hunk("```sh\nmake\n\n", "", "B.\n\n"));
+        assert!(resolve("README.md", &t).unwrap_err().contains("fence"));
+        // only blank lines on one side
+        let t = format!("Intro.\n{}End.\n", hunk("\n", "", "B.\n\n"));
+        assert!(resolve("README.md", &t).is_err());
+        // a changed line, as everywhere
+        let t = hunk("A.\n", "old\n", "B.\n");
+        assert!(resolve("README.md", &t).is_err());
     }
 
     #[test]

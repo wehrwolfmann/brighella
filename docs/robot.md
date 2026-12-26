@@ -1692,6 +1692,103 @@ host's screenshot after), `#TIMEOUT s`; files the guest posts to
 `$BRIGHELLA_CHANNEL/up/<name>` land in `DIR/up/`. `DIR/stop` ends it. For
 looking around in a guest and for what the robot cannot do yet.
 
+A reboot inside a scenario — image-based systems (rpm-ostree,
+transactional-update, ABRoot, NixOS) finish an install with «Reboot now»,
+and what was installed is only seen on the system that booted it:
+
+```toml
+[[step]]
+do = "reboot"
+label = "boot the new deployment"
+timeout = 300            # down and up again (default 300 s; ostree finalizes on the way down)
+```
+
+* only in a scenario with `[stand] vm` whose machine has a `disk` (a live
+  session forgets everything); never `optional`; with `--no-vm` the step
+  fails — nothing reboots on this machine;
+* the run's disk is then its own layer, `<vm>/brighella/run-disk.qcow2`
+  over the machine's disk (`qemu-img create -b`), instead of `-snapshot`:
+  what the guest wrote survives the boot, the machine's disk is still only
+  read, and the layer is deleted at the end;
+* the guest robot stops after the step (the window closed as at the end of
+  a run) and exits with code 7 and `out/reboot-after`; the host writes an
+  XDG autostart entry that fetches the agent again at the next login, asks
+  the guest for `systemctl reboot` (the session's user through logind,
+  else sudo), waits for QMP's `RESET` within the step's `timeout` (a hard
+  `system_reset` otherwise, `reboot-NN-stuck.png`), then for the desktop as
+  at the first boot (`setup` again; the terminal keys if the agent does not
+  come back by itself in 180 s) and requires a new
+  `/proc/sys/kernel/random/boot_id`;
+* the robot is delivered again and goes on at the next step
+  (`--vm-resume N`) with the window started anew; a package is not
+  installed again;
+* `report.txt` holds every boot under its own heading; the files of the
+  boots before — `boot1-report.txt`, `boot1-collected/`… — stay in `--out`;
+* a polkit window is still never answered — the machine's description lets
+  its test user through polkit (`setup` or the disk itself);
+* the reboot is a reset of the same qemu, so a `uefi = true` machine keeps
+  its run's copy of the variable store (`<vm>/brighella/ovmf-vars.fd`):
+  boot entries and variables written before the reboot are there after it;
+  the machine's own `ovmf-vars.fd` is still only read;
+* if the guest does not come back — no `RESET` and no answer to the hard
+  reset, no desktop or agent within `boot_seconds`, or the same boot id —
+  the run fails with that reason (`after the reboot at step N: …`) and the
+  reports of the boots before it.
+
+An image-based desktop switch and back (Bazzite KDE → GNOME → KDE): each
+half is a staged deployment checked on the system that booted it.
+
+```toml
+[stand]
+vm = "bazzite"
+vm_only = true
+
+[[step]]
+do = "guest_run"
+label = "stage GNOME"
+command = "rpm-ostree rebase --bypass-driver ostree-image-signed:docker://ghcr.io/ublue-os/bazzite-gnome:stable"
+timeout = 1800
+
+[[step]]
+do = "reboot"
+label = "boot into GNOME"
+timeout = 600
+
+[[step]]
+do = "guest_run"
+label = "GNOME runs on the booted deployment"
+command = "echo $XDG_CURRENT_DESKTOP; rpm-ostree status --booted | head -3"
+contains = ["GNOME", "bazzite-gnome"]
+
+[[step]]
+do = "guest_run"
+label = "stage KDE again"
+command = "rpm-ostree rebase --bypass-driver ostree-image-signed:docker://ghcr.io/ublue-os/bazzite:stable"
+timeout = 1800
+
+[[step]]
+do = "reboot"
+label = "back to KDE"
+timeout = 600
+
+[[step]]
+do = "guest_run"
+label = "KDE again"
+command = "echo $XDG_CURRENT_DESKTOP"
+contains = ["KDE"]
+```
+
+In a project's own scenario the switch is usually made through its window
+(press, choose, `wait` for «Reboot now») instead of `guest_run`; the steps
+after each `reboot` see the window started anew on the booted system. The
+machine's terminal keys may differ between the two desktops (GNOME has no
+Ctrl+Alt+T of its own): the agent comes back through its autostart entry,
+the keys are only the fallback.
+
+Checked on `~/VMs/steamos` (SteamOS 3.9, UEFI): the window, the reboot, the
+window again on the booted system — about 3.5 min in all (the reboot
+itself, down to a desktop with the agent back: about 90 s).
+
 `--no-vm` runs a `[stand] vm` scenario on this machine's stand (the AppImage
 or `--window` as usual); `--all` does that for every such scenario unless
 `--with-vm` is given — a whole run does not boot machines by itself.
@@ -3155,6 +3252,7 @@ and the file is one of these lists:
 | `CHANGELOG.md`, `docs/*.md` | any lines | the base branch's lines, then the PR's |
 | `src/lib.rs` | `pub mod NAME;` lines only | the run of `pub mod` lines sorted by name, no repeats |
 | `src/commands.rs` | rows `Command { name: "…", … },` only | the run of rows sorted by name, no repeats; one name with two different rows stops |
+| `README.md`, `README.*.md` | whole paragraphs or list items, at a block boundary | the base branch's block first; two runs of list items (or table rows) become one list, paragraphs stay one blank line apart; the same block on both sides once; lines inside a paragraph, other blank lines on the two sides or an open code fence stop |
 
 Anything else — another file, a changed line, code among the `pub mod`
 lines or the table rows, a side that deleted the file — aborts the rebase
