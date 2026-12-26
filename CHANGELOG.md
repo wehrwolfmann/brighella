@@ -36,6 +36,12 @@
     " ("); a failed spawn in `path-robust` and `tools-refresh` says on
     stderr when its log cannot be written either (found by `pre-review` on
     main).
+  - `tools-refresh`: a backup cut short by a full disk is removed (and said
+    so) instead of staying as a short `TOOL.before-DATE` that looked real
+    and pushed the next run to `-2` (found by `faults`, #65).
+  - `jar-info`: a jar found but not readable (cut short, not a zip) is exit
+    1, like a query that found none; it was 0 — a false "fine" for scripts
+    (found by `faults`, #65).
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its
   name (found by `path-robust`: 29 tests were red there). The fake tools of
   the tests take paths through `util::shell_quote` or as arguments of their

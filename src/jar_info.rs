@@ -1295,6 +1295,10 @@ pub fn main(args: &[String]) -> i32 {
             continue;
         }
         for own in hits {
+            // found but not readable (cut short, not a zip): no answer, not 0
+            if own.error.is_some() {
+                found_all = false;
+            }
             let a = answers
                 .get(&own.path)
                 .cloned()
@@ -2044,6 +2048,47 @@ echo "[$out]" > "$json"
         let failed = answers(Some(&bad), false, &paths, &root.join("scratch"));
         assert_eq!(summary_with(&ix, &failed), own);
         assert!(answered_by(&failed, Some(&bad)).contains("did not answer"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `faults` on #65: a jar cut short printed «not a readable jar … Could
+    /// not find EOCD» and exited 0, a false "fine" for scripts. Found but
+    /// unreadable is exit 1, like not found; a good jar stays 0.
+    #[test]
+    fn an_unreadable_jar_is_exit_1() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-tmp")
+            .join(format!("jar-info-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("jars")).unwrap();
+        let good = jar(&[("Main.class", class("Main", MIDLET, &[]))]);
+        std::fs::write(root.join("jars/good.jar"), &good).unwrap();
+        std::fs::write(root.join("jars/cut.jar"), &good[..good.len() / 2]).unwrap();
+        let cfg = root.join("jar-index.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "cache = {:?}\n[[root]]\npath = {:?}\n",
+                root.join("index.json").display().to_string(),
+                root.join("jars").display().to_string()
+            ),
+        )
+        .unwrap();
+        let run = |q: &str| {
+            let args: Vec<String> = [
+                "--config",
+                &cfg.display().to_string(),
+                "--no-arlecchino",
+                "--json",
+                q,
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            main(&args)
+        };
+        assert_eq!(run(&root.join("jars/good.jar").display().to_string()), 0);
+        assert_eq!(run(&root.join("jars/cut.jar").display().to_string()), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
