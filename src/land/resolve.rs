@@ -137,6 +137,7 @@ pub fn resolve(path: &str, text: &str) -> Result<String, String> {
     for line in text.split_inclusive('\n') {
         let bare = line.trim_end_matches(['\n', '\r']);
         match at {
+            // pre-review: allow guessed-parse — the prefix only opens the check: `delimiter` matches the whole line
             At::Out if bare.starts_with("<<<<<<<") => {
                 let n = bare.chars().take_while(|c| *c == '<').count();
                 let Some(label) = delimiter(bare, '<', n) else {
@@ -157,6 +158,7 @@ pub fn resolve(path: &str, text: &str) -> Result<String, String> {
                 base.clear();
                 theirs.clear();
             }
+            // pre-review: allow guessed-parse — outside a hunk any such line is ambiguous: a stop, no guess
             At::Out if bare.starts_with(">>>>>>>") || bare.starts_with("|||||||") => {
                 return ambiguous("a delimiter outside a hunk (a hunk ended early)")
             }
@@ -443,7 +445,7 @@ mod tests {
         let t = format!("Intro.\n{}End.\n", hunk("\n", "", "B.\n\n"));
         assert!(resolve("README.md", &t).is_err());
         // a changed line, as everywhere
-        let t = format!("{}", hunk("A.\n", "old\n", "B.\n"));
+        let t = hunk("A.\n", "old\n", "B.\n");
         assert!(resolve("README.md", &t).is_err());
     }
 

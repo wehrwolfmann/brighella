@@ -124,7 +124,7 @@ pub fn unquote(s: &str) -> Result<String, String> {
             Some(o) => out.push(o),
             None => return Err("a lone backslash at the end of a string".into()),
         }
-        bytes.extend_from_slice(out[before..].as_bytes());
+        bytes.extend_from_slice(&out.as_bytes()[before..]);
     }
     Ok(String::from_utf8(bytes).unwrap_or(out))
 }
