@@ -408,11 +408,11 @@ pub struct Stamp {
     pub hash: u64,
 }
 
-fn stamp(p: &Path) -> Option<Stamp> {
-    let bytes = fs::read(p).ok()?;
+fn stamp(p: &Path) -> Result<Stamp, String> {
+    let bytes = fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
-    Some(Stamp {
+    Ok(Stamp {
         len: bytes.len() as u64,
         hash: h.finish(),
     })
@@ -421,56 +421,65 @@ fn stamp(p: &Path) -> Option<Stamp> {
 /// Every file under `root` (or `root` itself if it is a file), keyed by its
 /// path relative to `root` ("" for a file); folders named `.git` are left
 /// out. Symlinks are taken as links (their target text), not followed.
-pub fn snapshot(root: &Path) -> BTreeMap<String, Stamp> {
+/// A path that is not there is an empty snapshot; a folder or file that is
+/// there but cannot be read is an error: a part left out silently would
+/// make a change under it look like none.
+pub fn snapshot(root: &Path) -> Result<BTreeMap<String, Stamp>, String> {
     let mut out = BTreeMap::new();
-    let Ok(meta) = fs::symlink_metadata(root) else {
-        return out;
+    let meta = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(format!("{}: {e}", root.display())),
     };
     if !meta.is_dir() {
-        if let Some(s) = stamp_any(root, &meta) {
+        if let Some(s) = stamp_any(root, &meta)? {
             out.insert(String::new(), s);
         }
-        return out;
+        return Ok(out);
     }
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
-        let Ok(rd) = fs::read_dir(root.join(&rel)) else {
-            continue;
-        };
-        for e in rd.flatten() {
+        let here = root.join(&rel);
+        let rd = fs::read_dir(&here)
+            .map_err(|e| format!("cannot read the folder {}: {e}", here.display()))?;
+        for e in rd {
+            let e = e.map_err(|e| format!("cannot read the folder {}: {e}", here.display()))?;
             // pre-review: allow name-collision — only skips `.git`; the key is the whole relative path
             let name = e.file_name();
             if name == ".git" {
                 continue;
             }
             let r = rel.join(&name);
-            let Ok(m) = e.path().symlink_metadata() else {
-                continue;
-            };
+            let m = e
+                .path()
+                .symlink_metadata()
+                .map_err(|x| format!("{}: {x}", e.path().display()))?;
             if m.is_dir() {
                 stack.push(r);
-            } else if let Some(s) = stamp_any(&e.path(), &m) {
+            } else if let Some(s) = stamp_any(&e.path(), &m)? {
                 out.insert(r.to_string_lossy().into_owned(), s);
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn stamp_any(p: &Path, m: &fs::Metadata) -> Option<Stamp> {
+/// A symlink by its target text, a file by its bytes; other kinds (a socket,
+/// a fifo) are not compared.
+fn stamp_any(p: &Path, m: &fs::Metadata) -> Result<Option<Stamp>, String> {
     if m.file_type().is_symlink() {
-        let t = fs::read_link(p).ok()?;
+        let t = fs::read_link(p).map_err(|e| format!("cannot read link {}: {e}", p.display()))?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         t.hash(&mut h);
-        return Some(Stamp {
+        return Ok(Some(Stamp {
             len: 0,
             hash: h.finish(),
-        });
+        }));
     }
     if m.is_file() {
-        return stamp(p);
+        return stamp(p).map(Some);
     }
-    None
+    Ok(None)
 }
 
 /// `HEAD` and `git status` of a checkout, or `None` if `dir` is none.
@@ -504,11 +513,11 @@ struct TreeState {
     git: Option<String>,
 }
 
-fn tree_state(p: &Path) -> TreeState {
-    TreeState {
-        files: snapshot(p),
+fn tree_state(p: &Path) -> Result<TreeState, String> {
+    Ok(TreeState {
+        files: snapshot(p)?,
         git: git_state(p),
-    }
+    })
 }
 
 /// The differences between two states of an `untouched` path, at most a few.
@@ -813,7 +822,7 @@ fn remove_tree(p: &Path) -> Result<(), String> {
     if fs::symlink_metadata(p).is_err() {
         return Ok(());
     }
-    let _ = Command::new("chmod").arg("-R").arg("u+w").arg(p).status();
+    let _ = Command::new("chmod").arg("-R").arg("u+rwX").arg(p).status();
     fs::remove_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
@@ -887,8 +896,22 @@ fn take_write(dir: &Path) -> Result<Vec<(PathBuf, u32)>, String> {
             continue;
         }
         if m.is_dir() {
-            if let Ok(rd) = fs::read_dir(&p) {
-                stack.extend(rd.flatten().map(|e| e.path()));
+            // Nothing is changed yet: a folder whose entries cannot be listed
+            // would keep its files writable and the fault would not be real.
+            let rd = fs::read_dir(&p).map_err(|e| {
+                format!(
+                    "read-only cannot be made: cannot read the folder {}: {e}",
+                    p.display()
+                )
+            })?;
+            for e in rd {
+                let e = e.map_err(|e| {
+                    format!(
+                        "read-only cannot be made: cannot read the folder {}: {e}",
+                        p.display()
+                    )
+                })?;
+                stack.push(e.path());
             }
         }
         saved.push((p, m.permissions().mode()));
@@ -1051,10 +1074,11 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
             {
                 return o.error(e);
             }
-            let data: u64 = snapshot(&keep)
-                .values()
-                .map(|s| s.len.div_ceil(4096) * 4096)
-                .sum();
+            let old = match snapshot(&keep) {
+                Ok(s) => s,
+                Err(e) => return o.error(e),
+            };
+            let data: u64 = old.values().map(|s| s.len.div_ceil(4096) * 4096).sum();
             let size_k = (data / 1024 + 64).max(64);
             let (u, g) = ids();
             argv_prefix = vec!["unshare".into(), "-rm".into(), "--".into()];
@@ -1126,8 +1150,14 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
 
     // Snapshots before.
     let targets: Vec<PathBuf> = f.targets.iter().map(|p| resolve(p, &dir)).collect();
-    let before: Vec<BTreeMap<String, Stamp>> = targets.iter().map(|t| snapshot(t)).collect();
-    let untouched_before: Vec<TreeState> = untouched.iter().map(|p| tree_state(p)).collect();
+    let before: Vec<BTreeMap<String, Stamp>> = match targets.iter().map(|t| snapshot(t)).collect() {
+        Ok(b) => b,
+        Err(e) => return o.error(format!("snapshot of the targets before the run: {e}")),
+    };
+    let untouched_before: Vec<TreeState> = match untouched.iter().map(|p| tree_state(p)).collect() {
+        Ok(b) => b,
+        Err(e) => return o.error(format!("snapshot of untouched before the run: {e}")),
+    };
 
     let mut argv = argv_prefix;
     argv.extend(f.cmd.iter().map(|a| subst(a, &vars)));
@@ -1154,6 +1184,28 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
     if ran.output.contains(DISK_FULL_FAILED) {
         return o.skip(last_line(&ran.output));
     }
+    // After a hang in disk-full the files went with the tmpfs: not read.
+    let after: Option<Vec<BTreeMap<String, Stamp>>> = if full.is_some() && ran.timed_out {
+        None
+    } else {
+        match targets
+            .iter()
+            .map(|t| snapshot(&view(t, full.as_ref())))
+            .collect()
+        {
+            Ok(a) => Some(a),
+            Err(e) => return o.error(format!("snapshot of the targets after the run: {e}")),
+        }
+    };
+    let untouched_after: Vec<TreeState> = match untouched.iter().map(|p| tree_state(p)).collect() {
+        Ok(a) => a,
+        Err(e) => return o.error(format!("snapshot of untouched after the run: {e}")),
+    };
+    let diffs = untouched
+        .iter()
+        .zip(untouched_before.iter().zip(untouched_after))
+        .map(|(p, (b, a))| (p.clone(), tree_diff(b, &a)))
+        .collect();
     judge(
         f,
         o,
@@ -1161,16 +1213,9 @@ fn run_fault(f: &Fault, cx: &Ctx) -> Outcome {
         cx.pattern,
         &dir,
         &targets,
-        &before,
+        (&before, after.as_deref()),
         full.as_ref(),
-        {
-            let after: Vec<TreeState> = untouched.iter().map(|p| tree_state(p)).collect();
-            untouched
-                .iter()
-                .zip(untouched_before.iter().zip(after))
-                .map(|(p, (b, a))| (p.clone(), tree_diff(b, &a)))
-                .collect()
-        },
+        diffs,
     )
 }
 
@@ -1200,7 +1245,10 @@ fn judge(
     pattern: &Regex,
     dir: &Path,
     targets: &[PathBuf],
-    before: &[BTreeMap<String, Stamp>],
+    (before, after): (
+        &[BTreeMap<String, Stamp>],
+        Option<&[BTreeMap<String, Stamp>]>,
+    ),
     full: Option<&(PathBuf, PathBuf)>,
     untouched: Vec<(PathBuf, Vec<String>)>,
 ) -> Outcome {
@@ -1290,14 +1338,15 @@ fn judge(
         }
     }
     // The data. After a hang in disk-full the files went with the tmpfs.
-    let gone = full.is_some() && ran.timed_out;
-    if gone {
-        o.notes
-            .push("the full folder went away with the killed run: data not checked".into());
-    } else {
-        for (t, b) in targets.iter().zip(before) {
-            let after = snapshot(&view(t, full));
-            check_target(f, &mut o, dir, t, full, b, &after);
+    match after {
+        None => {
+            o.notes
+                .push("the full folder went away with the killed run: data not checked".into());
+        }
+        Some(after) => {
+            for ((t, b), a) in targets.iter().zip(before).zip(after) {
+                check_target(f, &mut o, dir, t, full, b, a);
+            }
         }
     }
     for (p, diffs) in untouched {

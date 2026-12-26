@@ -440,16 +440,19 @@ fn an_untouched_checkout_counts_files_head_and_status() {
     fs::write(repo.join("a"), "a").unwrap();
     git(&["add", "a"]);
     git(&["commit", "-qm", "a"]);
-    let before = tree_state(&repo);
+    let before = tree_state(&repo).unwrap();
     assert!(before.git.as_ref().unwrap().starts_with("HEAD "));
-    assert_eq!(tree_diff(&before, &tree_state(&repo)), Vec::<String>::new());
+    assert_eq!(
+        tree_diff(&before, &tree_state(&repo).unwrap()),
+        Vec::<String>::new()
+    );
     fs::write(repo.join("b"), "b").unwrap();
-    let diff = tree_diff(&before, &tree_state(&repo));
+    let diff = tree_diff(&before, &tree_state(&repo).unwrap());
     assert!(diff.contains(&"b added".to_string()), "{diff:?}");
     assert!(diff.contains(&"HEAD or git status changed".to_string()));
     fs::remove_file(repo.join("b")).unwrap();
     git(&["commit", "-q", "--allow-empty", "-m", "b"]);
-    let diff = tree_diff(&before, &tree_state(&repo));
+    let diff = tree_diff(&before, &tree_state(&repo).unwrap());
     assert_eq!(diff, ["HEAD or git status changed"]);
 }
 
@@ -461,10 +464,13 @@ fn a_snapshot_skips_git_and_keeps_links_as_links() {
     fs::create_dir_all(d.join("s")).unwrap();
     fs::write(d.join("s/f"), "f").unwrap();
     std::os::unix::fs::symlink("s/f", d.join("l")).unwrap();
-    let s = snapshot(&d);
+    let s = snapshot(&d).unwrap();
     assert_eq!(s.keys().collect::<Vec<_>>(), ["l", "s/f"]);
-    assert_eq!(snapshot(&d.join("s/f")).keys().collect::<Vec<_>>(), [""]);
-    assert!(snapshot(&d.join("none")).is_empty());
+    assert_eq!(
+        snapshot(&d.join("s/f")).unwrap().keys().collect::<Vec<_>>(),
+        [""]
+    );
+    assert!(snapshot(&d.join("none")).unwrap().is_empty());
 }
 
 // ------------------------------------------------------------ the method
@@ -716,4 +722,65 @@ fn a_long_last_line_with_the_error_at_its_end_is_honest() {
         return;
     }
     assert_eq!(o.verdict, Verdict::Honest, "{o:#?}");
+}
+
+/// A folder that can be entered but not listed (0311), with a writable file
+/// in it; its mode is given back when the test is done.
+fn locked_folder(d: &Path) -> PathBuf {
+    let l = d.join("t/locked");
+    fs::create_dir_all(&l).unwrap();
+    fs::write(l.join("f"), "old").unwrap();
+    fs::set_permissions(&l, fs::Permissions::from_mode(0o311)).unwrap();
+    l
+}
+
+#[test]
+fn a_folder_that_cannot_be_listed_fails_the_snapshot_not_hides_a_change() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root lists any folder
+    }
+    let d = scratch("unlisted");
+    let l = locked_folder(&d);
+    assert!(snapshot(&d.join("t"))
+        .unwrap_err()
+        .contains("cannot read the folder"));
+    fs::create_dir_all(d.join("ro")).unwrap();
+    let f = fault(
+        "unlisted",
+        "read-only",
+        "echo new > t/locked/f; echo 'error: x' >&2; exit 1",
+        &d,
+        "target_dir = \"ro\"\ntargets = [\"t\"]",
+    );
+    let o = run_one(&f, &d);
+    fs::set_permissions(&l, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(o.verdict, Verdict::Error, "{o:#?}");
+    assert!(o.reason.unwrap().contains("cannot read the folder"));
+    // Nothing ran: the file under the folder is as it was.
+    assert_eq!(fs::read_to_string(l.join("f")).unwrap(), "old");
+}
+
+#[test]
+fn read_only_over_a_folder_that_cannot_be_listed_is_refused() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let d = scratch("ro-unlisted");
+    let l = locked_folder(&d);
+    fs::write(d.join("t/top"), "top").unwrap();
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let (t0, top0) = (mode(&d.join("t")), mode(&d.join("t/top")));
+    let f = fault(
+        "ro-unlisted",
+        "read-only",
+        "echo new > t/locked/f && echo saved",
+        &d,
+        "target_dir = \"t\"",
+    );
+    let o = run_one(&f, &d);
+    fs::set_permissions(&l, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(o.verdict, Verdict::Error, "{o:#?}");
+    assert!(o.reason.unwrap().contains("read-only cannot be made"));
+    assert_eq!((mode(&d.join("t")), mode(&d.join("t/top"))), (t0, top0));
+    assert_eq!(fs::read_to_string(l.join("f")).unwrap(), "old");
 }
