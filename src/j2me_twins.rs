@@ -938,9 +938,24 @@ pub(crate) fn run(s: &Suite, r: &Runner, dir: &Path, vars: &BTreeMap<&str, Strin
         return vec![("sources".into(), "FAILED".into(), "no source found".into())];
     }
     let mut units = BTreeMap::new();
+    let mut lines: Vec<Line> = Vec::new();
     for p in &sources {
-        if let Some(u) = parse_twin(&std::fs::read_to_string(p).unwrap_or_default()).unit {
-            units.insert(u, p.clone());
+        match std::fs::read_to_string(p) {
+            Ok(text) => {
+                if let Some(u) = parse_twin(&text).unit {
+                    units.insert(u, p.clone());
+                }
+            }
+            // An unreadable source is not an empty one: if it is a unit, the
+            // programs that use it are compiled without it.
+            Err(e) => lines.push((
+                "units".into(),
+                "FAILED".into(),
+                format!(
+                    "{}: {e} — if it is a unit, the programs that use it are compiled without it",
+                    p.display()
+                ),
+            )),
         }
     }
     let ctx = Ctx {
@@ -952,7 +967,6 @@ pub(crate) fn run(s: &Suite, r: &Runner, dir: &Path, vars: &BTreeMap<&str, Strin
         libs: path_of(s.libs.as_deref().unwrap_or(""), vars),
         units,
     };
-    let mut lines = Vec::new();
     let mut first: Option<Passed> = None;
     let mut keys = BTreeSet::new();
     for src in &sources {
@@ -1340,6 +1354,25 @@ mod tests {
             .find(|l| l.0.starts_with(what))
             .unwrap_or_else(|| panic!("no {what} in {lines:?}"))
             .1
+    }
+
+    #[test]
+    fn an_unreadable_source_is_not_an_empty_unit() {
+        let f = fake("unreadable", false);
+        f.src(
+            "a_good.pas",
+            "program a;\n{ expect: version 3.x }\nbegin end.\n",
+        );
+        // not UTF-8: it cannot be read as text
+        std::fs::write(f.root.join("src/u_lib.pas"), b"unit u;\n\xff\xfe\n").unwrap();
+        let lines = f.run();
+        let u = lines
+            .iter()
+            .find(|l| l.0 == "units")
+            .unwrap_or_else(|| panic!("no units line in {lines:?}"));
+        assert_eq!(u.1, "FAILED", "{lines:?}");
+        assert!(u.2.contains("u_lib.pas"), "{}", u.2);
+        let _ = std::fs::remove_dir_all(&f.root);
     }
 
     #[test]

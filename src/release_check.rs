@@ -284,6 +284,30 @@ fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// The branch checked out in `repo`: Ok(None) — a detached HEAD
+/// (`symbolic-ref -q` exits 1 and says nothing); Err — git failed, which is
+/// not a detached HEAD.
+fn current_branch(repo: &Path) -> Result<Option<String>, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["symbolic-ref", "--short", "-q", "HEAD"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    match out.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )),
+        Some(1) if err.trim().is_empty() => Ok(None),
+        _ => Err(format!(
+            "git symbolic-ref HEAD: {}",
+            err.lines().last().unwrap_or("failed").trim()
+        )),
+    }
+}
+
 /// Whether `pattern` (with `*` for any run of characters) matches `name`.
 pub fn glob(pattern: &str, name: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();
@@ -416,18 +440,14 @@ pub fn check_tree(p: &Plan) -> Row {
             }
         }
     }
-    let current = git(r, &["symbolic-ref", "--short", "-q", "HEAD"]).unwrap_or_default();
-    match &p.branch {
-        Some(b) if current != *b => problems.push(format!(
+    match (&p.branch, current_branch(r)) {
+        (None, _) => {}
+        (Some(_), Err(e)) => problems.push(e),
+        (Some(b), Ok(Some(current))) if current == *b => fine.push(format!("on {b}")),
+        (Some(b), Ok(current)) => problems.push(format!(
             "on {}, not {b}",
-            if current.is_empty() {
-                "a detached HEAD"
-            } else {
-                &current
-            }
+            current.as_deref().unwrap_or("a detached HEAD")
         )),
-        Some(b) => fine.push(format!("on {b}")),
-        None => {}
     }
     match git(r, &["status", "--porcelain=v1", "--untracked-files=normal"]) {
         Err(e) => problems.push(e),
@@ -1871,6 +1891,30 @@ mod tests {
             repo.join("../logs").display()
         );
         Plan::new(parse_config(&text).unwrap(), None, false)
+    }
+
+    #[test]
+    fn a_failing_git_is_not_a_detached_head() {
+        let d = scratch("head");
+        let repo = d.join("repo");
+        sh(&d, "git init -q -b main repo");
+        sh(&repo, "echo a > a && git add a && git commit -qm a");
+        sh(&repo, "git checkout -q --detach");
+        let r = check_tree(&plan_for(&repo, ""));
+        assert!(
+            r.detail.contains("on a detached HEAD, not main"),
+            "{}",
+            r.detail
+        );
+        // a `.git` that points nowhere: git fails, it is no detached HEAD
+        let broken = d.join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join(".git"), "gitdir: ../no-such-dir\n").unwrap();
+        let r = check_tree(&plan_for(&broken, ""));
+        assert_eq!(r.status, Status::Failed);
+        assert!(r.detail.contains("git symbolic-ref HEAD:"), "{}", r.detail);
+        assert!(!r.detail.contains("detached"), "{}", r.detail);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -95,6 +95,8 @@ values and their parts), the thread itself, and the `facts` files.
   question keeps.
 - **promise-done** — the draft promises something a commit already does:
   say it is done (and push it, if the commit is local).
+- **promise-unknown** — git failed while reading the commits: whether the
+  promise is kept is unknown (a failure is not "open").
 - **branch** — a code span that names a branch (`fix/…`, `feat/…`,
   `steps/…`) that does not exist, or exists only locally: people cannot see
   it.

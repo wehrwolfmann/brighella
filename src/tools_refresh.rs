@@ -227,21 +227,34 @@ fn describe(s: &Standing) -> String {
     }
 }
 
-/// Does the tool need its build run? Err — why not (for the report).
-fn needs_build(t: &Tool, source: &Path) -> Result<(), String> {
+/// Does the tool need its build run? Ok(Some(note)) — build, and say why it
+/// could not be told (a time that could not be read is not "up to date");
+/// Err — why not (for the report).
+fn needs_build(t: &Tool, source: &Path) -> Result<Option<String>, String> {
     if t.fresh.as_deref() != Some("midp-rt") {
-        return Ok(());
+        return Ok(None);
     }
     let built = source.join(&t.built);
-    let Ok(at) = std::fs::metadata(&built).and_then(|m| m.modified()) else {
-        return Ok(());
+    let at = match std::fs::metadata(&built).and_then(|m| m.modified()) {
+        Ok(at) => at,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Ok(Some(format!(
+                "the time of {} could not be read ({e}): built to be sure",
+                built.display()
+            )))
+        }
     };
     match newest_midp_rt_input(source) {
-        Some(src) if src > at => Ok(()),
-        _ => Err(format!(
+        Some(src) if src > at => Ok(None),
+        Some(_) => Err(format!(
             "{} is not older than its sources: no build",
             built.display()
         )),
+        None => Ok(Some(format!(
+            "no source of {} could be read to compare times: built to be sure",
+            built.display()
+        ))),
     }
 }
 
@@ -410,8 +423,14 @@ pub fn refresh(cfg: &Config, dry_run: bool, date: &str, say: &mut dyn FnMut(Stri
     say(format!("source  {}  HEAD {head}", source.display()));
     let head_time =
         git(&source, &["log", "-1", "--format=%ct"]).and_then(|t| t.parse::<u64>().ok());
-    let dirty =
-        git(&source, &["status", "--porcelain", "--untracked-files=no"]).unwrap_or_default();
+    // A `git status` that fails is not a clean tree: no verdict.
+    let Some(dirty) = git(&source, &["status", "--porcelain", "--untracked-files=no"]) else {
+        say(format!(
+            "NO VERDICT  `git status` failed in {}: whether the source has uncommitted changes is unknown",
+            source.display()
+        ));
+        return 1;
+    };
     if !dirty.is_empty() {
         let files: Vec<&str> = dirty.lines().take(5).collect();
         if cfg.require_clean {
@@ -442,15 +461,19 @@ pub fn refresh(cfg: &Config, dry_run: bool, date: &str, say: &mut dyn FnMut(Stri
     // 1. builds
     for t in &cfg.tools {
         let cmd = format!("{heavy}{}", t.build.join(" "));
-        match needs_build(t, &source) {
+        let need = needs_build(t, &source);
+        if let Ok(Some(note)) = &need {
+            say(format!("note    {}: {note}", t.name));
+        }
+        match need {
             Err(why) => say(format!("build   {}: {why}", t.name)),
-            Ok(()) if dry_run => say(format!(
+            Ok(_) if dry_run => say(format!(
                 "build   {}: would run `{cmd}` in {}{}",
                 t.name,
                 source.display(),
                 behind_head(&source.join(&t.built), head_time)
             )),
-            Ok(()) => {
+            Ok(_) => {
                 let log = logs.join(format!("build-{}.log", t.name));
                 say(format!("build   {}: `{cmd}` → {}", t.name, log.display()));
                 let code = run_logged(&cfg.heavy, &t.build, &source, &log);
@@ -992,6 +1015,46 @@ mod tests {
         assert_eq!(read(&f.dest), "v1\n");
         assert!(!f.calls.exists());
         assert!(!f.root.join("logs").exists());
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn a_failing_git_status_is_not_a_clean_source() {
+        let f = fixture("status-fails");
+        // `git log` still reads the commits, `git status` cannot read the index
+        std::fs::write(f.src.join(".git/index"), "not an index\n").unwrap();
+        let (code, out) = go(&config(&f), false);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("NO VERDICT  `git status` failed"), "{out}");
+        assert_eq!(read(&f.dest), "v1\n");
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn an_unreadable_midp_rt_time_is_built_and_said() {
+        let f = fixture("midp-unreadable");
+        let rt = f.src.join("midp-rt");
+        std::fs::create_dir_all(&rt).unwrap();
+        // `build` a file: the time of `build/midp-rt.jar` cannot be read (not NotFound)
+        std::fs::write(rt.join("build"), "").unwrap();
+        std::fs::write(rt.join("build.sh"), "#!/bin/sh\n").unwrap();
+        let t = Tool {
+            name: "midp-rt".into(),
+            build: vec!["false".into()],
+            built: "midp-rt/build/midp-rt.jar".into(),
+            install: vec!["x".into()],
+            mode: Some("644".into()),
+            fresh: Some("midp-rt".into()),
+        };
+        let note = needs_build(&t, &f.src).unwrap().unwrap();
+        assert!(note.contains("could not be read"), "{note}");
+        // a build there, but no source to compare with: built, and said
+        std::fs::remove_file(rt.join("build")).unwrap();
+        std::fs::remove_file(rt.join("build.sh")).unwrap();
+        std::fs::create_dir_all(rt.join("build")).unwrap();
+        std::fs::write(rt.join("build/midp-rt.jar"), "jar\n").unwrap();
+        let note = needs_build(&t, &f.src).unwrap().unwrap();
+        assert!(note.contains("no source"), "{note}");
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
