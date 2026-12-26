@@ -34,6 +34,10 @@ pub const COUNT_PLACEHOLDER: &str = "{count}";
 /// How long the command of `count_from = { command = […] }` may run.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The most output a `count_from.command` may print: beyond it the count is
+/// an error, not a count of a cut text (and the robot's memory is safe).
+pub const COMMAND_OUTPUT_LIMIT: usize = 16 << 20;
+
 /// `count_from = { … }` of a step as written.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -203,13 +207,18 @@ pub fn glob_paths(pattern: &str, home: &str) -> Vec<PathBuf> {
 
 /// Runs `argv` without a shell, at most [`COMMAND_TIMEOUT`]; its output.
 fn command_output(argv: &[String]) -> Result<String, String> {
-    command_output_within(argv, COMMAND_TIMEOUT)
+    command_output_within(argv, COMMAND_TIMEOUT, COMMAND_OUTPUT_LIMIT)
 }
 
 /// [`command_output`] with its own time limit. The output is read while
 /// the command runs: a pipe holds some 64 KiB, and a command that prints
-/// more would block on its write until the time ran out.
-fn command_output_within(argv: &[String], timeout: Duration) -> Result<String, String> {
+/// more would block on its write until the time ran out. More than `limit`
+/// bytes is an error.
+fn command_output_within(
+    argv: &[String],
+    timeout: Duration,
+    limit: usize,
+) -> Result<String, String> {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
     let mut child = Command::new(&argv[0])
@@ -219,15 +228,16 @@ fn command_output_within(argv: &[String], timeout: Duration) -> Result<String, S
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("{}: {e}", argv[0]))?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    if let Some(mut so) = child.stdout.take() {
+    let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
+    if let Some(so) = child.stdout.take() {
         std::thread::spawn(move || {
+            // One byte over the limit tells that there is more.
             let mut bytes = Vec::new();
-            let _ = so.read_to_end(&mut bytes);
-            let _ = tx.send(bytes);
+            let _ = so.take(limit as u64 + 1).read_to_end(&mut bytes);
+            let _ = tx.send((bytes.len() <= limit).then_some(bytes));
         });
     } else {
-        let _ = tx.send(Vec::new());
+        let _ = tx.send(Some(Vec::new()));
     }
     let start = Instant::now();
     let too_long = |argv: &[String]| {
@@ -237,7 +247,20 @@ fn command_output_within(argv: &[String], timeout: Duration) -> Result<String, S
             timeout.as_secs_f32()
         )
     };
+    let too_much = |argv: &[String]| format!("{}: printed more than {limit} bytes", argv[0]);
+    let mut got: Option<Vec<u8>> = None;
     let status = loop {
+        if got.is_none() {
+            match rx.try_recv() {
+                Ok(Some(b)) => got = Some(b),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(too_much(argv));
+                }
+                Err(_) => {}
+            }
+        }
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if start.elapsed() > timeout => {
@@ -254,9 +277,13 @@ fn command_output_within(argv: &[String], timeout: Duration) -> Result<String, S
     }
     // A child the command left behind may hold the pipe open: the output
     // ends with it, within the same time limit.
-    let bytes = rx
-        .recv_timeout(timeout.saturating_sub(start.elapsed()))
-        .map_err(|_| too_long(argv))?;
+    let bytes = match got {
+        Some(b) => b,
+        None => rx
+            .recv_timeout(timeout.saturating_sub(start.elapsed()))
+            .map_err(|_| too_long(argv))?
+            .ok_or_else(|| too_much(argv))?,
+    };
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -1286,11 +1313,16 @@ startup movie: something else in 99 s
             "-c".into(),
             "head -c 2000000 /dev/zero | tr '\\0' 'x'; echo; echo total 7".into(),
         ];
-        let out = command_output_within(&argv, Duration::from_secs(5)).unwrap();
+        let out =
+            command_output_within(&argv, Duration::from_secs(5), COMMAND_OUTPUT_LIMIT).unwrap();
         assert!(out.len() > 2_000_000, "{}", out.len());
         assert!(out.ends_with("total 7\n"));
         let slow: Vec<String> = vec!["sleep".into(), "10".into()];
-        let err = command_output_within(&slow, Duration::from_millis(300)).unwrap_err();
+        let err = command_output_within(&slow, Duration::from_millis(300), COMMAND_OUTPUT_LIMIT)
+            .unwrap_err();
         assert!(err.contains("still running"), "{err}");
+        // More than the limit is an error, not a count of a cut text.
+        let err = command_output_within(&argv, Duration::from_secs(5), 1_000_000).unwrap_err();
+        assert!(err.contains("more than 1000000 bytes"), "{err}");
     }
 }

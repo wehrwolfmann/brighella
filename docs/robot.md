@@ -974,7 +974,7 @@ in `name`, `contains`, `words` and the label (`wait`, `assert`, `log`):
 * `files` instead of `file` — the number of files a path with `*` matches
   (their names filtered by `pattern`, if given); none at all is 0;
 * `command = ["prog", "arg", …]` instead of `file` — a program run without a
-  shell (30 s at most, it must exit 0); its output is counted with `pattern`,
+  shell (30 s and 16 MiB of output at most, it must exit 0); its output is counted with `pattern`,
   or without one its first whole number is the count;
 * `plus` — the constant part (what the program brings itself), may be
   negative;
