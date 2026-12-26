@@ -167,6 +167,8 @@ pub struct Report {
     /// Our last answer (UTC), the start of "since".
     pub since: Option<String>,
     pub commits: Vec<CommitRef>,
+    /// Commits since our last answer that the list leaves out.
+    pub commits_omitted: usize,
     pub branches: Vec<String>,
     pub pulls: Vec<String>,
     /// `main is N ahead of origin/main` and the like.
@@ -1113,7 +1115,12 @@ impl Git {
                 .map(|o| !o.trim().is_empty())
                 .unwrap_or(false)
         };
-        if has(&format!("refs/remotes/origin/{name}")) {
+        // Any remote: a branch pushed to a fork is published too.
+        let on_remote = self
+            .run(&["for-each-ref", "--format=%(refname)", "refs/remotes/"])
+            .map(|o| o.lines().any(|r| r.splitn(4, '/').nth(3) == Some(name)))
+            .unwrap_or(false);
+        if on_remote {
             Some("remote")
         } else if has(&format!("refs/heads/{name}")) {
             Some("local")
@@ -1410,7 +1417,7 @@ pub fn collect(g: &Gh, inp: &Inputs) -> Result<Report, String> {
             .filter(|m| m.kind != "exit-code")
             .map(|m| m.term.to_lowercase())
             .collect();
-        for (h, d, s, b) in gi.log_since(&since).into_iter().take(LIST_MAX) {
+        for (h, d, s, b) in gi.log_since(&since) {
             let msg = format!("{s}\n{b}").to_lowercase();
             r.commits.push(CommitRef {
                 pushed: gi.pushed(&h),
@@ -1420,7 +1427,11 @@ pub fn collect(g: &Gh, inp: &Inputs) -> Result<Report, String> {
                 subject: s,
             });
         }
+        // Related ones first, then cut: an old commit about the question
+        // stays, and the report says how many were left out.
         r.commits.sort_by_key(|c| !c.related);
+        r.commits_omitted = r.commits.len().saturating_sub(LIST_MAX);
+        r.commits.truncate(LIST_MAX);
         r.branches = gi.branches_since(&since);
         r.unpushed = gi.unpushed();
     }
@@ -1774,6 +1785,12 @@ pub fn render(r: &Report) -> String {
             c.date.get(..10).unwrap_or(&c.date),
             c.subject,
             if c.pushed { "" } else { " (not pushed)" }
+        ));
+    }
+    if r.commits_omitted > 0 {
+        o.push_str(&format!(
+            "- … {} more commits since then not shown (related ones are listed first)\n",
+            r.commits_omitted
         ));
     }
     for b in &r.branches {
@@ -2385,6 +2402,37 @@ mod tests {
         assert!(w("number", "12/4/3/56").is_none() && w("stale", "12/4/3/56").is_none());
         assert!(w("number", "12/4/3/5").is_none());
         assert_eq!(d.warnings.len(), 3, "{:?}", d.warnings);
+    }
+
+    #[test]
+    fn a_capped_commit_list_says_so() {
+        let r = Report {
+            commits_omitted: 5,
+            ..Report::default()
+        };
+        assert!(render(&r).contains("5 more commits since then not shown"));
+        assert!(!render(&Report::default()).contains("more commits"));
+    }
+
+    #[test]
+    fn a_branch_on_any_remote_is_published() {
+        let f = Fake::new("remotes");
+        let git = f.repo();
+        let upd = |r: &str| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&git.dir)
+                .args(["update-ref", r, "HEAD"])
+                .status()
+                .unwrap()
+                .success());
+        };
+        upd("refs/remotes/fork/fix/on-fork");
+        upd("refs/heads/only-here");
+        assert_eq!(git.branch("fix/on-fork"), Some("remote"));
+        assert_eq!(git.branch("only-here"), Some("local"));
+        assert_eq!(git.branch("on-fork"), None, "a suffix is not the name");
+        assert_eq!(git.branch("nowhere"), None);
     }
 
     #[test]
