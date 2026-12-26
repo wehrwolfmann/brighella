@@ -254,3 +254,38 @@ fn arguments() {
     assert_eq!(a(&["--what"]), 2);
     assert_eq!(a(&["--help"]), 0);
 }
+
+#[test]
+fn the_notes_codex_learn_proposed_have_kinds_now() {
+    assert_eq!(
+        kind_of("Unwrap library labels before checking vendor sends", ""),
+        Some("wrapped-label")
+    );
+    assert_eq!(
+        kind_of("Match wrapped location APIs when deriving permissions", ""),
+        Some("wrapped-label")
+    );
+    assert_eq!(
+        kind_of("Forward the caller's environment to systemd-run", ""),
+        Some("systemd-service")
+    );
+    assert_eq!(
+        kind_of("Stop the systemd unit when timing out", ""),
+        Some("systemd-service")
+    );
+    assert_eq!(
+        kind_of("Reject out-of-range timeout values", ""),
+        Some("non-finite")
+    );
+    assert_eq!(
+        kind_of(
+            "Read timings from the target directory Cargo actually used",
+            ""
+        ),
+        Some("cargo-guess")
+    );
+    assert_eq!(
+        kind_of("Count only active default-feature users", ""),
+        Some("cargo-guess")
+    );
+}
