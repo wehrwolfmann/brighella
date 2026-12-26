@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `jar-info --risk` marks a call made in a loop (between a backward jump
+  of its method and the jump's target) `[in a loop]`, and an SMS sent in a
+  loop says so in the summary (`sends SMS to 1 number (1234) in a loop`):
+  the old paid-SMS trojans send the same message again and again. It also
+  lists the manifest's `MIDlet-Permissions` (and `-Opt`) and the MIDP 2.0
+  permissions the calls need that the manifest does not ask for
+  (`javax.wireless.messaging.sms.send` of a program that sends SMS, the
+  `Connector` permission of a constant `http://`, `socket://` ... address,
+  the location); not judged for MIDP 1.0 or a jar without a manifest. JSON:
+  `in_loop`, `permissions`, `undeclared`. Tests on synthetic class files.
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its
   name (found by `path-robust`: 29 tests were red there). The fake tools of
   the tests take paths through `util::shell_quote` or as arguments of their

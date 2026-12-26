@@ -30,6 +30,12 @@
 //! `+7…`) that no site pushes are listed too, as are manifest attributes
 //! that look like an SMS number (`SMS-Number: 1171`): many paid-SMS
 //! "unlocks" read their number with `getAppProperty`.
+//!
+//! A call inside a loop of its method (between a backward jump and its
+//! target) is marked: an SMS sent in a loop is sent again and again. The
+//! manifest's `MIDlet-Permissions` are set against what the calls need: a
+//! MIDP 2.0 suite that sends SMS without asking for
+//! `javax.wireless.messaging.sms.send` says nothing of what it does.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -82,6 +88,10 @@ pub struct Site {
     pub prefixes: Vec<String>,
     /// Other constant strings pushed before an SMS call: its text.
     pub texts: Vec<String>,
+    /// A call inside a loop of its method (between a backward jump and its
+    /// target): it may run many times in a row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub in_loop: bool,
     /// The calling method: class, name, descriptor.
     #[serde(skip)]
     key: (String, String, String),
@@ -103,6 +113,15 @@ pub struct Risk {
     pub loose: Vec<Loose>,
     /// Manifest attributes that look like an SMS number or a call.
     pub manifest: Vec<String>,
+    /// The permissions the manifest asks for (`MIDlet-Permissions` and
+    /// `MIDlet-Permissions-Opt`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
+    /// The MIDP 2.0 permissions the program's calls need that the manifest
+    /// does not ask for: `javax.wireless.messaging.sms.send` of a program
+    /// that sends SMS and says nothing about it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub undeclared: Vec<String>,
     /// SMS numbers, as written (without `sms://`).
     pub sms_numbers: Vec<String>,
     /// URLs opened or passed to the browser.
@@ -448,9 +467,86 @@ pub fn analyse(bytes: &[u8], pascal: bool) -> Risk {
         }
     }
     let mut r = from_classes(&classes, pascal);
-    r.manifest = manifest_hints(&crate::j2me::parse_manifest(&manifest));
+    let m = crate::j2me::parse_manifest(&manifest);
+    r.manifest = manifest_hints(&m);
+    r.permissions = declared_permissions(&m);
+    // MIDP 1.0 has no permissions to ask for, and a jar without a manifest
+    // is no MIDlet suite to judge
+    let midp1 = m
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("MicroEdition-Profile"))
+        .is_some_and(|(_, v)| !v.contains("MIDP-2") && !v.contains("MIDP-3"));
+    if !m.is_empty() && !midp1 {
+        r.undeclared = needed_permissions(&r)
+            .into_iter()
+            .filter(|p| !r.permissions.contains(p))
+            .collect();
+    }
     r.summary = summary(&r);
     r
+}
+
+/// The permissions a manifest asks for: `MIDlet-Permissions` and
+/// `MIDlet-Permissions-Opt`, comma-separated.
+pub fn declared_permissions(m: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (k, v) in m {
+        if k.eq_ignore_ascii_case("MIDlet-Permissions")
+            || k.eq_ignore_ascii_case("MIDlet-Permissions-Opt")
+        {
+            for p in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                if !out.iter().any(|o| o == p) {
+                    out.push(p.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The MIDP 2.0 permissions the program's sites need, as far as their API
+/// and constant addresses tell: sending SMS or MMS, opening a connection of
+/// a known scheme, asking for the location. The vendors' own SMS and call
+/// classes (Siemens, Samsung) have no MIDP permission and need none here.
+pub fn needed_permissions(r: &Risk) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |p: &str| {
+        if !out.iter().any(|o| o == p) {
+            out.push(p.to_string());
+        }
+    };
+    for s in r.sites.iter().filter(|s| !s.runtime) {
+        let addrs = || s.addresses.iter().chain(&s.prefixes);
+        match s.category {
+            Category::Sms => {
+                if s.api.starts_with("Siemens ") || s.api.starts_with("Samsung ") {
+                    continue;
+                }
+                let mms = s.api.contains("MMS")
+                    || addrs().any(|a| a.trim().to_ascii_lowercase().starts_with("mms://"));
+                add(if mms {
+                    "javax.wireless.messaging.mms.send"
+                } else {
+                    "javax.wireless.messaging.sms.send"
+                });
+            }
+            Category::Network => {
+                for a in addrs() {
+                    let l = a.trim().to_ascii_lowercase();
+                    for scheme in ["http", "https", "socket", "ssl", "datagram"] {
+                        if l.starts_with(&format!("{scheme}://")) {
+                            add(&format!("javax.microedition.io.Connector.{scheme}"));
+                        }
+                    }
+                }
+            }
+            Category::Personal if s.api == "Location" => {
+                add("javax.microedition.location.Location");
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Manifest attributes that look like an SMS number or a call: a name with
@@ -684,9 +780,11 @@ fn scan(
                         addresses: Vec::new(),
                         prefixes: Vec::new(),
                         texts: Vec::new(),
+                        in_loop: false,
                         key: (c.name.clone(), m.name.clone(), m.desc.clone()),
                         kind,
                     });
+                site.in_loop |= m.loops.iter().any(|&(a, b)| (a..=b).contains(&k));
                 for a in addresses {
                     if !site.addresses.contains(&a) {
                         site.addresses.push(a);
@@ -738,7 +836,7 @@ pub fn summary(r: &Risk) -> String {
     let has = |c: Category| program.iter().any(|s| s.category == c);
     let mut parts = Vec::new();
     if has(Category::Sms) {
-        parts.push(if r.sms_numbers.is_empty() {
+        let mut sms = if r.sms_numbers.is_empty() {
             "sends SMS (number not a constant)".to_string()
         } else {
             format!(
@@ -746,7 +844,14 @@ pub fn summary(r: &Risk) -> String {
                 plural(r.sms_numbers.len(), "number", "numbers"),
                 r.sms_numbers.join(", ")
             )
-        });
+        };
+        if program
+            .iter()
+            .any(|s| s.category == Category::Sms && s.in_loop)
+        {
+            sms.push_str(" in a loop");
+        }
+        parts.push(sms);
     }
     let opens = program.iter().any(|s| s.category == Category::Network);
     if !r.urls.is_empty() {
@@ -829,6 +934,9 @@ pub fn render(r: &Risk) -> String {
                 " [MIDletPascal runtime]"
             });
         }
+        if s.in_loop {
+            line.push_str(" [in a loop]");
+        }
         if !s.addresses.is_empty() {
             let _ = write!(line, "  {}", s.addresses.join(", "));
         }
@@ -845,6 +953,22 @@ pub fn render(r: &Risk) -> String {
     }
     for m in &r.manifest {
         let _ = writeln!(o, "    {:<13} {m}", "manifest");
+    }
+    if !r.permissions.is_empty() {
+        let _ = writeln!(
+            o,
+            "    {:<13} asks for {}",
+            "permissions",
+            r.permissions.join(", ")
+        );
+    }
+    if !r.undeclared.is_empty() {
+        let _ = writeln!(
+            o,
+            "    {:<13} needs, does not ask for {}",
+            "permissions",
+            r.undeclared.join(", ")
+        );
     }
     o
 }
@@ -1390,5 +1514,176 @@ mod tests {
         assert!(!is_phone("+", false));
         assert_eq!(addresses_in("hotel: http://x.ru/a b"), ["http://x.ru/a"]);
         assert!(addresses_in("Hotel:5").is_empty());
+    }
+
+    /// A MIDlet that sends one SMS, with `tail` after the send: 27 bytes of
+    /// code before it (ldc 3, invokevirtual 3, invokeinterface 5).
+    fn sender(tail: Vec<u8>) -> Vec<Op<'static>> {
+        vec![
+            Op::Ldc("sms://1234"),
+            Op::Call(CONNECTOR, "open", OPEN),
+            Op::Ldc("text"),
+            Op::ICall(
+                MC,
+                "newMessage",
+                "(Ljava/lang/String;)Ljavax/wireless/messaging/Message;",
+            ),
+            Op::Ldc("HELLO"),
+            Op::ICall(TM, "setPayloadText", "(Ljava/lang/String;)V"),
+            Op::ICall(MC, "send", "(Ljavax/wireless/messaging/Message;)V"),
+            Op::Raw(tail),
+        ]
+    }
+
+    fn send_site(r: &Risk) -> &Site {
+        r.sites
+            .iter()
+            .find(|s| s.api == "MessageConnection.send")
+            .expect("the send is found")
+    }
+
+    #[test]
+    fn an_sms_sent_in_a_loop_is_marked() {
+        // goto -27: back to the first ldc, the send runs again and again
+        let j = jar(&[(
+            "Spam.class",
+            class(
+                "Spam",
+                MIDLET,
+                &[("run", "()V", sender(vec![0xa7, 0xff, 0xe5]))],
+            ),
+        )]);
+        let r = analyse(&j, false);
+        assert!(send_site(&r).in_loop, "{:?}", r.sites);
+        assert_eq!(r.summary, "sends SMS to 1 number (1234) in a loop");
+        let out = render(&r);
+        assert!(
+            out.contains("Spam.run → MessageConnection.send [in a loop]"),
+            "{out}"
+        );
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["in_loop"] == true));
+    }
+
+    #[test]
+    fn a_jump_forward_or_a_loop_after_the_send_is_no_loop_of_it() {
+        // goto +4 (over a nop): forward, no loop
+        let forward = sender(vec![0xa7, 0x00, 0x04, 0x00]);
+        // a loop of its own after the send: nop; goto -1
+        let after = sender(vec![0x00, 0xa7, 0xff, 0xff]);
+        // aconst_null; ifnull -28: a conditional jump back is a loop too
+        let cond = sender(vec![0x01, 0xc6, 0xff, 0xe4]);
+        for (name, body, looped) in [
+            ("forward", forward, false),
+            ("after", after, false),
+            ("cond", cond, true),
+        ] {
+            let j = jar(&[("Once.class", class("Once", MIDLET, &[("run", "()V", body)]))]);
+            let r = analyse(&j, false);
+            assert_eq!(send_site(&r).in_loop, looped, "{name}: {:?}", r.sites);
+            assert_eq!(
+                r.summary.ends_with(" in a loop"),
+                looped,
+                "{name}: {}",
+                r.summary
+            );
+        }
+    }
+
+    #[test]
+    fn an_sms_sender_that_does_not_ask_for_the_permission_is_shown() {
+        let class_bytes = class("Spam", MIDLET, &[("run", "()V", sender(vec![]))]);
+        let with = |manifest: &str| {
+            analyse(
+                &jar(&[
+                    ("META-INF/MANIFEST.MF", manifest.as_bytes().to_vec()),
+                    ("Spam.class", class_bytes.clone()),
+                ]),
+                false,
+            )
+        };
+        // MIDP 2.0, asks only for HTTP: the SMS permission is missing
+        let r = with(
+            "Manifest-Version: 1.0\nMicroEdition-Profile: MIDP-2.0\n\
+             MIDlet-Permissions: javax.microedition.io.Connector.http\n",
+        );
+        assert_eq!(r.permissions, ["javax.microedition.io.Connector.http"]);
+        assert_eq!(r.undeclared, ["javax.wireless.messaging.sms.send"]);
+        let out = render(&r);
+        assert!(
+            out.contains("asks for javax.microedition.io.Connector.http"),
+            "{out}"
+        );
+        assert!(
+            out.contains("needs, does not ask for javax.wireless.messaging.sms.send"),
+            "{out}"
+        );
+        // asked for (optionally): nothing missing
+        let r = with(
+            "MicroEdition-Profile: MIDP-2.0\n\
+             MIDlet-Permissions-Opt: javax.microedition.io.Connector.sms, javax.wireless.messaging.sms.send\n",
+        );
+        assert_eq!(
+            r.permissions,
+            [
+                "javax.microedition.io.Connector.sms",
+                "javax.wireless.messaging.sms.send"
+            ]
+        );
+        assert!(r.undeclared.is_empty(), "{:?}", r.undeclared);
+        assert!(!render(&r).contains("does not ask"));
+        // MIDP 1.0 has no permissions; no manifest is no suite
+        assert!(with("MicroEdition-Profile: MIDP-1.0\n")
+            .undeclared
+            .is_empty());
+        let bare = analyse(&jar(&[("Spam.class", class_bytes.clone())]), false);
+        assert!(bare.undeclared.is_empty());
+        assert!(bare.permissions.is_empty());
+    }
+
+    #[test]
+    fn needed_permissions_follow_the_api_and_the_scheme() {
+        let site = |category, api: &str, addresses: &[&str]| Site {
+            category,
+            at: "M.m".into(),
+            api: api.into(),
+            runtime: false,
+            addresses: addresses.iter().map(|a| a.to_string()).collect(),
+            prefixes: vec![],
+            texts: vec![],
+            in_loop: false,
+            key: Default::default(),
+            kind: Kind::Fixed(category),
+        };
+        let r = Risk {
+            sites: vec![
+                site(Category::Sms, "Siemens SMS.send", &["1234"]),
+                site(Category::Sms, "Connector.open", &["mms://+79161234567"]),
+                site(
+                    Category::Network,
+                    "Connector.open",
+                    &["https://a.example/", "socket://1.2.3.4:5"],
+                ),
+                site(Category::Personal, "Location", &[]),
+                Site {
+                    runtime: true,
+                    ..site(Category::Network, "Connector.open", &["http://x.example/"])
+                },
+            ],
+            ..Risk::default()
+        };
+        assert_eq!(
+            needed_permissions(&r),
+            [
+                "javax.wireless.messaging.mms.send",
+                "javax.microedition.io.Connector.https",
+                "javax.microedition.io.Connector.socket",
+                "javax.microedition.location.Location",
+            ]
+        );
     }
 }

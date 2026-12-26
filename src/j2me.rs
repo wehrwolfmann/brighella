@@ -665,6 +665,9 @@ pub struct MethodCode {
     pub name: String,
     pub desc: String,
     pub ops: Vec<CodeOp>,
+    /// The loops of the body: for every backward jump, the first and the
+    /// last index in `ops` of what lies between its target and the jump.
+    pub loops: Vec<(usize, usize)>,
 }
 
 /// An instruction of a method body that names something.
@@ -847,10 +850,32 @@ pub fn parse_class(b: &[u8]) -> Result<ClassInfo, String> {
     }
     // the string constants and calls of a Code attribute's bytecode; an
     // unknown opcode ends the walk (what was read so far is kept)
-    let body_ops = |code: &[u8]| -> Vec<CodeOp> {
+    let body_ops = |code: &[u8]| -> (Vec<CodeOp>, Vec<(usize, usize)>) {
         let mut ops = Vec::new();
+        // the pc of every op, and every backward jump: (target, pc)
+        let mut op_pc: Vec<usize> = Vec::new();
+        let mut back: Vec<(usize, usize)> = Vec::new();
         let mut pc = 0;
         while let Some(n) = insn_len(code, pc) {
+            // if*, goto, ifnull, ifnonnull, goto_w (not jsr: a subroutine)
+            let offset = match code[pc] {
+                0x99..=0xa7 | 0xc6 | 0xc7 => {
+                    Some(i64::from(i16::from_be_bytes([code[pc + 1], code[pc + 2]])))
+                }
+                0xc8 => Some(i64::from(i32::from_be_bytes([
+                    code[pc + 1],
+                    code[pc + 2],
+                    code[pc + 3],
+                    code[pc + 4],
+                ]))),
+                _ => None,
+            };
+            if let Some(target) = offset
+                .filter(|o| *o <= 0)
+                .and_then(|o| usize::try_from(pc as i64 + o).ok())
+            {
+                back.push((target, pc));
+            }
             let idx = match code[pc] {
                 0x12 => Some(code[pc + 1] as usize),
                 0x13 | 0xb6..=0xb9 => u16_at(code, pc + 1).ok(),
@@ -865,9 +890,19 @@ pub fn parse_class(b: &[u8]) -> Result<ClassInfo, String> {
                 }
                 _ => {}
             }
+            op_pc.resize(ops.len(), pc);
             pc += n;
         }
-        ops
+        // a loop holds the ops from its target up to its jump
+        let loops = back
+            .into_iter()
+            .filter_map(|(target, jump)| {
+                let first = op_pc.iter().position(|p| *p >= target)?;
+                let last = op_pc.iter().rposition(|p| *p < jump)?;
+                (first <= last).then_some((first, last))
+            })
+            .collect();
+        (ops, loops)
     };
     let skip_members = |i: &mut usize,
                         keep: &mut Option<&mut BTreeSet<String>>,
@@ -896,10 +931,12 @@ pub fn parse_class(b: &[u8]) -> Result<ClassInfo, String> {
                         .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize)
                         .and_then(|n| b.get(*i + 14..(*i + 14).checked_add(n)?));
                     if let (true, Some(code)) = (utf(u16_at(b, *i)?) == "Code", code) {
+                        let (ops, loops) = body_ops(code);
                         out.push(MethodCode {
                             name: name.clone(),
                             desc: desc.clone(),
-                            ops: body_ops(code),
+                            ops,
+                            loops,
                         });
                     }
                 }
