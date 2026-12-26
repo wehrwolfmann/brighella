@@ -225,4 +225,45 @@ mod tests {
             Review::Done { .. }
         ));
     }
+
+    /// Mutant `&&` → `||` in `limit_since` survived: only Codex's own limit
+    /// notice after `since` counts — not any comment of Codex's, not a state
+    /// comment, not someone else's.
+    #[test]
+    fn only_codex_s_limit_notice_after_the_ask_counts() {
+        let since = "2026-12-25T10:00:00Z";
+        let later = "2026-12-25T10:01:00Z";
+        assert!(limit_since(&[comment(BOT, later, LIMIT_TEXT)], since));
+        assert!(!limit_since(
+            &[comment(BOT, later, "Looks fine to me.")],
+            since
+        ));
+        assert!(!limit_since(&[comment("me", later, LIMIT_TEXT)], since));
+        assert!(!limit_since(
+            &[comment("me", later, "@codex review")],
+            since
+        ));
+        assert!(!limit_since(
+            &[comment(BOT, later, &state("failed", false, false))],
+            since
+        ));
+        assert!(!limit_since(
+            &[comment(BOT, "2026-12-25T09:59:00Z", LIMIT_TEXT)],
+            since
+        ));
+    }
+
+    /// Mutant `||` → `&&` in `review_of` survived: a failed review with a
+    /// limit notice older than the last commit is still usage limits.
+    #[test]
+    fn a_failed_review_with_an_older_limit_notice_is_the_limit() {
+        let r = review_of(
+            &[
+                comment(BOT, "2026-12-19T10:00:00Z", LIMIT_TEXT),
+                comment(BOT, "2026-12-25T10:00:00Z", &state("failed", false, false)),
+            ],
+            "2026-12-20T00:00:00Z",
+        );
+        assert_eq!(r, Review::Limit);
+    }
 }

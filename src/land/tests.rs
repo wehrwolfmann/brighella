@@ -1661,3 +1661,81 @@ fn the_merged_pr_query_stays_under_githubs_node_limit() {
     assert!(next.contains(&"first=7".to_string()));
     assert!(next.contains(&"after=c2".to_string()));
 }
+
+// ---------------------------------------------------------------- what `brighella mutate` found blind
+
+/// Mutant `no_codex_ok: false → true` in `Opts::default()` survived: merging
+/// without Codex's review is the owner's word, never the default.
+#[test]
+fn merging_without_codex_is_not_the_default() {
+    let o = Opts::default();
+    assert!(!o.no_codex_ok);
+    assert_eq!(o.merged_limit, 1000);
+}
+
+/// Mutant "not ours → ask anyway" survived: in someone else's PR a stale
+/// review is a stop, and Codex is not asked there.
+#[test]
+fn a_stale_review_in_someone_else_s_pr_does_not_ask_codex() {
+    let lab = simple_pr("codex-stale-theirs");
+    lab.put(1, "author", "bob");
+    lab.put(
+        1,
+        "comments.json",
+        &codex_state_for(OLD, "completed", false, false),
+    );
+    let out = apply(&lab.opts(), &[1]).unwrap();
+    match &out[0].1 {
+        Outcome::Stopped(why) => assert!(why.contains("not asking Codex there"), "{why}"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(asks(&lab, 1), 0, "{}", lab.gh_log());
+    assert!(!lab.gh_log().contains("pr merge"));
+}
+
+/// Mutant "the same id → not the merged PR's" survived: commits carried with
+/// their very ids (no rebase) before the cut are the merged PR's.
+#[test]
+fn stack_on_takes_commits_carried_with_their_own_ids() {
+    let c = |oid: &str, h: &str, at: &str| CommitInfo {
+        oid: oid.into(),
+        headline: h.into(),
+        authored: at.into(),
+    };
+    let mut pr = pr_with(9, "n", "main", &[]);
+    pr.commits = vec![
+        c("o1", "base one", "t1"),
+        c("o2", "base two", "t2"),
+        c("n1", "mine", "t3"),
+    ];
+    let merged = serde_json::json!([{"number": 8, "state": "MERGED", "baseRefName": "main",
+        "headRefOid": "o2", "commits": [
+            {"oid": "o1", "messageHeadline": "base one", "authoredDate": "t1"},
+            {"oid": "o2", "messageHeadline": "base two", "authoredDate": "t2"}]}]);
+    // the same ids need no patch check: one that fails shows it is not asked
+    let mut never = |_: &str, _: &str| Err("not to be asked".to_string());
+    let s = stack_on(&pr, merged.as_array().unwrap(), &mut never)
+        .unwrap()
+        .unwrap();
+    assert_eq!((s.on, s.old_base.as_str(), s.own), (8, "o2", 1));
+}
+
+/// Mutant `own > 0 → own <= 0` survived: the plan's words for a stack.
+#[test]
+fn a_stack_says_how_many_commits_are_its_own() {
+    let mut s = Stack {
+        on: 8,
+        old_base: "0123456789abcdef".into(),
+        onto: "main".into(),
+        own: 2,
+    };
+    assert_eq!(
+        s.word(),
+        "stacked on merged #8: its 2 commit(s) go onto main without #8's (after 0123456789)"
+    );
+    s.own = 0;
+    assert_eq!(
+        s.word(),
+        "stacked on merged #8: its own commits go onto main without #8's (after 0123456789)"
+    );
+}
