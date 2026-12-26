@@ -1,0 +1,64 @@
+# brighella faults --config FILE  (see docs/faults.md)
+# Each [[fault]] runs one command under one fault and checks that it says
+# so (no false "all good"), that its data stay whole and that the message
+# is clear. Relative paths: `dir`/`template` — to this file; the rest — to
+# the folder the command runs in.
+
+# Copies, cut inputs, logs (default ~/build/faults).
+work = "~/build/faults"
+
+# A failure without network must be an error, not "clean".
+[[fault]]
+name = "inbox offline"
+kind = "no-network"
+cmd = ["brighella", "inbox", "--repo", "wehrwolfmann/brighella"]
+dir = "~/build/faults-live"
+timeout = 90
+
+# A full disk while the tools are installed: the installed copy is either
+# the old one or the new one whole, never a cut file.
+[[fault]]
+name = "tools-refresh on a full disk"
+kind = "disk-full"
+template = "~/build/faults-live/tools-refresh"
+setup = ["sh", "-c", "cp old/tool bin/tool"]
+cmd = ["brighella", "tools-refresh", "--config", "{dir}/refresh.toml"]
+target_dir = "bin"
+targets = ["bin"]
+validate = ["sh", "-c", "cmp -s \"$1\" old/tool || cmp -s \"$1\" new/tool", "sh", "{file}"]
+# bytes left free on the full folder (default 0)
+room = 0
+
+# A cut jar must be refused with a clear message, the original only read.
+[[fault]]
+name = "jar-info on a cut jar"
+kind = "truncated-input"
+cmd = ["brighella", "jar-info", "--no-arlecchino", "{input}"]
+dir = "~/build/faults-live/jars"
+input = "game.jar"
+keep_percent = 40
+untouched = ["."]
+
+# Killed in the middle of the copy: the target is old or new, whole.
+[[fault]]
+name = "tools-refresh killed mid-copy"
+kind = "killed"
+template = "~/build/faults-live/tools-refresh"
+cmd = ["brighella", "tools-refresh", "--config", "{dir}/refresh.toml"]
+after_secs = 0.5
+# or: after_file = "bin/.tool.tmp"  (killed once this file exists, not empty)
+targets = ["bin/tool"]
+validate = ["sh", "-c", "cmp -s \"$1\" old/tool || cmp -s \"$1\" new/tool", "sh", "{file}"]
+
+# A folder it may not write: say so, do not pretend it was saved.
+[[fault]]
+name = "tools-refresh into a read-only folder"
+kind = "read-only"
+template = "~/build/faults-live/tools-refresh"
+cmd = ["brighella", "tools-refresh", "--config", "{dir}/refresh.toml"]
+target_dir = "bin"
+targets = ["bin"]
+# a line that tells of the error, for this check only, tried on the line and
+# on the line in lower case (default: a list of
+# words such as error, failed, cannot, denied, ошибка, не удалось)
+error_pattern = "denied|read-only|cannot|ошибк|отказано"

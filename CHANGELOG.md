@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `brighella faults`: does a program tell the truth when things break? Each
+  `[[fault]]` of `~/.config/brighella/faults.toml` runs one command under one
+  fault, made without root: `no-network` (a network namespace of its own),
+  `disk-full` (a small full tmpfs over a folder, in a user+mount namespace,
+  the command as our own user), `truncated-input` (`{input}` is a cut copy;
+  the original is only read), `killed` (SIGKILL to the group after a time,
+  once a file appears — one `*` allowed — or at `kill_points` moments spread
+  over a measured run), `read-only` (modes given back after). Findings:
+  `false-ok` (exit 0 without a last line about an error), `mute`, `panic`,
+  `hang`, `corrupt` (a target neither the old file nor whole by `validate`),
+  `lost`, `touched` (an `untouched` path or checkout changed). A fault the
+  machine cannot make is SKIP. A self-check (a liar must be caught, an
+  honest program must pass) comes first, else BLIND. Exit 0/3/1/2, `--json`.
+  See `docs/faults.md`.
 - Tests pass in a folder with a space, a quote or non-ASCII letters in its
   name (found by `path-robust`: 29 tests were red there). The fake tools of
   the tests take paths through `util::shell_quote` or as arguments of their
