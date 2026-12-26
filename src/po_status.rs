@@ -84,13 +84,20 @@ pub fn unquote(s: &str) -> Result<String, String> {
         .strip_prefix('"')
         .and_then(|r| r.strip_suffix('"'))
         .ok_or_else(|| format!("not a quoted string: {s}"))?;
+    // Octal escapes are bytes of the catalog's encoding (`\303\251` is «é» in
+    // UTF-8): they are gathered as bytes and the whole read as UTF-8. Not
+    // UTF-8 (a legacy charset) — each escaped byte stays one character.
+    let mut bytes: Vec<u8> = Vec::with_capacity(inner.len());
     let mut out = String::with_capacity(inner.len());
     let mut it = inner.chars().peekable();
     while let Some(c) = it.next() {
         if c != '\\' {
             out.push(c);
+            let mut b = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
             continue;
         }
+        let before = out.len();
         match it.next() {
             Some('n') => out.push('\n'),
             Some('t') => out.push('\t'),
@@ -111,12 +118,15 @@ pub fn unquote(s: &str) -> Result<String, String> {
                     }
                 }
                 out.push(char::from_u32(n).unwrap_or('?'));
+                bytes.push(u8::try_from(n).unwrap_or(b'?'));
+                continue;
             }
             Some(o) => out.push(o),
             None => return Err("a lone backslash at the end of a string".into()),
         }
+        bytes.extend_from_slice(out[before..].as_bytes());
     }
-    Ok(out)
+    Ok(String::from_utf8(bytes).unwrap_or(out))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -598,13 +608,27 @@ pub struct Issue {
     pub fuzzy: bool,
 }
 
+/// A Latin letter, with diacritics too: Latin-1 and Extended A/B, Latin
+/// Extended Additional (U+1E00–U+1EFF, most of Vietnamese) and Extended C–E.
+fn is_latin_letter(c: char) -> bool {
+    c.is_ascii_alphabetic()
+        || matches!(
+            c,
+            'À'..='ɏ'
+                | '\u{1e00}'..='\u{1eff}'
+                | '\u{2c60}'..='\u{2c7f}'
+                | '\u{a720}'..='\u{a7ff}'
+                | '\u{ab30}'..='\u{ab6f}'
+        )
+}
+
 fn latin_word_chars(s: &str) -> (usize, usize) {
     let mut latin = 0;
     let mut other = 0;
     for c in s.chars().filter(|c| c.is_alphabetic()) {
-        if c.is_ascii_alphabetic() {
+        if is_latin_letter(c) {
             latin += 1;
-        } else if !matches!(c, 'À'..='ɏ') {
+        } else {
             // letters beyond Latin and Latin-with-diacritics
             other += 1;
         }
@@ -1374,6 +1398,43 @@ msgstr[2] "%n файлов"
             (l.total, l.translated, l.fuzzy, l.untranslated, l.obsolete),
             (2, 1, 1, 0, 1)
         );
+    }
+
+    /// Codex on #61: `\303\251` is «é» in a UTF-8 catalog, not «Ã©».
+    #[test]
+    fn octal_escapes_are_utf8_bytes() {
+        assert_eq!(
+            unquote(r#""caf\303\251 \342\200\224 ok""#).unwrap(),
+            "café — ok"
+        );
+        let e = parse("msgid \"Cafe\"\nmsgstr \"Caf\\303\\251\"\n").unwrap();
+        assert_eq!(e[0].strs, ["Café"]);
+        // plain escapes and letters around them are kept
+        assert_eq!(unquote(r#""a\tb\101é""#).unwrap(), "a\tbAé");
+        // bytes that are no UTF-8 (a legacy charset) stay one character each
+        assert_eq!(unquote(r#""\351t\351""#).unwrap(), "\u{e9}t\u{e9}");
+    }
+
+    /// Codex on #61: Vietnamese letters (U+1E00–U+1EFF) are Latin, so a
+    /// Vietnamese catalog is no non-Latin one and a brand left in ASCII is no
+    /// nonsense.
+    #[test]
+    fn vietnamese_is_latin() {
+        // Short strings heavy with U+1E00–U+1EFF letters: counted as non-Latin
+        // they outnumber the ASCII ones and «Rex» was taken for nonsense.
+        let po = "msgid \"Drive\"\nmsgstr \"Ổ đĩa\"\n\n\
+                  msgid \"At\"\nmsgstr \"Ở\"\n\n\
+                  msgid \"Yes\"\nmsgstr \"Ừ\"\n\n\
+                  msgid \"Oh\"\nmsgstr \"Ồ\"\n\n\
+                  msgid \"E\"\nmsgstr \"Ệ\"\n\n\
+                  msgid \"Okay\"\nmsgstr \"Được\"\n\n\
+                  msgid \"Help\"\nmsgstr \"Rex\"\n";
+        let e = parse(po).unwrap();
+        assert!(!non_latin(&e));
+        let i = judge(&e);
+        assert!(!i.iter().any(|i| i.kind == "nonsense"), "{i:?}");
+        assert_eq!(latin_word_chars("ệ ở ữ"), (3, 0));
+        assert_eq!(latin_word_chars("Файл"), (0, 4));
     }
 
     #[test]
