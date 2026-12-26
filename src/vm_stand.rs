@@ -1903,7 +1903,9 @@ pub fn run(r: &VmRun) -> Result<(String, i32), String> {
             let mark = std::fs::read_to_string(&mark_file).ok();
             let _ = std::fs::remove_file(&mark_file);
             let (n, timeout) = reboot_step(mark.as_deref(), &r.reboots, resume)?;
-            keep_boot_files(r.out, boots.len() + 1);
+            for e in keep_boot_files(r.out, boots.len() + 1) {
+                log.line(&format!("boot {}: not kept apart: {e}", boots.len() + 1));
+            }
             boots.push((rep, n));
             log.line(&format!(
                 "boot {}: the guest robot stopped at the reboot step {n} (boot{}-report.txt)",
@@ -2570,6 +2572,7 @@ pub const AGENT_AUTOSTART: &str = ".config/autostart/brighella-agent.desktop";
 /// description does not know; those keys stay the fallback.
 pub fn agent_autostart_script(port: u16) -> String {
     format!(
+        // pre-review: allow shell-quote — GUEST_DIR is the constant "brighella", already inside "…"
         "set -e; mkdir -p \"$HOME/{GUEST_DIR}\" \"$HOME/.config/autostart\"\n\
          cat > \"$HOME/{GUEST_DIR}/agent-again.sh\" <<'BRIGHELLA_EOF'\n\
          #!/bin/bash\n\
@@ -2635,6 +2638,7 @@ fn reboot(
     // may reboot through logind (polkit allows the active session); sudo else.
     let (o, code) = m.chan.exec(
         &format!(
+            // pre-review: allow shell-quote — AS_ROOT defines the shell function s, no path
             "{AS_ROOT} (sleep 2; systemctl reboot || s systemctl reboot) >/dev/null 2>&1 < /dev/null & echo asked"
         ),
         Duration::from_secs(60),
@@ -2670,8 +2674,13 @@ fn reboot(
         log.line("the guest restarted (QMP RESET)");
     } else {
         let shot = m.run_dir.join("reboot-stuck.png");
-        let _ = q.screendump(&shot);
-        let _ = std::fs::copy(&shot, out.join(format!("reboot-{step:02}-stuck.png")));
+        let kept = q.screendump(&shot).and_then(|()| {
+            std::fs::copy(&shot, out.join(format!("reboot-{step:02}-stuck.png")))
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = kept {
+            log.line(&format!("the stuck screen was not kept: {e}"));
+        }
         log.line(&format!(
             "the guest did not restart in {} s (reboot-{step:02}-stuck.png): a hard reset (system_reset)",
             timeout.as_secs()
@@ -2735,13 +2744,19 @@ pub const BOOT_FILES: [&str; 5] = [
     "collected",
 ];
 
-fn keep_boot_files(out: &Path, boot: usize) {
+/// Renames one boot's files ([`BOOT_FILES`]) to `boot<N>-…`; the files that
+/// could not be renamed, with why (the next boot's output overwrites them).
+fn keep_boot_files(out: &Path, boot: usize) -> Vec<String> {
+    let mut failed = Vec::new();
     for f in BOOT_FILES {
         let from = out.join(f);
         if from.exists() {
-            let _ = std::fs::rename(&from, out.join(format!("boot{boot}-{f}")));
+            if let Err(e) = std::fs::rename(&from, out.join(format!("boot{boot}-{f}"))) {
+                failed.push(format!("{f}: {e}"));
+            }
         }
     }
+    failed
 }
 
 /// The step a guest robot that ended with [`crate::scenario::REBOOT_CODE`]
@@ -3060,7 +3075,7 @@ install_package = "sudo apt-get install -y {file}"
         std::fs::write(out.join("collected/journal-user.txt"), "u1\n").unwrap();
         // A step's screenshot stays where it is (its number is its own).
         std::fs::write(out.join("step-02.png"), "png").unwrap();
-        keep_boot_files(&out, 1);
+        assert!(keep_boot_files(&out, 1).is_empty());
         assert!(!out.join("report.txt").exists());
         assert!(!out.join("collected").exists());
         assert_eq!(
@@ -3073,13 +3088,19 @@ install_package = "sudo apt-get install -y {file}"
         // The second boot's files go next to the first's; what a boot did
         // not write (no guest-robot.txt) is not invented.
         std::fs::write(out.join("report.txt"), "boot 2\n").unwrap();
-        keep_boot_files(&out, 2);
+        assert!(keep_boot_files(&out, 2).is_empty());
         assert_eq!(
             std::fs::read_to_string(out.join("boot2-report.txt")).unwrap(),
             "boot 2\n"
         );
         assert!(out.join("boot1-report.txt").is_file());
         assert!(!out.join("boot2-guest-robot.txt").exists());
+        // A file that cannot be kept apart is said, not lost quietly.
+        std::fs::create_dir_all(out.join("collected")).unwrap();
+        std::fs::create_dir_all(out.join("boot3-collected/x")).unwrap();
+        let failed = keep_boot_files(&out, 3);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].starts_with("collected: "), "{failed:?}");
         let _ = std::fs::remove_dir_all(&out);
     }
 
