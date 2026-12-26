@@ -1,0 +1,4 @@
+# A synthetic workspace for `deps-diet` (tests/deps_diet.rs).
+[workspace]
+resolver = "2"
+members = ["app", "crates/*"]

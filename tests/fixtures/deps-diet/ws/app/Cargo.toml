@@ -1,0 +1,26 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[package.metadata.cargo-machete]
+ignored = ["quiet"]
+
+[dependencies]
+used = { path = "../../libs/used" }
+unused = { path = "../../libs/unused" }
+renamed = { package = "lib-rename", path = "../../libs/renamed" }
+md-hash = { path = "../../libs/md" }
+gen = { path = "../../libs/macros" }
+gen-derive = { path = "../../libs/macros-derive" }
+buildonly = { path = "../../libs/buildonly" }
+dup = { path = "../../libs/dup-new" }
+feat = { path = "../../libs/feat" }
+quiet = { path = "../../libs/quiet" }
+base = { path = "../crates/base" }
+
+[dev-dependencies]
+testonly = { path = "../../libs/testonly" }
+
+[build-dependencies]
+builder = { path = "../../libs/builder" }
