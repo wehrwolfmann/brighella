@@ -737,7 +737,7 @@ pub fn from_classes(classes: &[ClassInfo], pascal: bool) -> Risk {
         .map(|s| s.at.clone())
         .collect();
     for s in &mut sites {
-        if s.api.starts_with("Connector.")
+        if base_api(&s.api).starts_with("Connector.")
             && s.addresses.is_empty()
             && s.prefixes.is_empty()
             && sms_at.contains(&s.at)
@@ -1636,6 +1636,60 @@ mod tests {
             Op::ICall(MC, "send", "(Ljavax/wireless/messaging/Message;)V"),
             Op::Raw(tail),
         ]
+    }
+
+    /// A MIDletPascal library's `Connector.open` of a run-time address, in a
+    /// method that sends a message, opens the message connection — as the
+    /// platform call does: the library's label must not hide it.
+    #[test]
+    fn a_library_connector_open_in_a_sending_method_is_the_sms_connection() {
+        let send = vec![
+            Op::Call("M", "addr", "()Ljava/lang/String;"),
+            Op::Call("Lib_c", "open", "(Ljava/lang/String;)V"),
+            Op::Ldc("text"),
+            Op::ICall(
+                MC,
+                "newMessage",
+                "(Ljava/lang/String;)Ljavax/wireless/messaging/Message;",
+            ),
+            Op::ICall(MC, "send", "(Ljavax/wireless/messaging/Message;)V"),
+        ];
+        let j = jar(&[
+            (
+                "M.class",
+                class(
+                    "M",
+                    MIDLET,
+                    &[
+                        ("send", "()V", send),
+                        ("addr", "()Ljava/lang/String;", vec![]),
+                    ],
+                ),
+            ),
+            (
+                "Lib_c.class",
+                class(
+                    "Lib_c",
+                    OBJECT,
+                    &[(
+                        "open",
+                        "(Ljava/lang/String;)V",
+                        vec![
+                            Op::Call("M", "addr", "()Ljava/lang/String;"),
+                            Op::Call(CONNECTOR, "open", OPEN),
+                        ],
+                    )],
+                ),
+            ),
+        ]);
+        let r = analyse(&j, true);
+        let open = r
+            .sites
+            .iter()
+            .find(|s| s.at == "M.send" && s.api.starts_with("Lib_c.open"))
+            .unwrap_or_else(|| panic!("the library's open at its caller: {:?}", r.sites));
+        assert_eq!(open.api, "Lib_c.open (library: Connector.open)");
+        assert_eq!(open.category, Category::Sms, "{open:?}");
     }
 
     fn send_site(r: &Risk) -> &Site {
