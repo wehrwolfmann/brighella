@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Added — `fetch-ia`: files of an Internet Archive item fetched in ranged
+  pieces over several connections, resumed after a break, Ctrl-C or a
+  reboot (`NAME.part`, `NAME.fetch-state`), tried again after 5xx and broken
+  connections, a lost network waited out; accepted only when size, SHA-1 and
+  MD5 agree with the item's metadata; `SOURCE.txt` and `SHA1SUMS` written.
+  Archives: the table of contents (`--list`), members taken out by glob or by
+  the JADs that describe them (`--match-jad`), each checked by its CRC-32 and
+  as a jar with a manifest, filtered by `--midlet-class` and `--manifest`.
+  `--remote` reads a solid 7z from afar: its headers and only the blocks of
+  the wanted members, up to the last of them (12.8 of 69.1 GiB for the 53
+  MobileBASIC jars of `j2me-good(552639).7z`). See docs/fetch-ia.md.
 - Fixed — what was left after the reviews of #58–#63:
   - `inbox`: check runs that are queued or in progress are "CI still
     running", not a clean PR; a PR whose `mergeable` is still null is read
