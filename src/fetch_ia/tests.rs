@@ -133,7 +133,13 @@ fn answer(
             let _ = s.write_all(head(206, &cr, part.len()).as_bytes());
             send(&mut s, &part[..k.min(part.len())]);
             let _ = s.flush();
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            // Close only our side and wait for the client to hang up: closing
+            // both at once can reset the connection, and a reset throws away
+            // what the client had not read yet, so it would get fewer than k.
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut sink = [0u8; 4096];
+            while matches!(std::io::Read::read(&mut s, &mut sink), Ok(n) if n > 0) {}
         }
         Act::Serve => {
             if range.is_some() {
