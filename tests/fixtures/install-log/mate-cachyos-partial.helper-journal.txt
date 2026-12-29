@@ -1,0 +1,11 @@
+2026-12-29T11:45:42+01:00 host rexon-priv-helper[2587211]: request 16 accepted: DeInstallSet { family: Arch, de_id: "mate", packages: ["marco", "mate-panel"] }
+2026-12-29T11:45:43+01:00 host rexon-priv-helper[2587211]: request 16: Done { ok: true, code: Some(0), key: None }
+2026-12-29T11:46:22+01:00 host rexon-priv-helper[2587211]: request 17 accepted: AurInstallBuilt { labels: ["/home/user/.cache/rexon/aur/build/vala-panel-appmenu/appmenu-glib-translator-25.04-1-x86_64.pkg.tar.zst", "/home/user/.cache/rexon/aur/build/vala-panel-appmenu/vala-panel-appmenu-mate-25.04-1-x86_64.pkg.tar.zst"] }
+2026-12-29T11:46:23+01:00 host rexon-priv-helper[2587211]: aur-install-built: appmenu-glib-translator is an official repository package
+2026-12-29T11:46:23+01:00 host rexon-priv-helper[2587211]: request 17: Refused("refused.conflict")
+2026-12-29 11:46:41.544 [4077] WARN  privilege: AUR shim: operation not executed: invalid request: 5 files exceed the limit 4
+2026-12-29T11:46:44+01:00 host rexon-priv-helper[2587211]: request 18 accepted: Stage { category: "mate-layouts", name: "rexon" }
+2026-12-29T11:46:44+01:00 host rexon-priv-helper[2587211]: request 18: Done { ok: true, code: Some(0), key: Some("layouts_installed") }
+2026-12-29T11:47:30+01:00 host rexon-priv-helper[2587211]: request 19 accepted: AurInstallBuilt { labels: ["/home/user/.cache/rexon/aur/build/vala-panel-appmenu/appmenu-glib-translator-25.04-1-x86_64.pkg.tar.zst", "/home/user/.cache/rexon/aur/build/vala-panel-appmenu/vala-panel-appmenu-mate-25.04-1-x86_64.pkg.tar.zst"] }
+2026-12-29T11:47:30+01:00 host rexon-priv-helper[2587211]: aur-install-built: appmenu-glib-translator is an official repository package
+2026-12-29T11:47:30+01:00 host rexon-priv-helper[2587211]: request 19: Refused("refused.conflict")

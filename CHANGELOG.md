@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `install-log` and the scenario step `do = "install_log"`: the whole text of
+  an installation window read into a structure — the outcome, the packages
+  left out with their reason, errors and warnings by step (the program
+  output's own warnings are notes), contradictions, repeats, a reason the
+  privileged helper's journal does not confirm, own lines not in the
+  interface language — as text or `--json`, judged against `outcome` and
+  `except`. See `docs/install-log.md`.
 - Fixed — what was left after the reviews of #58–#63:
   - `inbox`: check runs that are queued or in progress are "CI still
     running", not a clean PR; a PR whose `mergeable` is still null is read

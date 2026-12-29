@@ -7931,6 +7931,20 @@ impl Run<'_> {
                 contains,
                 lacks,
             } => self.stand_run(s, command, contains, lacks),
+            Action::InstallLog {
+                path,
+                journal,
+                outcome,
+                allow,
+                language,
+            } => self.install_log(
+                s,
+                path,
+                journal.as_deref(),
+                *outcome,
+                allow,
+                language.as_deref(),
+            ),
             Action::Fetch {
                 url,
                 contains,
@@ -8587,6 +8601,85 @@ impl Run<'_> {
                     ))
                 }
             }
+        }
+    }
+
+    /// `install_log`: see [`Action::InstallLog`]. The window's text, the
+    /// helper's journal and the report go to `<step>-install-log*.txt` and
+    /// `<step>-install-log-report.json` in the output folder.
+    fn install_log(
+        &mut self,
+        s: &Step,
+        path: &str,
+        journal: Option<&str>,
+        outcome: crate::install_log::Outcome,
+        allow: &[String],
+        language: Option<&str>,
+    ) -> Outcome {
+        use crate::install_log as il;
+        let slug = sc::file_slug(self.step_no, &s.label);
+        let t0 = Instant::now();
+        // The newest file; wait until it holds the outcome.
+        let (real, file, text) = loop {
+            let (real, found) = self.step_files(path);
+            let newest = match real.rsplit_once('/') {
+                Some((dir, pat)) if pat.contains('*') => il::newest(Path::new(dir), pat),
+                _ => found.last().cloned(),
+            };
+            let text = newest
+                .as_ref()
+                .and_then(|p| std::fs::read(p).ok())
+                .map(|b| String::from_utf8_lossy(&b).into_owned());
+            let done = text
+                .as_deref()
+                .is_some_and(|t| t.lines().any(|l| l.starts_with("# finished: ")));
+            if done || t0.elapsed() >= s.timeout {
+                break (real, newest, text);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        let (Some(file), Some(text)) = (file, text) else {
+            return Outcome::Fail(format!(
+                "{real}: no such file after {:.0} s",
+                s.timeout.as_secs_f64()
+            ));
+        };
+        let _ = std::fs::write(self.out.join(format!("{slug}-install-log.txt")), &text);
+        let mut ctx = il::Context {
+            language: language.map(str::to_string),
+            refusals: Vec::new(),
+        };
+        if let Some(cmd) = journal {
+            let left = s
+                .timeout
+                .saturating_sub(t0.elapsed())
+                .max(Duration::from_secs(30));
+            let out = run_capped(cmd, left);
+            let _ = std::fs::write(self.out.join(format!("{slug}-helper-journal.txt")), &out);
+            ctx.refusals = il::parse_journal(&out);
+        }
+        let report = il::analyze(&il::parse(&text, None), &ctx);
+        let report_txt = format!("{slug}-install-log-report.txt");
+        let _ = std::fs::write(self.out.join(&report_txt), il::render(&report));
+        if let Ok(j) = serde_json::to_string_pretty(&report) {
+            let _ = std::fs::write(
+                self.out.join(format!("{slug}-install-log-report.json")),
+                j + "
+",
+            );
+        }
+        let req = il::Require {
+            outcome,
+            allow: allow.to_vec(),
+        };
+        match il::judge(&report, &req) {
+            Ok(()) => Outcome::Pass(format!(
+                "{}: outcome {}, {} finding(s) allowed; report: {report_txt}",
+                file.display(),
+                report.outcome.name(),
+                report.findings.len()
+            )),
+            Err(why) => Outcome::Fail(format!("{why} (see {report_txt})")),
         }
     }
 
@@ -12044,6 +12137,68 @@ pub fn run(app_facts: Box<dyn crate::app::App>) -> ! {
             std::process::exit(1);
         }
     }
+}
+
+/// `sh -c CMD` with its standard output and errors, stopped (its whole
+/// process group) after `limit`: a journal query of an `install_log` step.
+fn run_capped(cmd: &str, limit: Duration) -> String {
+    use std::io::Read;
+    let mut child = match Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return format!("sh: {e}\n"),
+    };
+    let reader = |r: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut v);
+            }
+            v
+        })
+    };
+    let out = reader(
+        child
+            .stdout
+            .take()
+            .map(|r| Box::new(r) as Box<dyn Read + Send>),
+    );
+    let err = reader(
+        child
+            .stderr
+            .take()
+            .map(|r| Box::new(r) as Box<dyn Read + Send>),
+    );
+    let t0 = Instant::now();
+    let mut stopped = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) if t0.elapsed() >= limit => {
+                // Our own child's group, by its pid.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.wait();
+                stopped = true;
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    let mut text = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
+    text.push_str(&String::from_utf8_lossy(&err.join().unwrap_or_default()));
+    if stopped {
+        text.push_str(&format!("(stopped after {:.0} s)\n", limit.as_secs_f64()));
+    }
+    text
 }
 
 #[cfg(test)]

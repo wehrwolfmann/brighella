@@ -36,6 +36,7 @@ pub mod desktop_entry;
 pub mod desktop_stand;
 pub mod gh;
 pub mod inbox;
+pub mod install_log;
 pub mod j2me;
 pub mod j2me_audit;
 pub mod j2me_parity;

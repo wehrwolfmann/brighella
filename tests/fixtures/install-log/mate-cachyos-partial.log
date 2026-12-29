@@ -1,0 +1,46 @@
+# Rexon operation: Проверка и восстановление MATE
+# language: ru
+# started: 2026-12-29 11:45:20
+# version: Rexon 0.1.4 (git cf1b94e20e)
+🔒 Запоминаю ваши приложения по умолчанию
+🛡️ Сохраняем копии панелей установленных столов
+🔍 Проверка: 43 пакета + 9 из AUR
+✅ Все 43 на месте
+✅ уже установлено: marco
+✅ Основные пакеты все на месте — ставить нечего
+🎨 Ставлю из AUR 9 пакетов…
+    :: PKGBUILD находится в актуальном состоянии, пропускается загрузка: ayatana-indicator-application
+    ==> Сборка пакета ayatana-indicator-application 22.2.0-1 (Di 29 Dez 2026 11:46:24 CET)
+    ==> ВНИМАНИЕ: Пропуск проверки PGP-подписей исходных файлов.
+    ==> Исходные файлы готовы.
+    ==> Rexon: fetching the AUR recipe of vala-panel-appmenu
+    ==> Rexon: fixed the recipe: : ${_build_xfce:=true} -> : ${_build_xfce:=false}
+    ==> Rexon: building vala-panel-appmenu-mate
+    ==> Making package: vala-panel-appmenu 25.04-1 (Tue Dec 29 11:46:04 2026)
+    ⚠️  Project specifies a minimum meson_version '>= 0.51.0' but uses features which were added in newer versions:
+    ==> Finished making: vala-panel-appmenu 25.04-1 (Tue Dec 29 11:46:22 2026)
+    ==> Rexon: installing ~/.cache/rexon/aur/build/vala-panel-appmenu/appmenu-glib-translator-25.04-1-x86_64.pkg.tar.zst ~/.cache/rexon/aur/build/vala-panel-appmenu/vala-panel-appmenu-mate-25.04-1-x86_64.pkg.tar.zst
+    ==> ERROR: vala-panel-appmenu-mate: собранный пакет не удалось установить
+⚠️ Не установились AUR (6 из 9): ayatana-indicator-application, ayatana-indicator-session, ayatana-indicator-datetime, ayatana-indicator-sound, ayatana-indicator-notifications, vala-panel-appmenu-mate
+   ✅ Установлены: mate-tweak, mate-indicator-applet, vala-panel-appmenu-registrar
+   Причина: пакеты собраны, но для их установки нужны права администратора, а их не дали
+🔧 Настройка после установки
+🎨 Проверка тем Ubuntu MATE (Yaru-MATE)...
+  ✅ Уже установлено
+🔔 Проверка значков в панели (Ayatana)…
+  📥 Установка: ayatana-indicator-application, ayatana-indicator-session, ayatana-indicator-datetime, ayatana-indicator-sound, ayatana-indicator-notifications
+  ⚠️ Установить не удалось
+📋 Проверка глобального меню в панели (vala-panel-appmenu)…
+    ==> Rexon: building vala-panel-appmenu-mate
+    ==> Making package: vala-panel-appmenu 25.04-1 (Tue Dec 29 11:47:04 2026)
+    ==> Finished making: vala-panel-appmenu 25.04-1 (Tue Dec 29 11:47:29 2026)
+    ==> ERROR: vala-panel-appmenu-mate: собранный пакет не удалось установить
+  ⚠️ Установить не удалось
+🎨 Настройка оформления MATE (Yaru-MATE, Ubuntu шрифты)...
+  ⚠️ Рамки окон: «Yaru-MATE-dark» в системе нет — оставляю «YaruOk»
+  ⚠️ Указатель: «Yaru» в системе нет — оставляю «mate»
+⚠️ Настройка MATE после установки: 2 предупреждения (не критично)
+⚠️ «Показать в папке» сейчас открывает caja. Закройте его окна и повторите, или выйдите из сеанса и войдите снова
+⚠️ MATE проверен, но установить удалось не всё — подробности выше
+✅ Готово
+# finished: Готово ✅

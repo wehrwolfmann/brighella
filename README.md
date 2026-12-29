@@ -113,6 +113,9 @@ Everything to check before a release, one command for every project
 (`brighella release-check`), is in [docs/release-check.md](docs/release-check.md);
 the state of the translations of a gettext catalog and the suspicious ones
 (`brighella po-status`) in [docs/po-status.md](docs/po-status.md).
+Reading the text of an installation window — what did not install and why,
+errors by step, contradictions, repeats, untranslated own lines
+(`brighella install-log`, `do = "install_log"`): [docs/install-log.md](docs/install-log.md).
 
 Tests that depend on the name of their folder: [docs/path-robust.md](docs/path-robust.md);
 bringing the installed Arlecchino tools up to its main:

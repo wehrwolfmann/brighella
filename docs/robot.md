@@ -1659,6 +1659,12 @@ contains = ["1", "2"]                              # optional: texts the output 
   group is stopped when the run ends.
   Rexon: `tools/robot-scenarios/brighella/vm-lmde-orca.toml`.
 
+The whole text of an installation window — the application's own lines and
+the program output under them — is read and judged by `do = "install_log"`
+(outcome, packages left out, errors by step, contradictions, repeats, a
+reason the helper's journal does not confirm, own lines not in the
+interface language): see [install-log.md](install-log.md).
+
 A machine may keep guest folders between boots: `cache = ["/var/cache/libdnf5"]`
 in its description (dnf with `keepcache`, apt's `/var/cache/apt/archives`):
 after the first `setup` that succeeds each is packed into
