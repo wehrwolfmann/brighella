@@ -91,11 +91,48 @@ pub use robot::run;
 /// Called by [`run`] and by the `brighella` binary before anything else.
 pub fn keep_inherited_fds_from_children() {
     // SAFETY: close_range only sets a flag on descriptors; no memory is touched.
+    // The raw system call, not glibc's wrapper: that one exists only from
+    // glibc 2.34, and a robot linked against an older C library (the
+    // AppImage's glibc 2.28 sysroot) fails to link with "undefined reference
+    // to close_range". On a kernel without it (before 5.9) the call fails
+    // with ENOSYS and the descriptors stay as they were.
     unsafe {
-        libc::close_range(
-            3,
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
             libc::c_uint::MAX,
-            libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
+            libc::CLOSE_RANGE_CLOEXEC,
+        );
+    }
+}
+
+#[cfg(test)]
+mod glibc_wrapper_tests {
+    /// The robot is linked into an AppImage built against glibc 2.28, so it
+    /// must not call C library functions that came later. `close_range`
+    /// (glibc 2.34) broke that link twice; the system call is used instead.
+    #[test]
+    fn no_glibc_close_range_wrapper_in_the_sources() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![root];
+        let mut hits = Vec::new();
+        let needle = ["libc::", "close_range("].concat();
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    if text.contains(&needle) {
+                        hits.push(p.display().to_string());
+                    }
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "glibc's close_range wrapper used in {hits:?}"
         );
     }
 }
