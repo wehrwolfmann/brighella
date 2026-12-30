@@ -117,7 +117,8 @@ the state of the translations of a gettext catalog and the suspicious ones
 Tests that depend on the name of their folder: [docs/path-robust.md](docs/path-robust.md);
 bringing the installed Arlecchino tools up to its main:
 [docs/tools-refresh.md](docs/tools-refresh.md); checking the CI workflow files
-before a push: [docs/ci-lint.md](docs/ci-lint.md).
+before a push: [docs/ci-lint.md](docs/ci-lint.md); where the dependencies of
+a Cargo project can be cut (`brighella deps-diet`): [docs/deps-diet.md](docs/deps-diet.md).
 
 ## License
 

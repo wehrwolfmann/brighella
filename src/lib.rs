@@ -32,6 +32,7 @@ pub mod autoplay;
 pub mod ci_lint;
 pub mod codex_review;
 pub mod commands;
+pub mod deps_diet;
 pub mod desktop_entry;
 pub mod desktop_stand;
 pub mod gh;

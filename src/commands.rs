@@ -39,6 +39,7 @@ pub const COMMANDS: &[Command] = &[
     Command { name: "autoplay", reach: Brighella, run: crate::autoplay::main, usage: "autoplay (build|run|export|edge-check|witness|status|service|install-service) [GAME.toml] … (see docs/autoplay.md)" },
     Command { name: "ci-lint", reach: Brighella, run: crate::ci_lint::main, usage: "ci-lint [--repo DIR] [--no-actionlint] [--json] (see docs/ci-lint.md)" },
     Command { name: "codex-review", reach: Brighella, run: crate::codex_review::main, usage: "codex-review [--repo OWNER/REPO]… [--json]" },
+    Command { name: "deps-diet", reach: Brighella, run: crate::deps_diet::main, usage: "deps-diet [--repo DIR] [--timings FILE | --build [-- ARGS…]] [--top N] [--no-metadata] [--json] (see docs/deps-diet.md)" },
     Command { name: "edge-check", reach: AllRobots, run: crate::palm::main, usage: "edge-check [--etalons DIR] [--port-bin PATH] [--frames] [-o OUT]" },
     Command { name: "grade", reach: Brighella, run: crate::name_grade::main, usage: "grade (metrics|truth|twin|map|corpus-sum|…) … (see brighella grade --help)" },
     Command { name: "inbox", reach: Brighella, run: crate::inbox::main, usage: "inbox [--owner LOGIN] [--repo OWNER/REPO]… [--config FILE] [--quiet-days N] [--json] (see docs/inbox.md)" },
