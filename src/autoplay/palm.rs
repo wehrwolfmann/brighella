@@ -10,7 +10,7 @@
 //! each plays a branch of *meaningful* actions — walk to a tile, talk to (or
 //! hit) the creature next to you, answer a line, pick something up, rest,
 //! cast — reading the game's memory between them (the layout of
-//! `edge-port/emulator/gamestate.py`), because a tap means nothing without
+//! `edge-port/emulator/gamestate.py`, now `palm_record.rs`), because a tap means nothing without
 //! the camera it was made under.
 //!
 //! The paths are the emulator's own records (`--record`: every pen and key
@@ -18,7 +18,7 @@
 //! session; the root session is the end of a boot script run from a cold
 //! start (an etalon of `edge-port`, e.g. `quest_lorne.script`). An etalon is
 //! therefore the boot script followed by the path, as a cp-uarm script, and
-//! `edge-port/emulator/playthrough.py record` turns it into the usual
+//! `brighella autoplay palm-record` (`palm_record.rs`) turns it into the usual
 //! `NAME.json` + `.state.jsonl` + `.traps.tsv` + `.timeline.jsonl`; it is
 //! kept only if its end is the cell's state and two replays agree.
 
@@ -52,7 +52,7 @@ pub struct PalmCfg {
     pub nor: String,
     pub nand: String,
     /// The `edge-port` tree: the working folder of the emulator (the PRC
-    /// paths of a script are relative to it) and `emulator/playthrough.py`.
+    /// paths of a script are relative to it) and its `extracted/maps.json`.
     pub project: String,
     /// The boot script (relative to `project`): from a cold start to where
     /// the search begins; its end is the root session.
@@ -77,9 +77,11 @@ pub struct PalmCfg {
     /// The port's replay for `edge-check` (optional).
     #[serde(default)]
     pub port_bin: Option<String>,
-    /// Python for `playthrough.py`.
-    #[serde(default = "d_python")]
-    pub python: String,
+    /// Gone: the playthroughs are recorded by Brighella itself
+    /// (`autoplay palm-record`); an old file that still names a Python is
+    /// refused with a message saying so (see `Game::load`).
+    #[serde(default, rename = "python")]
+    pub legacy_python: Option<serde::de::IgnoredAny>,
 }
 
 fn d_cp_uarm() -> String {
@@ -99,9 +101,6 @@ fn d_keep() -> usize {
 }
 fn d_bwall() -> u64 {
     1200
-}
-fn d_python() -> String {
-    "python3".into()
 }
 
 /// The actions a game file may name (`[[action]] keys = [...]`); `hold` is
@@ -1926,7 +1925,7 @@ pub fn pick_cell(g: &PalmGame, which: &str) -> Result<CellRec, String> {
 }
 
 /// Writes the path of cell `c` as an etalon NAME (cold start), records it
-/// with `playthrough.py record`, checks its end against the cell and two
+/// with `autoplay palm-record`, checks its end against the cell and two
 /// replays; a line for the report.
 /// The line for the report, and whether the end matched and the replay agreed.
 pub fn make_etalon(
@@ -1943,21 +1942,17 @@ pub fn make_etalon(
     std::fs::write(&script, etalon_script(&g.boot, g.boot_end, &ev, end, title))
         .map_err(|e| e.to_string())?;
     let project = expand(&g.cfg.project);
-    let py = project.join("emulator/playthrough.py");
     let out = dir.join(format!("{name}.json"));
-    let mut argv = g.runner.clone();
-    argv.extend([
-        g.cfg.python.clone(),
-        py.to_string_lossy().into_owned(),
-        "record".into(),
-        script.to_string_lossy().into_owned(),
-        "-o".into(),
-        out.to_string_lossy().into_owned(),
-    ]);
-    let env = [(
-        "EDGE_CP_UARM",
-        expand(&g.cfg.cp_uarm).to_string_lossy().into_owned(),
-    )];
+    let argv = palm_tool(
+        g,
+        &[
+            "palm-record".into(),
+            script.to_string_lossy().into_owned(),
+            "-o".into(),
+            out.to_string_lossy().into_owned(),
+        ],
+    )?;
+    let env: [(&str, String); 0] = [];
     let code = super::sh::run_logged(
         &argv,
         Some(&project),
@@ -2006,15 +2001,15 @@ pub fn make_etalon(
         )
     };
     // two replays agree with the record and with each other
-    let mut argv = g.runner.clone();
-    argv.extend([
-        g.cfg.python.clone(),
-        py.to_string_lossy().into_owned(),
-        "replay".into(),
-        out.to_string_lossy().into_owned(),
-        "--times".into(),
-        "2".into(),
-    ]);
+    let argv = palm_tool(
+        g,
+        &[
+            "palm-replay".into(),
+            out.to_string_lossy().into_owned(),
+            "--times".into(),
+            "2".into(),
+        ],
+    )?;
     let rlog = dir.join(format!("{name}.autoplay-replay.log"));
     let code = super::sh::run_logged(
         &argv,
@@ -2043,6 +2038,28 @@ pub fn make_etalon(
         out.display()
     );
     Ok((line, end_ok && replay_ok))
+}
+
+/// The command of a playthrough tool of this Brighella (`autoplay palm-…`,
+/// `palm_record.rs`) for the game's machine, behind the queue's runner.
+fn palm_tool(g: &PalmGame, args: &[String]) -> Result<Vec<String>, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("brighella: {e}"))?;
+    let mut argv = g.runner.clone();
+    argv.push(exe.to_string_lossy().into_owned());
+    argv.push("autoplay".into());
+    argv.extend(args.iter().cloned());
+    for (k, v) in [
+        ("--project", expand(&g.cfg.project)),
+        ("--cp-uarm", expand(&g.cfg.cp_uarm)),
+        ("--nor", expand(&g.cfg.nor)),
+        ("--nand", expand(&g.cfg.nand)),
+    ] {
+        argv.push(k.into());
+        argv.push(v.to_string_lossy().into_owned());
+    }
+    argv.push("--mips".into());
+    argv.push(g.cfg.mips.to_string());
+    Ok(argv)
 }
 
 fn read_ticks(p: &Path) -> u64 {

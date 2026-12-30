@@ -356,8 +356,17 @@ impl Game {
             ));
         }
         if g.mode == "palm" {
-            if g.palm.is_none() {
-                return Err(format!("{}: mode \"palm\" needs [palm]", path.display()));
+            match &g.palm {
+                None => return Err(format!("{}: mode \"palm\" needs [palm]", path.display())),
+                Some(p) if p.legacy_python.is_some() => {
+                    return Err(format!(
+                        "{}: [palm] python is gone: Brighella records and replays the \
+                         playthroughs itself (`brighella autoplay palm-record`), \
+                         edge-port's playthrough.py is not used; remove the line",
+                        path.display()
+                    ))
+                }
+                Some(_) => {}
             }
             for a in &g.actions {
                 for k in &a.keys {
@@ -650,6 +659,45 @@ hold = [3, 30]
         )
         .unwrap();
         assert!(Game::load(&p).unwrap_err().contains("no [[action]]"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_palm_game_file_that_names_a_python_is_refused() {
+        let t = r#"
+name = "EDGE"
+jar = "/e.prc"
+mode = "palm"
+work = "/w"
+[palm]
+nor = "/n"
+nand = "/d"
+project = "/p"
+boot = "b.script"
+etalons = "/e"
+[cells]
+fields = ["map"]
+[[action]]
+keys = ["walk"]
+"#;
+        let d = std::env::temp_dir().join(format!(
+            "brighella-autoplay-palm-cfg-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("edge.toml");
+        std::fs::write(&p, t).unwrap();
+        assert!(Game::load(&p).is_ok());
+        std::fs::write(
+            &p,
+            t.replace("etalons = ", "python = \"python3\"\netalons = "),
+        )
+        .unwrap();
+        let e = Game::load(&p).unwrap_err();
+        assert!(
+            e.contains("[palm] python is gone") && e.contains("palm-record"),
+            "{e}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }
