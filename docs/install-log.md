@@ -102,7 +102,9 @@ timeout = 120                                                    # waits for "# 
   holds `# finished:` (at the timeout: as it is, outcome `unknown` if it
   never ended);
 * `command` runs with `sh -c` where the robot runs (in a VM: the guest)
-  and only reads; its output is the journal;
+  and only reads; its output is the journal; a journal
+  with no entries, or one the user may not read, is told in the step's line
+  and in the report (the reasons were then checked against nothing);
 * `language` — the scenario's (top-level) one unless the step gives its
   own; the transcript's header wins over both;
 * into the output folder: `NN-<step>-install-log.txt` (the window's text),

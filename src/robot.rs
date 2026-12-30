@@ -8647,6 +8647,7 @@ impl Run<'_> {
             language: language.map(str::to_string),
             refusals: Vec::new(),
         };
+        let mut gap = None;
         if let Some(cmd) = journal {
             let left = s
                 .timeout
@@ -8655,10 +8656,15 @@ impl Run<'_> {
             let out = run_capped(cmd, left);
             let _ = std::fs::write(self.out.join(format!("{slug}-helper-journal.txt")), &out);
             ctx.refusals = il::parse_journal(&out);
+            gap = il::journal_gap(&out);
         }
         let report = il::analyze(&il::parse(&text, None), &ctx);
         let report_txt = format!("{slug}-install-log-report.txt");
-        let _ = std::fs::write(self.out.join(&report_txt), il::render(&report));
+        let mut told = il::render(&report);
+        if let Some(g) = gap {
+            told.push_str(&format!("note: {g}\n"));
+        }
+        let _ = std::fs::write(self.out.join(&report_txt), told);
         if let Ok(j) = serde_json::to_string_pretty(&report) {
             let _ = std::fs::write(
                 self.out.join(format!("{slug}-install-log-report.json")),
@@ -8672,10 +8678,11 @@ impl Run<'_> {
         };
         match il::judge(&report, &req) {
             Ok(()) => Outcome::Pass(format!(
-                "{}: outcome {}, {} finding(s) allowed; report: {report_txt}",
+                "{}: outcome {}, {} finding(s) allowed{}; report: {report_txt}",
                 file.display(),
                 report.outcome.name(),
-                report.findings.len()
+                report.findings.len(),
+                gap.map(|g| format!("; {g}")).unwrap_or_default()
             )),
             Err(why) => Outcome::Fail(format!("{why} (see {report_txt})")),
         }

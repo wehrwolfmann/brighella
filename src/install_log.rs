@@ -328,6 +328,26 @@ pub fn parse_journal(text: &str) -> Vec<Refusal> {
     out
 }
 
+/// Why a helper journal holds nothing to check the window against: `journalctl`
+/// may not read it (the hint about the groups `adm`, `systemd-journal`), or
+/// the helper wrote nothing. `None` — it has entries.
+pub fn journal_gap(text: &str) -> Option<&'static str> {
+    let hidden = text.contains("not seeing messages from other users");
+    let entry = text.lines().any(|l| {
+        let t = l.trim();
+        !t.is_empty()
+            && !t.starts_with("-- ")
+            && !t.starts_with("Hint: ")
+            && !t.starts_with("Users in groups ")
+            && !t.starts_with("Pass -q ")
+    });
+    match (entry, hidden) {
+        (true, _) => None,
+        (false, true) => Some("the helper's journal was NOT checked: no right to read it"),
+        (false, false) => Some("the helper's journal has no entries"),
+    }
+}
+
 // ── The analysis ───────────────────────────────────────────────────────────
 
 /// How the operation ended, from best to worst.
@@ -1529,6 +1549,20 @@ mod tests {
             "x WARN privilege: operation not executed: the helper refused: refused.conflict\n";
         assert_eq!(parse_journal(&format!("{JOURNAL}{echo}")).len(), 3);
         assert_eq!(parse_journal(echo)[0].why, Why::Conflict);
+    }
+
+    #[test]
+    fn a_journal_with_nothing_to_check_against_is_told() {
+        assert_eq!(journal_gap(JOURNAL), None);
+        assert!(journal_gap("-- No entries --\n")
+            .unwrap()
+            .contains("no entries"));
+        // LMDE 7, 30.12.2026: the live user may not read the system journal.
+        let hint = "Hint: You are currently not seeing messages from other users and the system.\n      Users in groups 'adm', 'systemd-journal' can see all messages.\n      Pass -q to turn off this notice.\n";
+        for t in [hint.to_string(), format!("{hint}-- No entries --\n")] {
+            assert!(journal_gap(&t).unwrap().contains("NOT checked"), "{t}");
+        }
+        assert_eq!(journal_gap(&format!("{hint}{JOURNAL}")), None);
     }
 
     #[test]
