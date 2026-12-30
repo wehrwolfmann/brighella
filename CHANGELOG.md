@@ -9,6 +9,11 @@
   privileged helper's journal does not confirm, own lines not in the
   interface language — as text or `--json`, judged against `outcome` and
   `except`. See `docs/install-log.md`.
+- Fixed: the robot calls the `close_range` system call directly when it marks
+  inherited descriptors close-on-exec at start, not glibc's wrapper, which
+  exists only from glibc 2.34 — a robot built against an older C library (an
+  AppImage's glibc 2.28) failed to link. A test keeps the wrapper out of the
+  sources.
 - Fixed — what was left after the reviews of #58–#63:
   - `inbox`: check runs that are queued or in progress are "CI still
     running", not a clean PR; a PR whose `mergeable` is still null is read
