@@ -8630,9 +8630,7 @@ impl Run<'_> {
                 .as_ref()
                 .and_then(|p| std::fs::read(p).ok())
                 .map(|b| String::from_utf8_lossy(&b).into_owned());
-            let done = text
-                .as_deref()
-                .is_some_and(|t| t.lines().any(|l| l.starts_with("# finished: ")));
+            let done = text.as_deref().is_some_and(il::is_finished);
             if done || t0.elapsed() >= s.timeout {
                 break (real, newest, text);
             }

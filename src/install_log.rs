@@ -84,7 +84,8 @@ pub struct Transcript {
     pub title: Option<String>,
     /// The interface language (`# language:`).
     pub language: Option<String>,
-    /// The window's status at the outcome (`# finished:`).
+    /// The window's status at the outcome (`# finished:`); of the last part
+    /// when the operation was continued (`# continued:`).
     pub finished: Option<String>,
     pub lines: Vec<Line>,
     pub sections: Vec<Section>,
@@ -118,6 +119,15 @@ fn own_in_program(text: &str, app: &str) -> bool {
         .is_some_and(|r| r.starts_with(':'))
 }
 
+/// Whether a transcript file holds its outcome: `# finished:` with no
+/// `# continued:` after it (a continued operation is running again).
+pub fn is_finished(text: &str) -> bool {
+    text.lines()
+        .rev()
+        .find(|l| l.starts_with("# finished: ") || l.starts_with("# continued: "))
+        .is_some_and(|l| l.starts_with("# finished: "))
+}
+
 /// Reads a window's text or a transcript file. `app` — the application whose
 /// own lines may stand inside the program output (`==> APP: …`); `None` —
 /// the name of the transcript's header, else `Rexon`.
@@ -132,6 +142,9 @@ pub fn parse(text: &str, app: Option<&str>) -> Transcript {
                 t.language = Some(l.trim().to_string());
             } else if let Some(s) = meta.strip_prefix("finished: ") {
                 t.finished = Some(s.trim().to_string());
+            } else if meta.starts_with("continued: ") {
+                // The outcome before it was the earlier part's.
+                t.finished = None;
             }
         }
     }
@@ -1007,12 +1020,17 @@ pub fn analyze(t: &Transcript, ctx: &Context) -> Report {
         .rev()
         .find(|l| own(l) && l.indent == 0 && mark(&l.text).is_some())
         .copied();
+    // A transcript file (it has a header) without `# finished:` was cut off,
+    // whatever its last mark says: a ✅ in the middle is a step's result.
+    let cut_off = t.title.is_some() && t.finished.is_none();
     let ended_ok = match &t.finished {
         Some(s) => s.contains('✅'),
+        None if cut_off => false,
         None => last_mark.is_some_and(|l| mark(&l.text) == Some('✅')),
     };
     let ended_failed = match &t.finished {
         Some(s) => !s.contains('✅'),
+        None if cut_off => false,
         None => last_mark.is_some_and(|l| mark(&l.text) == Some('❌')),
     };
     let couldnt = lines
@@ -1658,6 +1676,21 @@ mod tests {
         let cut =
             "# Rexon operation: X\n# language: ru\n🔍 Проверка\n    resolving dependencies...\n";
         assert_eq!(report(cut, "").outcome, Outcome::Unknown);
+        // A ✅ of a step is not the outcome of a file that was cut off.
+        let step = "# Rexon operation: X\n# language: en\n🔍 Checking\n✅ Already installed: a\n";
+        assert_eq!(report(step, "").outcome, Outcome::Unknown);
+        assert!(!is_finished(step));
+        // The outcome before `# continued:` is the earlier part's.
+        let done = format!("{step}# finished: Finished ✅\n");
+        assert!(is_finished(&done));
+        assert_eq!(report(&done, "").outcome, Outcome::Ok);
+        let again = format!("{done}# continued: Updating the system\n🔄 Updating\n");
+        assert!(!is_finished(&again));
+        assert_eq!(report(&again, "").outcome, Outcome::Unknown);
+        assert_eq!(
+            report(&format!("{again}# finished: Error\n"), "").outcome,
+            Outcome::Failed
+        );
         let failed = "🔍 Проверка\n    error: failed to commit transaction (conflicting files)\n❌ Установить не удалось\n";
         let r = report(failed, "");
         assert_eq!(r.outcome, Outcome::Failed);
