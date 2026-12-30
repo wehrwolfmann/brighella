@@ -1,0 +1,27 @@
+# Rexon operation: Установка MATE
+# language: ru
+# started: 2026-12-29 14:02:11
+# version: Rexon 0.1.5 (git 81c2a30b)
+🔒 Запоминаю ваши приложения по умолчанию
+🛡️ Сохраняем копии панелей установленных столов
+🔍 Проверка: 43 пакета + 3 из AUR
+📦 Устанавливаю: marco, mate-panel, mate-session-manager
+    resolving dependencies...
+    looking for conflicting packages...
+    :: Proceed with installation? [Y/n]
+    installing marco...
+    installing mate-panel...
+✅ Все 43 на месте
+🎨 Ставлю из AUR 3 пакета…
+    ==> Making package: mate-tweak 22.10.0-1 (Tue Dec 29 14:03:00 2026)
+    ==> WARNING: Skipping verification of source file PGP signatures.
+    ==> Finished making: mate-tweak 22.10.0-1 (Tue Dec 29 14:03:20 2026)
+    ✅ уже установлено: mate-indicator-applet
+✅ Установлены: mate-tweak, mate-indicator-applet, vala-panel-appmenu-registrar
+🔧 Настройка после установки
+🎨 Проверка тем Ubuntu MATE (Yaru-MATE)...
+  ✅ Уже установлено
+🎨 Настройка оформления MATE (Yaru-MATE, Ubuntu шрифты)...
+  ✅ Рамки окон: «Yaru-MATE-dark»
+✅ Готово
+# finished: Готово ✅

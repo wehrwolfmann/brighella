@@ -1794,6 +1794,10 @@ struct RawStep {
     /// `fetch`: judge the page's own text for English nobody translated.
     #[serde(default)]
     untranslated: bool,
+    /// `install_log`: the worst outcome that still passes (`ok`,
+    /// `warnings`, `partial`, `failed`, `any`).
+    #[serde(default)]
+    outcome: Option<String>,
 }
 
 /// `area = { x = 600, y = 300, w = 400, h = 200 }`: screen pixels.
@@ -2457,6 +2461,23 @@ pub enum Action {
         contains: Vec<String>,
         background: bool,
     },
+    /// The whole text of an installation window, read and judged
+    /// ([`crate::install_log`]): the newest file of `path` (a transcript the
+    /// application writes, e.g. Rexon's
+    /// `$XDG_STATE_HOME/rexon/operations/*.log`) once it holds the
+    /// operation's outcome (`# finished:`), within the step's timeout; the
+    /// output of `command` (`journalctl -t rexon-priv-helper …`), if given,
+    /// is the privileged helper's journal the reasons are checked against.
+    /// Passes when the outcome is `outcome` or better (default `ok`) and
+    /// every finding is allowed by `except`. The window's text, the journal
+    /// and the report (`.txt` and `.json`) go into the output folder.
+    InstallLog {
+        path: String,
+        journal: Option<String>,
+        outcome: crate::install_log::Outcome,
+        allow: Vec<String>,
+        language: Option<String>,
+    },
     /// The VM stand's machine reboots here (`[stand] vm`): the guest robot
     /// stops after this step (the window is closed as at the end of a run),
     /// the host asks the guest for `systemctl reboot` (a hard reset when it
@@ -2693,6 +2714,7 @@ pub const X_WINDOW_STATES: &[&str] = &["normal", "iconic", "withdrawn"];
 /// ([`StandConfig::x_class`]): none of them reads the tree.
 pub const X_CLASS_STEPS: &[&str] = &[
     "stand_run",
+    "install_log",
     "window_shot",
     "fetch",
     "file",
@@ -3227,6 +3249,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             "sleep",
             "note",
             "file",
+            "install_log",
         ];
         for (i, r) in raw.steps.iter().enumerate() {
             if !SESSION_STEPS.contains(&r.kind.as_str()) {
@@ -3912,6 +3935,22 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 }
                 Action::GuestRun { command, contains: target.contains.clone(), background: r.background }
             }
+            "install_log" => {
+                let path = r.path.clone().ok_or_else(|| format!("step {n} (install_log): needs path (the transcript files, e.g. \"$XDG_STATE_HOME/rexon/operations/*.log\")"))?;
+                check_step_path(&path).map_err(|e| format!("step {n} (install_log): path {e}"))?;
+                if !target.is_empty() || r.window.is_some() {
+                    return Err(format!("step {n} (install_log): reads a file; give path, command, outcome, except, language"));
+                }
+                let outcome = match r.outcome.as_deref() {
+                    None => crate::install_log::Outcome::Ok,
+                    Some(o) => crate::install_log::Outcome::parse(o).ok_or_else(|| format!("step {n} (install_log): outcome = \"{o}\" (ok, warnings, partial, failed, any)"))?,
+                };
+                if r.except.iter().any(|e| e.trim().is_empty()) {
+                    return Err(format!("step {n} (install_log): an empty entry in except"));
+                }
+                let journal = r.command.clone().filter(|c| !c.trim().is_empty());
+                Action::InstallLog { path, journal, outcome, allow: r.except.clone(), language: r.language.clone().or_else(|| raw.language.clone()) }
+            }
             "tray" => {
                 if !raw.stand.tray {
                     return Err(format!("step {n} (tray): needs [stand] tray = true (a tray on the stand)"));
@@ -4053,7 +4092,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
             }
             other => {
                 return Err(format!(
-                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, own_pictures, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run, stand_run, fetch, reboot)"
+                    "step {n}: unknown do = \"{other}\" (open, press, choose, type, key, wait, assert, position, not_blank, full_text, script, order, align, pictures, unique, own_pictures, rows, no_overlap, placeholders, scroll_bars, shot, compare, sleep, note, journal, home_paths, untranslated, fits, reachable, accessible, scroll, focus, click_at, remember, changed, unchanged, log, color, not_black, stand_process, x_window, called, no_warnings, relaunch, tray, file, desktop_entry, minimize, restore, starts, run, notification, clipboard, guest_run, stand_run, install_log, fetch, reboot)"
                 ))
             }
         };
@@ -4162,11 +4201,13 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
-        if !matches!(action, Action::GuestRun { .. } | Action::StandRun { .. })
-            && r.command.is_some()
+        if !matches!(
+            action,
+            Action::GuestRun { .. } | Action::StandRun { .. } | Action::InstallLog { .. }
+        ) && r.command.is_some()
         {
             return Err(format!(
-                "step {n} ({}): command is only for guest_run and stand_run",
+                "step {n} ({}): command is only for guest_run, stand_run and install_log",
                 r.kind
             ));
         }
@@ -4176,21 +4217,30 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                 r.kind
             ));
         }
-        if !matches!(action, Action::File { .. } | Action::DesktopEntry { .. }) && r.path.is_some()
+        if !matches!(
+            action,
+            Action::File { .. } | Action::DesktopEntry { .. } | Action::InstallLog { .. }
+        ) && r.path.is_some()
         {
             return Err(format!(
-                "step {n} ({}): path is only for file and desktop_entry",
+                "step {n} ({}): path is only for file, desktop_entry and install_log",
                 r.kind
             ));
         }
         if (!matches!(action, Action::Relaunch { .. }) && r.keep_profile.is_some())
             || (!matches!(
                 action,
-                Action::Relaunch { .. } | Action::DesktopEntry { .. }
+                Action::Relaunch { .. } | Action::DesktopEntry { .. } | Action::InstallLog { .. }
             ) && r.language.is_some())
         {
             return Err(format!(
-                "step {n} ({}): language is only for relaunch and desktop_entry, keep_profile for relaunch (the scenario's language is a top-level key)",
+                "step {n} ({}): language is only for relaunch, desktop_entry and install_log, keep_profile for relaunch (the scenario's language is a top-level key)",
+                r.kind
+            ));
+        }
+        if !matches!(action, Action::InstallLog { .. }) && r.outcome.is_some() {
+            return Err(format!(
+                "step {n} ({}): outcome is only for install_log",
                 r.kind
             ));
         }
@@ -4290,10 +4340,11 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     | Action::Accessible { .. }
                     | Action::NoWarnings { .. }
                     | Action::DesktopEntry { .. }
+                    | Action::InstallLog { .. }
             ) && !r.except.is_empty())
         {
             return Err(format!(
-                "step {n} ({}): max_gap is only for align and position, except for align, accessible, no_warnings and desktop_entry",
+                "step {n} ({}): max_gap is only for align and position, except for align, accessible, no_warnings, desktop_entry and install_log",
                 r.kind
             ));
         }
@@ -4496,6 +4547,7 @@ pub fn parse(text: &str) -> Result<Scenario, String> {
                     | Action::Log { .. }
                     | Action::Called { .. }
                     | Action::NoWarnings { .. }
+                    | Action::InstallLog { .. }
                     | Action::Reboot
             );
         let settle = r
@@ -4782,6 +4834,12 @@ fn default_label(a: &Action) -> String {
             }
         }
         Action::Reboot => "reboot the machine".to_string(),
+        Action::InstallLog { path, outcome, .. } => {
+            format!(
+                "the installation window's text ({path}): outcome {} or better, no findings",
+                outcome.name()
+            )
+        }
         Action::Relaunch {
             language,
             keep_profile,
@@ -11717,7 +11775,9 @@ except = ["Restore"]
         assert!(
             parse("name = \"x\"\n[[step]]\ndo = \"shot\"\nexcept = [\"A\"]\n")
                 .unwrap_err()
-                .contains("except for align, accessible, no_warnings and desktop_entry")
+                .contains(
+                    "except for align, accessible, no_warnings, desktop_entry and install_log"
+                )
         );
     }
 
@@ -12774,6 +12834,54 @@ mod stand_system_tests {
 
     fn with_steps(stand_body: &str, steps: &str) -> Result<Scenario, String> {
         parse(&format!("name = \"t\"\n[stand]\n{stand_body}{steps}"))
+    }
+
+    #[test]
+    fn an_install_log_step_reads_a_transcript() {
+        use crate::install_log::Outcome as O;
+        let step = "\n[[step]]\ndo = \"install_log\"\npath = \"$XDG_STATE_HOME/rexon/operations/*.log\"\ncommand = \"journalctl -b -t rexon-priv-helper --no-pager\"\noutcome = \"warnings\"\nexcept = [\"«Показать в папке»\"]\ntimeout = 120\n";
+        let s = parse(&format!("name = \"t\"\nlanguage = \"ru\"\n[stand]\n{step}")).unwrap();
+        let st = &s.steps[0];
+        assert!(!st.shot);
+        match &st.action {
+            Action::InstallLog {
+                path,
+                journal,
+                outcome,
+                allow,
+                language,
+            } => {
+                assert_eq!(path, "$XDG_STATE_HOME/rexon/operations/*.log");
+                assert!(journal.as_deref().unwrap().starts_with("journalctl"));
+                assert_eq!(*outcome, O::Warnings);
+                assert_eq!(allow, &["«Показать в папке»"]);
+                // The scenario's language when the step names none.
+                assert_eq!(language.as_deref(), Some("ru"));
+            }
+            a => panic!("{a:?}"),
+        }
+        let plain = "\n[[step]]\ndo = \"install_log\"\npath = \"~/x/*.log\"\n";
+        match &with_steps("", plain).unwrap().steps[0].action {
+            Action::InstallLog {
+                outcome, journal, ..
+            } => {
+                assert_eq!(*outcome, O::Ok);
+                assert!(journal.is_none());
+            }
+            a => panic!("{a:?}"),
+        }
+        let no_path = "\n[[step]]\ndo = \"install_log\"\n";
+        assert!(with_steps("", no_path).unwrap_err().contains("needs path"));
+        let bad = "\n[[step]]\ndo = \"install_log\"\npath = \"~/x.log\"\noutcome = \"great\"\n";
+        assert!(with_steps("", bad)
+            .unwrap_err()
+            .contains("outcome = \"great\""));
+        let named = "\n[[step]]\ndo = \"install_log\"\npath = \"~/x.log\"\nname = \"Close\"\n";
+        assert!(with_steps("", named).unwrap_err().contains("reads a file"));
+        let elsewhere = "\n[[step]]\ndo = \"note\"\nmessage = \"x\"\noutcome = \"ok\"\n";
+        assert!(with_steps("", elsewhere)
+            .unwrap_err()
+            .contains("outcome is only for install_log"));
     }
 
     #[test]
